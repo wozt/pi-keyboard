@@ -32,6 +32,10 @@ extern "C" {
 #define PK_MSG_SET_BAUD 0x0bu
 #define PK_MSG_REBOOT 0x0cu
 #define PK_MSG_WATCHDOG_TEST 0x0du
+#define PK_MSG_HID_CONSUMER 0x0eu
+#define PK_MSG_HID_ACK_CTRL 0x0fu
+#define PK_MSG_HID_COMPLETE 0x10u
+#define PK_MSG_BOOT_OK 0x11u
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u

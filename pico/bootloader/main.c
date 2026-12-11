@@ -44,6 +44,7 @@ static uint32_t tx_frames;
 static uint32_t rx_crc_errors;
 static uint32_t rx_frames;
 static uint16_t next_sequence = 10;
+static uint32_t current_boot_attempts;
 static __attribute__((aligned(4))) uint8_t boot_workarea[WORKAREA_SIZE];
 
 static int flash_op(uint32_t op, uintptr_t addr, uint32_t size, uint8_t *buf) {
@@ -81,6 +82,19 @@ static uint8_t choose_update_partition(int8_t active_slot) {
     return 0;
 }
 
+/* rom_chain_image only returns when the chain has failed, so a failure
+ * leaves the bootloader in control and the other partition can be tried. */
+static void try_chain_partition(int partition, uint32_t flash_update_base) {
+    uint32_t start = 0;
+    uint32_t size = 0;
+    if (!partition_location((uint)partition, &start, &size)) return;
+    uint32_t region_base = XIP_BASE + start;
+    if (flash_update_base == region_base) region_base = (uint32_t)(-(int32_t)region_base);
+    memset(boot_workarea, 0, sizeof(boot_workarea));
+    int rc = rom_chain_image(boot_workarea, sizeof(boot_workarea), region_base, size);
+    (void)rc;
+}
+
 static bool chain_to_application(void) {
     boot_info_t boot_info;
     memset(&boot_info, 0, sizeof(boot_info));
@@ -91,13 +105,10 @@ static bool chain_to_application(void) {
     }
     int partition = rom_pick_ab_partition_during_update((uint32_t *)boot_workarea, sizeof(boot_workarea), PARTITION_A);
     if (partition < 0 || partition > 1) return false;
-    uint32_t start = 0;
-    uint32_t size = 0;
-    if (!partition_location((uint)partition, &start, &size)) return false;
-    uint32_t region_base = XIP_BASE + start;
-    if (flash_update_base == region_base) region_base = (uint32_t)(-(int32_t)region_base);
-    int rc = rom_chain_image(boot_workarea, sizeof(boot_workarea), region_base, size);
-    (void)rc;
+    try_chain_partition(partition, flash_update_base);
+    /* first choice failed (corrupt, interrupted update, invalid image):
+     * fall back to the other A/B partition before giving up */
+    try_chain_partition(partition == 0 ? 1 : 0, flash_update_base);
     return false;
 }
 
@@ -304,6 +315,11 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             tx_frames++;
             break;
         case PK_MSG_REBOOT:
+            /* An operator-requested reboot is a fresh start: reset the boot
+             * attempt counter so the application gets new chances. This is
+             * the documented escape path from recovery mode besides flashing
+             * a new firmware. */
+            pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, remembered_active_slot, 0);
             pk_uart_send_ack(frame->sequence, 0);
             reboot_normal_pending = true;
             tx_frames++;
@@ -359,14 +375,19 @@ int main(void) {
     uint32_t request = 0;
     uint32_t control_sequence = 0;
     int8_t control_active = -1;
-    bool requested = pk_boot_control_read(&request, &control_sequence, &control_active) && request == PK_BOOT_CONTROL_REQUEST_UPDATE;
+    uint32_t boot_attempts = 0;
+    bool control_valid = pk_boot_control_read(&request, &control_sequence, &control_active, &boot_attempts);
+    bool requested = control_valid && request == PK_BOOT_CONTROL_REQUEST_UPDATE;
     remembered_active_slot = control_active;
-    if (watchdog_enable_caused_reboot()) {
-        update_mode = true;
-    }
     if (requested) {
-        pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, control_active);
+        pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, control_active, 0);
         update_mode = true;
+    } else {
+        boot_attempts++;
+        pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, control_sequence, control_active, boot_attempts);
+        if (boot_attempts >= PK_BOOT_CONTROL_MAX_ATTEMPTS) {
+            update_mode = true;
+        }
     }
 
     pk_rx_parser_t parser;
@@ -378,7 +399,9 @@ int main(void) {
     }
 
     if (!update_mode) {
-        (void)chain_to_application();
+        if (!chain_to_application()) {
+            update_mode = true;
+        }
     }
 
     update_mode = true;

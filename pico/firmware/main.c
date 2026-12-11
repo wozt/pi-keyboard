@@ -7,6 +7,8 @@
 #include "boot/picoboot_constants.h"
 #include "hardware/uart.h"
 #include "hardware/watchdog.h"
+#include "pico/multicore.h"
+#include "pico/cyw43_arch.h"
 #include "tusb.h"
 
 #include "pk_protocol.h"
@@ -24,21 +26,115 @@
 #define PK_IMAGE_VERSION_MINOR 0
 #endif
 
-static uint16_t next_sequence = 100;
+#define HID_INSTANCE_KEYBOARD 0u
+#define HID_INSTANCE_CONSUMER 1u
+#define PK_HID_TIMEOUT_US 500000u
+#define PK_BOOT_VALIDATE_MS 5000u
+
 static uint32_t rx_frames;
 static uint32_t tx_frames;
 static uint32_t rx_errors;
 static uint32_t hid_reports;
 static uint32_t hid_dropped;
+static uint32_t hid_timeouts;
+static uint32_t hid_latency_last_us;
+static uint32_t hid_latency_max_us;
+static uint32_t loop_led_max_us;
+static uint32_t loop_usb_max_us;
+static bool kbd_active;
+static bool consumer_active;
+static uint8_t kbd_report[8];
+static bool kbd_dirty;
+static uint8_t consumer_report[2];
+static bool consumer_dirty;
+static uint32_t last_hid_rx_us;
+static bool hid_ack_enabled;
+static bool hid_pending;
+static uint16_t hid_pending_seq;
+static uint32_t hid_rx_timestamp_us;
+static bool boot_validated;
 static bool reboot_to_update;
 static bool reboot_normal_pending;
 static int8_t active_partition = -1;
 static bool explicit_buy_done;
 static __attribute__((aligned(4))) uint8_t rom_workarea[4096];
 
+
+/* ---- status LED on core1 ------------------------------------------------
+ * Every CYW43 GPIO transaction can block for ~1ms (cyw43_delay_ms inside
+ * the driver), which is incompatible with the input critical path. The LED
+ * PWM therefore runs entirely on core1; core0 never touches the CYW43.
+ * flash_safe_execute_core_init() lets core0 pause core1 around flash writes.
+ */
+static volatile uint32_t led_mode_shared;
+static bool led_core1_available;
+
+#define LED_PWM_PERIOD_MS 10u
+
+static void led_core1_main(void) {
+    led_core1_available = cyw43_arch_init() == 0;
+    bool value = false;
+    for (;;) {
+        uint32_t mode = led_mode_shared;
+        uint32_t on_ms = 0;
+        if (mode == 1u) on_ms = 1u;         /* dim: 10% duty at 100 Hz */
+        else if (mode == 2u) on_ms = 5u;    /* fast blink: 50% */
+        else if (mode == 3u) on_ms = LED_PWM_PERIOD_MS; /* full */
+        if (!led_core1_available) {
+            sleep_ms(50);
+            continue;
+        }
+        if (on_ms == 0) {
+            if (value) {
+                cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+                value = false;
+            }
+            sleep_ms(LED_PWM_PERIOD_MS);
+            continue;
+        }
+        if (!value) {
+            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
+            value = true;
+        }
+        sleep_ms(on_ms);
+        if (on_ms < LED_PWM_PERIOD_MS) {
+            if (value) {
+                cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+                value = false;
+            }
+            sleep_ms(LED_PWM_PERIOD_MS - on_ms);
+        }
+    }
+}
+
+static bool report_all_neutral(const uint8_t *keys, uint8_t modifier) {
+    return modifier == 0 && keys[0] == 0 && keys[1] == 0 && keys[2] == 0 &&
+           keys[3] == 0 && keys[4] == 0 && keys[5] == 0;
+}
+
 static void neutral_keyboard(void) {
-    if (tud_mounted() && tud_hid_ready()) {
-        tud_hid_keyboard_report(0, 0, NULL);
+    memset(kbd_report, 0, sizeof(kbd_report));
+    memset(consumer_report, 0, sizeof(consumer_report));
+    kbd_dirty = true;
+    consumer_dirty = true;
+    kbd_active = false;
+    consumer_active = false;
+}
+
+/* Canonical TinyUSB pattern: reports are full-state, so when the endpoint
+ * is busy the latest state simply replaces the pending one and is sent on
+ * a later poll. Nothing is ever lost. */
+static void hid_pump(void) {
+    if (!tud_mounted()) return;
+    if (kbd_dirty && tud_hid_n_ready(HID_INSTANCE_KEYBOARD)) {
+        if (tud_hid_n_keyboard_report(HID_INSTANCE_KEYBOARD, 0, kbd_report[0], kbd_report + 2)) {
+            kbd_dirty = false;
+        }
+    }
+    if (consumer_dirty && tud_hid_n_ready(HID_INSTANCE_CONSUMER)) {
+        if (tud_hid_n_report(HID_INSTANCE_CONSUMER, 0, consumer_report, sizeof(consumer_report))) {
+            consumer_dirty = false;
+        }
     }
 }
 
@@ -70,25 +166,34 @@ static void send_status(uint16_t sequence) {
     uint8_t payload[32];
     memset(payload, 0, sizeof(payload));
     payload[0] = tud_mounted() ? 1u : 0u;
-    payload[1] = tud_hid_ready() ? 1u : 0u;
+    payload[1] = tud_hid_n_ready(HID_INSTANCE_KEYBOARD) ? 1u : 0u;
     payload[2] = (uint8_t)active_partition;
     payload[3] = explicit_buy_done ? 1u : 0u;
     pk_put_u32le(payload + 4, to_ms_since_boot(get_absolute_time()));
     pk_put_u32le(payload + 8, pk_uart_baud());
     pk_put_u32le(payload + 12, hid_reports);
     pk_put_u32le(payload + 16, hid_dropped);
+    pk_put_u32le(payload + 20, hid_timeouts);
+    payload[24] = boot_validated ? 1u : 0u;
+    payload[25] = kbd_active ? 1u : 0u;
+    payload[26] = consumer_active ? 1u : 0u;
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
 
 static void send_stats(uint16_t sequence) {
-    uint8_t payload[32];
+    uint8_t payload[48];
     memset(payload, 0, sizeof(payload));
     pk_put_u32le(payload, rx_frames);
     pk_put_u32le(payload + 4, tx_frames);
     pk_put_u32le(payload + 8, rx_errors);
     pk_put_u32le(payload + 12, hid_reports);
     pk_put_u32le(payload + 16, hid_dropped);
+    pk_put_u32le(payload + 20, hid_timeouts);
+    pk_put_u32le(payload + 24, hid_latency_last_us);
+    pk_put_u32le(payload + 28, hid_latency_max_us);
+    pk_put_u32le(payload + 32, loop_usb_max_us);
+    pk_put_u32le(payload + 36, loop_led_max_us);
     pk_uart_send(PK_MSG_GET_STATS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
@@ -100,11 +205,42 @@ static bool valid_baud(uint32_t baud) {
 static void enter_update_mode(uint16_t sequence) {
     pk_uart_send_ack(sequence, 0);
     uart_tx_wait_blocking(uart0);
-    if (!pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_UPDATE, 1, active_partition)) {
+    if (!pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_UPDATE, 1, active_partition, 0)) {
         pk_uart_send_nack(sequence, 6);
         return;
     }
     reboot_to_update = true;
+}
+
+static void handle_keyboard_report(const pk_frame_t *frame) {
+    if (frame->payload_len != 8) {
+        rx_errors++;
+        return;
+    }
+    hid_reports++;
+    uint32_t now = time_us_32();
+    last_hid_rx_us = now;
+    memcpy(kbd_report, frame->payload, 8);
+    kbd_dirty = true;
+    kbd_active = !report_all_neutral(frame->payload + 2, frame->payload[0]);
+    if (hid_ack_enabled) {
+        hid_pending = true;
+        hid_pending_seq = frame->sequence;
+        hid_rx_timestamp_us = now;
+    }
+}
+
+static void handle_consumer_report(const pk_frame_t *frame) {
+    if (frame->payload_len != 2) {
+        rx_errors++;
+        return;
+    }
+    hid_reports++;
+    uint32_t now = time_us_32();
+    last_hid_rx_us = now;
+    memcpy(consumer_report, frame->payload, 2);
+    consumer_dirty = true;
+    consumer_active = pk_get_u16le(frame->payload) != 0;
 }
 
 static void handle_frame(void *context, const pk_frame_t *frame) {
@@ -134,7 +270,9 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             send_stats(frame->sequence);
             break;
         case PK_MSG_RESET_STATS:
-            rx_frames = tx_frames = rx_errors = hid_reports = hid_dropped = 0;
+            rx_frames = tx_frames = rx_errors = hid_reports = hid_dropped = hid_timeouts = 0;
+            hid_latency_last_us = hid_latency_max_us = 0;
+            loop_led_max_us = loop_usb_max_us = 0;
             pk_uart_send_ack(frame->sequence, 0);
             tx_frames++;
             break;
@@ -151,16 +289,20 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             }
             break;
         case PK_MSG_HID_REPORT:
-            if (frame->payload_len == 8) {
-                hid_reports++;
-                if (tud_mounted() && tud_hid_ready()) {
-                    tud_hid_keyboard_report(0, frame->payload[0], frame->payload + 2);
-                } else {
-                    hid_dropped++;
-                }
+            handle_keyboard_report(frame);
+            break;
+        case PK_MSG_HID_CONSUMER:
+            handle_consumer_report(frame);
+            break;
+        case PK_MSG_HID_ACK_CTRL:
+            if (frame->payload_len == 1) {
+                hid_ack_enabled = frame->payload[0] != 0;
+                if (!hid_ack_enabled) hid_pending = false;
+                pk_uart_send_ack(frame->sequence, 0);
             } else {
-                rx_errors++;
+                pk_uart_send_nack(frame->sequence, 2);
             }
+            tx_frames++;
             break;
         case PK_MSG_ENTER_UPDATE:
             enter_update_mode(frame->sequence);
@@ -199,9 +341,20 @@ void tud_umount_cb(void) {
 }
 
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {
-    (void)instance;
     (void)report;
     (void)len;
+    if (instance != HID_INSTANCE_KEYBOARD) return;
+    if (!hid_pending) return;
+    uint32_t now = time_us_32();
+    uint32_t latency = now - hid_rx_timestamp_us;
+    hid_latency_last_us = latency;
+    if (latency > hid_latency_max_us) hid_latency_max_us = latency;
+    uint8_t payload[8];
+    pk_put_u32le(payload, hid_rx_timestamp_us);
+    pk_put_u32le(payload + 4, now);
+    pk_uart_send(PK_MSG_HID_COMPLETE, hid_pending_seq, payload, sizeof(payload));
+    tx_frames++;
+    hid_pending = false;
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t *buffer, uint16_t reqlen) {
@@ -213,18 +366,18 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_t
     return 0;
 }
 
+static uint8_t keyboard_leds;
+
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize) {
-    (void)instance;
     (void)report_id;
-    (void)report_type;
-    (void)buffer;
-    (void)bufsize;
+    if (instance == HID_INSTANCE_KEYBOARD && report_type == HID_REPORT_TYPE_OUTPUT && bufsize >= 1) {
+        keyboard_leds = buffer[0];
+    }
 }
 
 int main(void) {
     stdio_init_all();
     pk_uart_init(PK_UART_DEFAULT_BAUD);
-    pk_status_led_init();
     watchdog_enable(2000, true);
     tusb_rhport_init_t usb_init = {
         .role = TUSB_ROLE_DEVICE,
@@ -248,12 +401,41 @@ int main(void) {
     pk_rx_parser_t parser;
     pk_rx_parser_init(&parser, handle_frame, handle_error, NULL);
 
-    for (;;) {
+    /* Boot validation: prove the application survives its first seconds
+     * (UART + USB running), then clear the boot attempt counter. This flash
+     * write happens BEFORE core1 is launched, so there is no concurrent
+     * flash access; core0 simply pauses for the duration of the write.
+     * The LED stays off during these first seconds. */
+    absolute_time_t validate_deadline = make_timeout_time_ms(PK_BOOT_VALIDATE_MS);
+    while (!time_reached(validate_deadline)) {
         watchdog_update();
         tud_task();
         pk_uart_pump(&parser);
-        pk_status_led_task(PK_LED_APP_LOW);
+        hid_pump();
+    }
+    boot_validated = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, active_partition, 0);
+    led_mode_shared = 1u;
+    multicore_launch_core1(led_core1_main);
+
+    for (;;) {
+        watchdog_update();
+        uint32_t t0 = time_us_32();
+        tud_task();
+        uint32_t t1 = time_us_32();
+        pk_uart_pump(&parser);
+        hid_pump();
+        uint32_t usb_cost = t1 - t0;
+        if (usb_cost > loop_usb_max_us) loop_usb_max_us = usb_cost;
+        uint32_t iter_cost = time_us_32() - t0;
+        if (iter_cost > loop_led_max_us) loop_led_max_us = iter_cost;
+
+        if ((kbd_active || consumer_active) && (uint32_t)(time_us_32() - last_hid_rx_us) > PK_HID_TIMEOUT_US) {
+            neutral_keyboard();
+            hid_timeouts++;
+        }
+
         if (reboot_to_update || reboot_normal_pending) {
+            neutral_keyboard();
             uart_tx_wait_blocking(uart0);
             sleep_ms(20);
             rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_NORMAL | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS, 20, 0, 0);

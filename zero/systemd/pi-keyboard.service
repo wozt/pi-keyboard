@@ -1,0 +1,17 @@
+[Unit]
+Description=pi-keyboard input forwarding daemon (Evision -> Pico UART -> USB HID)
+After=dev-serial0.device
+Wants=dev-serial0.device
+
+[Service]
+Type=simple
+ExecStart=/opt/pi-keyboard/pkdaemon --uart /dev/serial0 --match Evision --baud 2000000 --rt
+Restart=on-failure
+RestartSec=1
+# realtime priority requires CAP_SYS_NICE; root keeps it simple in phase 0001
+User=root
+NoNewPrivileges=false
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
