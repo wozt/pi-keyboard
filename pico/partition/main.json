@@ -1,0 +1,85 @@
+{
+  "$schema": "https://raw.githubusercontent.com/raspberrypi/picotool/master/json/schemas/partition-table-schema.json",
+  "version": [
+    1,
+    0
+  ],
+  "unpartitioned": {
+    "families": [
+      "absolute"
+    ],
+    "permissions": {
+      "secure": "rw",
+      "nonsecure": "rw",
+      "bootloader": "rw"
+    }
+  },
+  "partitions": [
+    {
+      "name": "pi-keyboard-app-a",
+      "id": 0,
+      "start": "64K",
+      "size": "1536K",
+      "families": [
+        "rp2350-arm-s"
+      ],
+      "permissions": {
+        "secure": "rw",
+        "nonsecure": "rw",
+        "bootloader": "rw"
+      }
+    },
+    {
+      "name": "pi-keyboard-app-b",
+      "id": 0,
+      "size": "1536K",
+      "families": [
+        "rp2350-arm-s"
+      ],
+      "permissions": {
+        "secure": "rw",
+        "nonsecure": "rw",
+        "bootloader": "rw"
+      },
+      "link": [
+        "a",
+        0
+      ]
+    },
+    {
+      "name": "pi-keyboard-wifi-a",
+      "id": "0x776966696669726d",
+      "start": "3136K",
+      "size": "256K",
+      "families": [
+        "cyw43-firmware"
+      ],
+      "permissions": {
+        "secure": "rw",
+        "nonsecure": "rw",
+        "bootloader": "rw"
+      },
+      "ignored_during_riscv_boot": true,
+      "no_reboot_on_uf2_download": true
+    },
+    {
+      "name": "pi-keyboard-wifi-b",
+      "id": 12345,
+      "size": "256K",
+      "families": [
+        "cyw43-firmware"
+      ],
+      "permissions": {
+        "secure": "rw",
+        "nonsecure": "rw",
+        "bootloader": "rw"
+      },
+      "link": [
+        "a",
+        2
+      ],
+      "ignored_during_riscv_boot": true,
+      "no_reboot_on_uf2_download": true
+    }
+  ]
+}

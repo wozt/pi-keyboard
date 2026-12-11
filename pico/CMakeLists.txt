@@ -1,0 +1,82 @@
+cmake_minimum_required(VERSION 3.13)
+
+set(PICO_BOARD pico2_w)
+set(PICO_PLATFORM rp2350)
+
+if(NOT DEFINED PICO_SDK_PATH)
+    if(DEFINED ENV{PICO_SDK_PATH})
+        set(PICO_SDK_PATH $ENV{PICO_SDK_PATH})
+    else()
+        set(PICO_SDK_PATH ${CMAKE_CURRENT_LIST_DIR}/../../pi-keyboard-external/pico-sdk)
+    endif()
+endif()
+include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+
+project(pi_keyboard_pico C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+pico_sdk_init()
+
+set(COMMON_INC ${CMAKE_CURRENT_LIST_DIR}/../common/protocol/include)
+set(COMMON_SRC ${CMAKE_CURRENT_LIST_DIR}/../common/protocol/src/pk_protocol.c)
+set(SHARED_INC ${CMAKE_CURRENT_LIST_DIR}/shared)
+set(SHARED_SRC
+    ${CMAKE_CURRENT_LIST_DIR}/shared/pk_uart.c
+    ${CMAKE_CURRENT_LIST_DIR}/shared/pk_boot_control.c
+    ${CMAKE_CURRENT_LIST_DIR}/shared/pk_status_led.c
+)
+
+add_executable(pk_bootloader
+    bootloader/main.c
+    ${COMMON_SRC}
+    ${SHARED_SRC}
+)
+target_include_directories(pk_bootloader PRIVATE ${COMMON_INC} ${SHARED_INC})
+target_compile_definitions(pk_bootloader PRIVATE
+    PICO_STDIO_UART=0
+    PICO_STDIO_USB=0
+)
+target_compile_options(pk_bootloader PRIVATE -Os)
+target_link_libraries(pk_bootloader PRIVATE pico_stdlib pico_sha256 hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_none)
+pico_use_wifi_firmware_partition(pk_bootloader NO_EMBEDDED_PT)
+pico_add_extra_outputs(pk_bootloader)
+
+find_program(PICOTOOL_EXECUTABLE picotool REQUIRED)
+add_custom_command(TARGET pk_bootloader POST_BUILD
+    COMMAND ${PICOTOOL_EXECUTABLE} partition create
+        ${CMAKE_CURRENT_LIST_DIR}/partition/main.json
+        ${CMAKE_CURRENT_BINARY_DIR}/pk_bootloader_pt.elf -t elf
+        ${CMAKE_CURRENT_BINARY_DIR}/pk_bootloader.elf -t elf
+        --singleton --abs-block
+    COMMAND ${PICOTOOL_EXECUTABLE} uf2 convert
+        ${CMAKE_CURRENT_BINARY_DIR}/pk_bootloader_pt.elf
+        ${CMAKE_CURRENT_BINARY_DIR}/pk_bootloader_full.uf2 --abs-block
+    COMMENT "Embedding partition table into bootloader UF2"
+)
+
+function(add_pk_firmware target version_string image_major image_minor use_tbyb)
+    add_executable(${target}
+        firmware/main.c
+        firmware/usb_descriptors.c
+        ${COMMON_SRC}
+        ${SHARED_SRC}
+    )
+    target_include_directories(${target} PRIVATE ${COMMON_INC} ${SHARED_INC} ${CMAKE_CURRENT_LIST_DIR}/firmware)
+    target_compile_definitions(${target} PRIVATE
+        PICO_STDIO_UART=0
+        PICO_STDIO_USB=0
+        CYW43_USE_FIRMWARE_PARTITION=1
+        PICO_CRT0_VERSION_MAJOR=${image_major}
+        PICO_CRT0_VERSION_MINOR=${image_minor}
+        PK_FIRMWARE_VERSION="${version_string}"
+    )
+    if(use_tbyb)
+        target_compile_definitions(${target} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
+    endif()
+    target_compile_options(${target} PRIVATE -Os)
+    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_none)
+    pico_add_extra_outputs(${target})
+endfunction()
+
+add_pk_firmware(pk_firmware_0001a "PI-KEYBOARD 0001-A" 1 0 FALSE)
+add_pk_firmware(pk_firmware_0001b "PI-KEYBOARD 0001-B" 1 3 TRUE)
