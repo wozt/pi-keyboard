@@ -64,6 +64,9 @@ enum pk_mode { MODE_WIRED = 0, MODE_WIRELESS = 1, MODE_BOTH = 2 };
 struct input_dev {
     int fd;
     char name[256];
+    bool is_mouse;
+    unsigned long ev_count;
+    unsigned long rel_count;
 };
 
 struct udp_target {
@@ -86,7 +89,7 @@ static enum pk_mode mode = MODE_WIRED;
 static bool udp_enabled;
 static char config_path[256] = PKD_CONFIG_PATH;
 static char uart_path_cfg[64] = "/dev/serial0";
-static char match_cfg[128] = "Evision";
+static char match_cfg[128] = "";
 static uint32_t baud_cfg = 2000000;
 static bool shortcut_enabled = true;
 static char sc_wired[64] = "ctrl+alt+1";
@@ -111,6 +114,13 @@ static uint8_t key_bitmap[16];
 static uint16_t consumer_state;
 static bool kbd_dirty;
 static bool consumer_dirty;
+
+/* mouse state: accumulated deltas emitted as boot mouse reports.
+ * buttons bit0=left bit1=right bit2=middle bit3=back bit4=forward */
+static uint8_t mouse_buttons;
+static int mouse_dx, mouse_dy, mouse_wheel;
+static bool mouse_dirty;
+static void emit_mouse_report(void);
 
 /* shortcut suppression: after a combo fires, swallow releases of keys
    that were part of it */
@@ -324,6 +334,9 @@ static void flush_reports(void) {
         emit_consumer_report();
         consumer_dirty = false;
     }
+    if (mouse_dirty && wired_active()) {
+        emit_mouse_report();
+    }
 }
 
 /* release everything on all outputs; used on exit, UART loss, mode switch */
@@ -331,6 +344,12 @@ static void release_all(void) {
     mod_state = 0;
     memset(key_bitmap, 0, sizeof(key_bitmap));
     consumer_state = 0;
+    mouse_buttons = 0;
+    mouse_dx = mouse_dy = mouse_wheel = 0;
+    uint8_t mreport[4] = {0};
+    if (wired_active() || mode == MODE_WIRED) {
+        send_frame(PK_MSG_HID_MOUSE, mreport, sizeof(mreport));
+    }
     /* unconditional emission, not just dirty-flag based */
     uint8_t report[PKD_KBD_REPORT_LEN] = {0};
     if (wired_active() || mode == MODE_WIRED) {
@@ -490,6 +509,53 @@ static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t m
     return true;
 }
 
+static void mouse_button_event(uint16_t code, int32_t value) {
+    uint8_t bit = 0;
+    switch (code) {
+        case BTN_LEFT: bit = 0x01; break;
+        case BTN_RIGHT: bit = 0x02; break;
+        case BTN_MIDDLE: bit = 0x04; break;
+        case BTN_SIDE: bit = 0x08; break;
+        case BTN_EXTRA: bit = 0x10; break;
+        default: return;
+    }
+    if (value) mouse_buttons |= bit;
+    else mouse_buttons &= (uint8_t)~bit;
+    mouse_dirty = true;
+}
+
+static void mouse_rel_event(uint16_t code, int32_t value) {
+    if (code == REL_X) mouse_dx += value;
+    else if (code == REL_Y) mouse_dy += value;
+    else if (code == REL_WHEEL) mouse_wheel += value;
+    else if (code == REL_HWHEEL) mouse_wheel -= value; /* rough fallback */
+    else return;
+    mouse_dirty = true;
+}
+
+static int8_t clamp8(int v) {
+    if (v > 127) return 127;
+    if (v < -127) return -127;
+    return (int8_t)v;
+}
+
+/* emit accumulated mouse state; deltas are consumed by the emission */
+static void emit_mouse_report(void) {
+    uint8_t payload[4];
+    payload[0] = mouse_buttons;
+    payload[1] = (uint8_t)clamp8(mouse_dx);
+    payload[2] = (uint8_t)clamp8(mouse_dy);
+    payload[3] = (uint8_t)clamp8(mouse_wheel);
+    mouse_dx -= (int)(int8_t)payload[1];
+    mouse_dy -= (int)(int8_t)payload[2];
+    mouse_wheel -= (int)(int8_t)payload[3];
+    if (wired_active()) {
+        send_frame(PK_MSG_HID_MOUSE, payload, sizeof(payload));
+    }
+    stat_reports_sent++;
+    mouse_dirty = mouse_dx != 0 || mouse_dy != 0 || mouse_wheel != 0;
+}
+
 static void handle_key_event(uint16_t code, int32_t value) {
     uint8_t hid = pk_linux_to_hid(code);
     uint8_t modbit = pk_linux_to_hid_modifier(code);
@@ -540,7 +606,7 @@ static void switch_mode(enum pk_mode new_mode, const char *reason) {
 /* ---------- evdev ---------- */
 
 static bool keyboard_name_excluded(const char *name) {
-    return strstr(name, "pico-keyboard") != NULL || strstr(name, "pkrecv") != NULL;
+    return strstr(name, "pico-keyboard") != NULL || strstr(name, "pkrecv") != NULL || strstr(name, "vc4") != NULL;
 }
 
 /* try to open+grab one input device; returns index in inputs[] or -1 */
@@ -573,10 +639,19 @@ static int try_grab_device(const char *path, const char *match_substring) {
                                PKD_HAS_KEY(KEY_PLAYPAUSE) ||
                                PKD_HAS_KEY(KEY_SLEEP) ||
                                PKD_HAS_KEY(KEY_WAKEUP);
+    bool has_buttons = PKD_HAS_KEY(BTN_LEFT);
     #undef PKD_HAS_KEY
-    if (!looks_like_keyboard) {
+    if (!looks_like_keyboard && !has_buttons) {
         close(fd);
         return -1;
+    }
+    /* classify: mice are devices with relative axes, everything else keys */
+    unsigned long relbits[(REL_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
+    bool is_mouse = false;
+    /* EVIOCGBIT returns the byte count on success, not zero */
+    if (ioctl(fd, EVIOCGBIT(EV_REL, sizeof(relbits)), relbits) > 0 &&
+        (relbits[REL_X / (8 * sizeof(long))] & (1ul << (REL_X % (8 * sizeof(long)))))) {
+        is_mouse = true;
     }
     /* skip devices we already grabbed */
     for (int i = 0; i < PKD_MAX_INPUTS; i++) {
@@ -597,6 +672,7 @@ static int try_grab_device(const char *path, const char *match_substring) {
         return -1;
     }
     inputs[slot].fd = fd;
+    inputs[slot].is_mouse = is_mouse;
     strncpy(inputs[slot].name, name, sizeof(inputs[slot].name) - 1);
     return slot;
 }
@@ -918,6 +994,16 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "shortcuts=%llu\n", (unsigned long long)stat_shortcuts);
     n += snprintf(out + n, cap - n, "mode_switches=%llu\n", (unsigned long long)stat_mode_switches);
     n += snprintf(out + n, cap - n, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
+    n += snprintf(out + n, cap - n, "wired_active=%d\n", wired_active() ? 1 : 0);
+    n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
+    n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);
+    for (int di = 0; di < PKD_MAX_INPUTS; di++) {
+        if (inputs[di].fd >= 0) {
+            n += snprintf(out + n, cap - n, "input%d=%.40s mouse=%d ev=%lu rel=%lu\n",
+                          di, inputs[di].name, inputs[di].is_mouse ? 1 : 0,
+                          inputs[di].ev_count, inputs[di].rel_count);
+        }
+    }
     for (int i = 0; i < udp_target_count; i++) {
         n += snprintf(out + n, cap - n, "udp_target%d_tx=%llu\n", i, (unsigned long long)udp_targets[i].tx_packets);
         n += snprintf(out + n, cap - n, "udp_target%d_err=%llu\n", i, (unsigned long long)udp_targets[i].tx_errors);
@@ -1196,10 +1282,17 @@ int main(int argc, char **argv) {
                 }
                 if (rn < (ssize_t)sizeof(struct input_event)) break;
                 int count = (int)(rn / (ssize_t)sizeof(struct input_event));
+                bool is_mouse = inputs[idx].is_mouse;
                 for (int e = 0; e < count; e++) {
-                    if (iev[e].type == EV_KEY) {
+                    inputs[idx].ev_count++;
+                    if (is_mouse && iev[e].type == EV_REL) {
+                        inputs[idx].rel_count++;
+                        mouse_rel_event((uint16_t)iev[e].code, iev[e].value);
+                        stat_events++;
+                    } else if (iev[e].type == EV_KEY) {
                         uint64_t t0 = now_us();
-                        handle_key_event((uint16_t)iev[e].code, iev[e].value);
+                        if (is_mouse) mouse_button_event((uint16_t)iev[e].code, iev[e].value);
+                        else handle_key_event((uint16_t)iev[e].code, iev[e].value);
                         stat_events++;
                         uint64_t t1 = now_us();
                         stat_evdev_to_uart_us_total += t1 - t0;

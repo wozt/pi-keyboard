@@ -29,6 +29,7 @@
 
 #define HID_INSTANCE_KEYBOARD 0u
 #define HID_INSTANCE_CONSUMER 1u
+#define HID_INSTANCE_MOUSE 2u
 #define PK_HID_TIMEOUT_US 500000u
 #define PK_BOOT_VALIDATE_MS 5000u
 
@@ -49,6 +50,9 @@ static uint8_t kbd_report[PK_KBD_REPORT_LEN];
 static uint8_t kbd_boot_protocol;
 static bool kbd_dirty;
 static uint8_t consumer_report[2];
+static uint8_t mouse_report[4];   /* buttons, dx, dy, wheel - boot mouse */
+static bool mouse_dirty;
+static bool mouse_active;
 static bool consumer_dirty;
 static uint32_t last_hid_rx_us;
 static bool hid_ack_enabled;
@@ -161,6 +165,13 @@ static void hid_pump(void) {
             consumer_dirty = false;
         }
     }
+    if (mouse_dirty && tud_hid_n_ready(HID_INSTANCE_MOUSE)) {
+        if (tud_hid_n_mouse_report(HID_INSTANCE_MOUSE, 0, mouse_report[0],
+                                   (int8_t)mouse_report[1], (int8_t)mouse_report[2],
+                                   (int8_t)mouse_report[3], 0)) {
+            mouse_dirty = false;
+        }
+    }
 }
 
 static void send_version(uint16_t sequence) {
@@ -264,6 +275,18 @@ static void handle_keyboard_report(const pk_frame_t *frame) {
     }
 }
 
+static void handle_mouse_report(const pk_frame_t *frame) {
+    if (frame->payload_len != 4) {
+        rx_errors++;
+        return;
+    }
+    hid_reports++;
+    last_hid_rx_us = time_us_32();
+    memcpy(mouse_report, frame->payload, 4);
+    mouse_dirty = true;
+    mouse_active = mouse_report[0] != 0;
+}
+
 static void handle_consumer_report(const pk_frame_t *frame) {
     if (frame->payload_len != 2) {
         rx_errors++;
@@ -327,6 +350,9 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             break;
         case PK_MSG_HID_CONSUMER:
             handle_consumer_report(frame);
+            break;
+        case PK_MSG_HID_MOUSE:
+            handle_mouse_report(frame);
             break;
         case PK_MSG_HID_ACK_CTRL:
             if (frame->payload_len == 1) {
@@ -478,8 +504,11 @@ int main(void) {
         uint32_t iter_cost = time_us_32() - t0;
         if (iter_cost > loop_led_max_us) loop_led_max_us = iter_cost;
 
-        if ((kbd_active || consumer_active) && (uint32_t)(time_us_32() - last_hid_rx_us) > PK_HID_TIMEOUT_US) {
+        if ((kbd_active || consumer_active || mouse_active) && (uint32_t)(time_us_32() - last_hid_rx_us) > PK_HID_TIMEOUT_US) {
             neutral_keyboard();
+            memset(mouse_report, 0, sizeof(mouse_report));
+            mouse_dirty = true;
+            mouse_active = false;
             hid_timeouts++;
         }
 

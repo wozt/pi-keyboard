@@ -69,27 +69,37 @@ static uint8_t const desc_hid_report_consumer[] = {
     TUD_HID_REPORT_DESC_CONSUMER()
 };
 
+/* boot mouse: buttons + dx + dy + wheel, relative */
+static uint8_t const desc_hid_report_mouse[] = {
+    TUD_HID_REPORT_DESC_MOUSE()
+};
+
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
     if (instance == 0) return desc_hid_report_keyboard;
-    return desc_hid_report_consumer;
+    if (instance == 1) return desc_hid_report_consumer;
+    return desc_hid_report_mouse;
 }
 
 enum {
     ITF_NUM_HID_KEYBOARD,
     ITF_NUM_HID_CONSUMER,
+    ITF_NUM_HID_MOUSE,
     ITF_NUM_TOTAL
 };
 
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 2 * TUD_HID_DESC_LEN)
+#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 3 * TUD_HID_DESC_LEN)
 #define EPNUM_HID_KEYBOARD 0x81u
 #define EPNUM_HID_CONSUMER 0x82u
+#define EPNUM_HID_MOUSE 0x83u
 
 static uint8_t const desc_configuration[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_KEYBOARD, 0, HID_ITF_PROTOCOL_KEYBOARD,
                        sizeof(desc_hid_report_keyboard), EPNUM_HID_KEYBOARD, CFG_TUD_HID_EP_BUFSIZE, 1),
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_CONSUMER, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_consumer), EPNUM_HID_CONSUMER, CFG_TUD_HID_EP_BUFSIZE, 1)
+                       sizeof(desc_hid_report_consumer), EPNUM_HID_CONSUMER, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_MOUSE, 0, HID_ITF_PROTOCOL_MOUSE,
+                       sizeof(desc_hid_report_mouse), EPNUM_HID_MOUSE, CFG_TUD_HID_EP_BUFSIZE, 1)
 };
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {

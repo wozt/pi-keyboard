@@ -72,3 +72,22 @@ elle sert de touche modificatrice pour les raccourcis système
 modificateur spécial dans le moteur de raccourcis. Linux KEY_PAUSE = 119,
 HID usage 0x48. Attention : certains claviers émettent Pause avec une
 séquence spéciale (ctrl+numlock historiquement) — à vérifier sur evtest.
+
+## Souris forwardée — VALIDÉ (11/12/2025 nuit)
+
+- Architecture : périphérique composite USB (PAS un hub — un hub ne s'émule
+  pas côté device). 3 interfaces HID : clavier NKRO, consumer, souris boot.
+- PK_MSG_HID_MOUSE (0x13) : 4 octets buttons/dx/dy/wheel, accumulés par
+  tranche de 127 max par rapport.
+- Bugs trouvés au diagnostic :
+  1. match_cfg par défaut "Evision" rejetait la Logitech -> défaut vide.
+  2. vc4-hdmi (CEC) grabée -> exclusion par nom "vc4".
+  3. BUG PRINCIPAL : classification is_mouse testait ioctl(EVIOCGBIT)==0
+     or l'ioctl retourne le nombre d'octets copiés (>0) -> jamais vrai,
+     les souris n'étaient jamais reconnues. Corrigé en >0.
+- Diagnostic par instrumentation : compteurs par device dans STATUS
+  (inputN=name mouse= ev= rel=), wired_active, mouse_dirty.
+- Test automatisé moitié firmware : injection UART directe de trames
+  souris -> reçues sur le PC (evtest event30). Puis vraie souris validée.
+- Note : souris ET clavier simultanés sur le même canal UART, trames
+  indépendantes par type.
