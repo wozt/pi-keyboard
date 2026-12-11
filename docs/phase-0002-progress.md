@@ -91,3 +91,11 @@ séquence spéciale (ctrl+numlock historiquement) — à vérifier sur evtest.
   souris -> reçues sur le PC (evtest event30). Puis vraie souris validée.
 - Note : souris ET clavier simultanés sur le même canal UART, trames
   indépendantes par type.
+
+## Persistance au boot (11/12/2025 nuit)
+
+- Service systemd pkdaemon.service (zero/daemon/pkdaemon.service,
+  install-service.sh) : démarre au boot, redémarre en cas de crash.
+- UART enable_uart=1 déjà persistant, pas de console série conflictuelle.
+- Le Pico est ALIMENTÉ PAR LE PC : un reboot du Zero ne l'affecte pas.
+  Il reste énuméré USB, se remet à forwarder dès que le daemon revient.

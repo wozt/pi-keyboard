@@ -1,0 +1,16 @@
+[Unit]
+Description=pi-keyboard input forwarding daemon
+After=local-fs.target dev-input-streaming.device
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+ExecStart=/home/wozt/pi-keyboard/zero/daemon/pkdaemon --baud 2000000
+Restart=always
+RestartSec=1
+# the daemon restores the UART baud on clean exit; SIGKILL leaves the Pico
+# at 2 Mbaud, which pkdaemon handles at startup anyway
+
+[Install]
+WantedBy=multi-user.target
