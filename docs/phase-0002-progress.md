@@ -99,3 +99,14 @@ séquence spéciale (ctrl+numlock historiquement) — à vérifier sur evtest.
 - UART enable_uart=1 déjà persistant, pas de console série conflictuelle.
 - Le Pico est ALIMENTÉ PAR LE PC : un reboot du Zero ne l'affecte pas.
   Il reste énuméré USB, se remet à forwarder dès que le daemon revient.
+
+## Récupération USB au boot (11/12/2025 nuit)
+
+- Bug : le dongle Logitech (046d:c534) échoue parfois son probe driver au
+  boot (error -71 EPROTO, timing d'enumération USB) -> aucun device input.
+- Fix : pk-usb-recovery.sh + service oneshot : détecte l'absence de node
+  input Logitech malgré le dongle présent, unbind/rebind, 3 essais max.
+- VALIDÉ : le hotplug du daemon grabbe automatiquement les devices qui
+  apparaissent tardivement (preuve : hotplug grabbed Logitech en live).
+- Test reboot #1 : service OK, clavier OK, souris absente (probe fail) ->
+  c'est ce bug. Rebind manuel a immédiatement récupéré la souris.

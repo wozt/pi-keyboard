@@ -1,0 +1,15 @@
+[Unit]
+Description=pi-keyboard USB input recovery (Logitech probe retry)
+After=systemd-udev-settle.service
+Before=pkdaemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pk-usb-recovery.sh
+RemainAfterExit=no
+# never block boot on failure
+SuccessExitStatus=0 1
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target
