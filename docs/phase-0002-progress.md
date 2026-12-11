@@ -110,3 +110,15 @@ séquence spéciale (ctrl+numlock historiquement) — à vérifier sur evtest.
   apparaissent tardivement (preuve : hotplug grabbed Logitech en live).
 - Test reboot #1 : service OK, clavier OK, souris absente (probe fail) ->
   c'est ce bug. Rebind manuel a immédiatement récupéré la souris.
+
+## Test reboot #2 — VALIDÉ COMPLET (11/12/2025 nuit)
+
+Séquence automatique validée après reboot du Zero, zéro intervention :
+1. boot -> pkdaemon.service démarre seul (systemd, Restart=always)
+2. le dongle Logitech rate encore son probe (bug kernel/timing USB)
+3. pk-usb-recovery détecte l'absence, rebind -> "recovered after attempt 1"
+4. hotplug inotify du daemon grabbe la souris automatiquement
+5. daemon renégocie l'UART avec le Pico (resté alimenté par le PC)
+6. chaîne complète clavier+souris fonctionnelle (ev souris=795, rel=488)
+
+-> Le système est désormais COMPLÈTEMENT autonome au reboot.
