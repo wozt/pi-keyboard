@@ -111,4 +111,12 @@ UART firmware update verified
 
 ## Nom USB et affichage lsusb
 
-Le descripteur USB du périphérique est correctement `iProduct = "pico-keyboard"`, confirmé par `lsusb -v` et par `/sys/bus/usb/devices/*/product`. En revanche, la ligne courte de `lsusb` affiche `Generic pid.codes Test PID` parce qu'elle provient de la base système `usb.ids` pour le couple VID/PID `1209:0001`, pas du descripteur du périphérique. Faire afficher un nom personnalisé dans cette ligne courte exigerait un PID réellement enregistré/documenté dans `usb.ids` ; ce n'est pas contournable proprement par le firmware. Le couple `1209:0001` reste donc un identifiant de test pour la phase 0001.
+Le descripteur USB du périphérique est correctement `iProduct = "pico-keyboard"`, confirmé par `lsusb -v` et par `/sys/bus/usb/devices/*/product`. En revanche, la ligne courte de `lsusb` n'utilise pas ce descripteur : usbutils 018 interroge la hwdb udev (`ID_VENDOR_FROM_DATABASE` / `ID_MODEL_FROM_DATABASE`), alimentée en amont par `usb.ids`, où le couple `1209:0001` est enregistré comme `Generic pid.codes Test PID`.
+
+Solution retenue : règle hwdb locale `/etc/udev/hwdb.d/90-pico-keyboard.hwdb` installée par `tools/host/install-usb-names.sh` sur la machine hôte. Après installation, la ligne courte affiche :
+
+```text
+Bus 003 Device 055: ID 1209:0001 pi-keyboard pico-keyboard
+```
+
+Le format est le format standard vendeur + produit (comme `Logitech, Inc. M185...`). Cette correction est côté hôte et reproductible ; le couple `1209:0001` reste un identifiant de test pour la phase 0001.
