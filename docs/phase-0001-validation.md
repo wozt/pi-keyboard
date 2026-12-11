@@ -98,3 +98,17 @@ La validation électrique/fonctionnelle du chemin CYW43 est indirectement favora
 - Une corruption du bootloader, de la table de partitions ou du chemin de boot peut encore exiger une récupération BOOTSEL physique.
 - Le watchdog ne garantit pas la récupération de tous les blocages possibles.
 - Le test HID actuel est synthétique et ne journalise pas les frappes réelles.
+
+## Confirmation visuelle LED et alternance A/B
+
+L'utilisateur a confirmé visuellement la LED faiblement allumée pendant l'exécution applicative, puis le clignotement rapide pendant une mise à jour témoin. Cette mise à jour témoin a également fait passer la partition active de 1 à 0, confirmant l'alternance A/B :
+
+```text
+transfer finished in 4.80s
+final version: role application, active_partition 0, version PI-KEYBOARD 0001-B
+UART firmware update verified
+```
+
+## Nom USB et affichage lsusb
+
+Le descripteur USB du périphérique est correctement `iProduct = "pico-keyboard"`, confirmé par `lsusb -v` et par `/sys/bus/usb/devices/*/product`. En revanche, la ligne courte de `lsusb` affiche `Generic pid.codes Test PID` parce qu'elle provient de la base système `usb.ids` pour le couple VID/PID `1209:0001`, pas du descripteur du périphérique. Faire afficher un nom personnalisé dans cette ligne courte exigerait un PID réellement enregistré/documenté dans `usb.ids` ; ce n'est pas contournable proprement par le firmware. Le couple `1209:0001` reste donc un identifiant de test pour la phase 0001.
