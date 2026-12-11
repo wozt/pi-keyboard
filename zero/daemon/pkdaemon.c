@@ -1,18 +1,21 @@
 /*
- * pkdaemon - pi-keyboard phase 0001 critical-path daemon
+ * pkdaemon - pi-keyboard phase 0002 critical-path daemon
  *
  * Reads key events from the physical keyboard through evdev (exclusive
- * grab), translates them to HID reports and forwards them to the Pico
- * over UART using the pi-keyboard COBS/CRC32 protocol. Written in C,
- * event-driven (epoll), non-blocking UART, no allocation in the hot path.
+ * grab), applies configurable shortcuts, and routes HID reports according
+ * to the active mode (wired / wireless / both) to the Pico over UART
+ * and/or to wireless transports. Event-driven (epoll), non-blocking I/O,
+ * static memory only in the hot path.
  *
- * Key privacy: this daemon never logs key values. Diagnostics expose
- * counters and timing only.
+ * Privacy: this daemon never logs key values. Diagnostics expose counters
+ * and timing only.
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <netdb.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,13 +24,16 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <sched.h>
+#include <signal.h>
 
 #include "pk_protocol.h"
 #include "pk_keymap.h"
@@ -35,23 +41,67 @@
 #define PKD_MAX_INPUTS 8
 #define PKD_UART_TXBUF 2048
 #define PKD_MAX_EVENTS 32
-#define PKD_WATCHDOG_KICK_MS 500
+#define PKD_MAX_UDP_TARGETS 4
+#define PKD_MAX_CLIENTS 4
+#define PKD_LAT_SAMPLES 256
+#define PKD_CONFIG_PATH "/etc/pi-keyboard/pkdaemon.conf"
+#define PKD_CONFIG_FALLBACK "./pkdaemon.conf"
+#define PKD_CONTROL_SOCK "/run/pi-keyboard/control.sock"
+#define PKD_CONTROL_SOCK_FALLBACK "/tmp/pi-keyboard-control.sock"
+
+/* radio packet format: 'P' 'K' '0' '1' type seq16le payload */
+#define PKR_MAGIC0 'P'
+#define PKR_MAGIC1 'K'
+#define PKR_MAGIC2 '0'
+#define PKR_MAGIC3 '1'
+#define PKR_TYPE_KEYBOARD 1
+#define PKR_TYPE_CONSUMER 2
+#define PKR_TYPE_RELEASE_ALL 3
+
+enum pk_mode { MODE_WIRED = 0, MODE_WIRELESS = 1, MODE_BOTH = 2 };
 
 struct input_dev {
     int fd;
     char name[256];
 };
 
+struct udp_target {
+    int fd;
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    bool valid;
+    uint64_t tx_packets;
+    uint64_t tx_errors;
+};
+
 static struct input_dev inputs[PKD_MAX_INPUTS];
 static int input_count;
 static int uart_fd = -1;
 static int epoll_fd = -1;
-static volatile int running = 1;
+static volatile sig_atomic_t running = 1;
+
+/* configuration */
+static enum pk_mode mode = MODE_WIRED;
+static bool udp_enabled;
+static char config_path[256] = PKD_CONFIG_PATH;
+static char uart_path_cfg[64] = "/dev/serial0";
+static char match_cfg[128] = "Evision";
+static uint32_t baud_cfg = 2000000;
+static bool shortcut_enabled = true;
+static char sc_wired[64] = "ctrl+alt+1";
+static char sc_wireless[64] = "ctrl+alt+2";
+static char sc_both[64] = "ctrl+alt+3";
+static char sc_cycle[64] = "";
 
 /* UART TX ring buffer, static memory only */
 static uint8_t txbuf[PKD_UART_TXBUF];
-static size_t tx_head, tx_tail; /* head=write pos, tail=read pos */
+static size_t tx_head, tx_tail;
 static uint32_t tx_overruns;
+
+/* wireless */
+static struct udp_target udp_targets[PKD_MAX_UDP_TARGETS];
+static int udp_target_count;
+static uint16_t radio_seq = 1;
 
 /* keyboard state */
 static uint8_t mod_state;
@@ -59,6 +109,12 @@ static uint8_t key_slots[6];
 static uint16_t consumer_state;
 static bool kbd_dirty;
 static bool consumer_dirty;
+
+/* shortcut suppression: after a combo fires, swallow releases of keys
+   that were part of it */
+static uint8_t swallow_keys[16];
+static uint8_t swallow_modmask;
+static int swallow_count;
 
 /* protocol state */
 static uint16_t sequence = 1;
@@ -74,6 +130,11 @@ static uint64_t stat_evdev_to_uart_us_max;
 static uint64_t stat_completions;
 static uint64_t stat_roundtrip_us_total;
 static uint64_t stat_roundtrip_us_max;
+static uint64_t lat_ring[PKD_LAT_SAMPLES];
+static size_t lat_pos;
+static uint64_t stat_shortcuts;
+static uint64_t stat_mode_switches;
+static uint64_t started_us;
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -98,10 +159,7 @@ static int uart_open(const char *path, uint32_t baud) {
     int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) return -1;
     struct termios tio;
-    if (tcgetattr(fd, &tio) != 0) {
-        close(fd);
-        return -1;
-    }
+    if (tcgetattr(fd, &tio) != 0) { close(fd); return -1; }
     cfmakeraw(&tio);
     tio.c_cflag |= CLOCAL | CREAD;
     tio.c_cc[VMIN] = 0;
@@ -109,10 +167,7 @@ static int uart_open(const char *path, uint32_t baud) {
     speed_t spd = baud_constant(baud);
     cfsetispeed(&tio, spd);
     cfsetospeed(&tio, spd);
-    if (tcsetattr(fd, TCSANOW, &tio) != 0) {
-        close(fd);
-        return -1;
-    }
+    if (tcsetattr(fd, TCSANOW, &tio) != 0) { close(fd); return -1; }
     tcflush(fd, TCIOFLUSH);
     return fd;
 }
@@ -126,15 +181,9 @@ static int uart_set_baud(int fd, uint32_t baud) {
     return tcsetattr(fd, TCSANOW, &tio);
 }
 
-static size_t txbuf_used(void) {
-    return (tx_head - tx_tail) % PKD_UART_TXBUF;
-}
+static size_t txbuf_used(void) { return (tx_head - tx_tail) % PKD_UART_TXBUF; }
+static size_t txbuf_free(void) { return PKD_UART_TXBUF - 1 - txbuf_used(); }
 
-static size_t txbuf_free(void) {
-    return PKD_UART_TXBUF - 1 - txbuf_used();
-}
-
-/* queue bytes for transmission; drops on overflow, never blocks */
 static void txbuf_queue(const uint8_t *data, size_t len) {
     if (len > txbuf_free()) {
         tx_overruns++;
@@ -146,7 +195,6 @@ static void txbuf_queue(const uint8_t *data, size_t len) {
     }
 }
 
-/* drain as much as possible without blocking; returns true when empty */
 static bool txbuf_drain(void) {
     while (tx_tail != tx_head) {
         uint8_t chunk[256];
@@ -158,7 +206,6 @@ static bool txbuf_drain(void) {
         ssize_t wr = write(uart_fd, chunk, n);
         if (wr < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                /* put back what was not written */
                 tx_tail = (tx_tail + PKD_UART_TXBUF - n) % PKD_UART_TXBUF;
                 return false;
             }
@@ -184,6 +231,32 @@ static void send_frame(uint8_t type, const uint8_t *payload, uint16_t len) {
     if (n) txbuf_queue(encoded, n);
 }
 
+/* ---------- wireless UDP ---------- */
+
+static void udp_send_report(uint8_t type, const uint8_t *payload, size_t len) {
+    if (!udp_enabled) return;
+    uint8_t pkt[32];
+    pkt[0] = PKR_MAGIC0;
+    pkt[1] = PKR_MAGIC1;
+    pkt[2] = PKR_MAGIC2;
+    pkt[3] = PKR_MAGIC3;
+    pkt[4] = type;
+    pkt[5] = (uint8_t)(radio_seq & 0xff);
+    pkt[6] = (uint8_t)(radio_seq >> 8);
+    radio_seq++;
+    if (!radio_seq) radio_seq = 1;
+    memcpy(pkt + 7, payload, len);
+    size_t total = 7 + len;
+    for (int i = 0; i < udp_target_count; i++) {
+        struct udp_target *t = &udp_targets[i];
+        if (!t->valid) continue;
+        ssize_t n = sendto(t->fd, pkt, total, MSG_DONTWAIT,
+                           (struct sockaddr *)&t->addr, t->addrlen);
+        if (n < 0) t->tx_errors++;
+        else t->tx_packets++;
+    }
+}
+
 /* ---------- keyboard state -> HID reports ---------- */
 
 static void rebuild_keyboard_report(uint8_t out[8]) {
@@ -202,7 +275,6 @@ static void push_key(uint8_t hid) {
             return;
         }
     }
-    /* 6KRO overflow: phantom state, like a real keyboard; drop extra key */
 }
 
 static void release_key(uint8_t hid) {
@@ -215,12 +287,220 @@ static void release_key(uint8_t hid) {
     }
 }
 
-static void handle_key_event(uint16_t code, int32_t value, uint64_t event_ts_us) {
+/* ---------- outputs ---------- */
+
+static bool wired_active(void) { return mode == MODE_WIRED || mode == MODE_BOTH; }
+static bool wireless_active(void) { return mode == MODE_WIRELESS || mode == MODE_BOTH; }
+
+static void emit_keyboard_report(void) {
+    uint8_t report[8];
+    rebuild_keyboard_report(report);
+    if (wired_active()) {
+        send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
+    }
+    if (wireless_active()) {
+        udp_send_report(PKR_TYPE_KEYBOARD, report, sizeof(report));
+    }
+    stat_reports_sent++;
+}
+
+static void emit_consumer_report(void) {
+    uint8_t payload[2];
+    pk_put_u16le(payload, consumer_state);
+    if (wired_active()) {
+        send_frame(PK_MSG_HID_CONSUMER, payload, sizeof(payload));
+    }
+    if (wireless_active()) {
+        udp_send_report(PKR_TYPE_CONSUMER, payload, sizeof(payload));
+    }
+    stat_reports_sent++;
+}
+
+static void flush_reports(void) {
+    if (kbd_dirty) {
+        emit_keyboard_report();
+        kbd_dirty = false;
+    }
+    if (consumer_dirty) {
+        emit_consumer_report();
+        consumer_dirty = false;
+    }
+}
+
+/* release everything on all outputs; used on exit, UART loss, mode switch */
+static void release_all(void) {
+    mod_state = 0;
+    memset(key_slots, 0, sizeof(key_slots));
+    consumer_state = 0;
+    /* unconditional emission, not just dirty-flag based */
+    uint8_t report[8] = {0};
+    if (wired_active() || mode == MODE_WIRED) {
+        send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
+        uint8_t payload[2] = {0};
+        send_frame(PK_MSG_HID_CONSUMER, payload, sizeof(payload));
+    }
+    udp_send_report(PKR_TYPE_RELEASE_ALL, report, 0);
+    kbd_dirty = false;
+    consumer_dirty = false;
+}
+
+/* ---------- shortcuts ---------- */
+
+/* parse "ctrl+alt+shift+1" into modmask + hid key */
+static bool parse_combo(const char *spec, uint8_t *mods, uint8_t *key) {
+    *mods = 0;
+    *key = 0;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, "+", &save); tok; tok = strtok_r(NULL, "+", &save)) {
+        if (!strcmp(tok, "ctrl")) *mods |= 0x01 | 0x10;
+        else if (!strcmp(tok, "lctrl")) *mods |= 0x01;
+        else if (!strcmp(tok, "rctrl")) *mods |= 0x10;
+        else if (!strcmp(tok, "shift")) *mods |= 0x02 | 0x20;
+        else if (!strcmp(tok, "lshift")) *mods |= 0x02;
+        else if (!strcmp(tok, "rshift")) *mods |= 0x20;
+        else if (!strcmp(tok, "alt")) *mods |= 0x04 | 0x40;
+        else if (!strcmp(tok, "lalt")) *mods |= 0x04;
+        else if (!strcmp(tok, "ralt")) *mods |= 0x40;
+        else if (!strcmp(tok, "meta") || !strcmp(tok, "gui")) *mods |= 0x08 | 0x80;
+        else if (strlen(tok) == 1 && tok[0] >= 'a' && tok[0] <= 'z') *key = 0x04 + (uint8_t)(tok[0] - 'a');
+        else if (strlen(tok) == 1 && tok[0] >= '1' && tok[0] <= '9') *key = 0x1e + (uint8_t)(tok[0] - '1');
+        else if (!strcmp(tok, "0")) *key = 0x27;
+        else if (tok[0] == 'f' && atoi(tok + 1) >= 1 && atoi(tok + 1) <= 12) *key = 0x39 + (uint8_t)atoi(tok + 1);
+        else return false;
+    }
+    return *key != 0;
+}
+
+struct combo {
+    uint8_t mods;
+    uint8_t key;
+    bool valid;
+};
+
+static void swallow_add(uint8_t hid, uint8_t modbit) {
+    if (modbit) {
+        swallow_modmask |= modbit;
+        return;
+    }
+    if (swallow_count < 16) {
+        swallow_keys[swallow_count++] = hid;
+    }
+}
+
+static bool swallow_contains(uint8_t hid, uint8_t modbit) {
+    if (modbit) return (swallow_modmask & modbit) != 0;
+    for (int i = 0; i < swallow_count; i++) {
+        if (swallow_keys[i] == hid) return true;
+    }
+    return false;
+}
+
+static void swallow_remove(uint8_t hid, uint8_t modbit) {
+    if (modbit) {
+        swallow_modmask &= (uint8_t)~modbit;
+        return;
+    }
+    for (int i = 0; i < swallow_count; i++) {
+        if (swallow_keys[i] == hid) {
+            swallow_keys[i] = swallow_keys[--swallow_count];
+            return;
+        }
+    }
+}
+
+static bool combo_matches(const struct combo *c, uint8_t hid_key) {
+    if (!c->valid || c->key != hid_key) return false;
+    /* required modifier bits (treating left/right either) must all be down */
+    uint8_t need = c->mods;
+    if ((need & 0x01) || (need & 0x10)) {
+        if (!(mod_state & 0x11)) return false;
+        need &= (uint8_t)~0x11;
+    }
+    if ((need & 0x02) || (need & 0x20)) {
+        if (!(mod_state & 0x22)) return false;
+        need &= (uint8_t)~0x22;
+    }
+    if ((need & 0x04) || (need & 0x40)) {
+        if (!(mod_state & 0x44)) return false;
+        need &= (uint8_t)~0x44;
+    }
+    if ((need & 0x08) || (need & 0x80)) {
+        if (!(mod_state & 0x88)) return false;
+        need &= (uint8_t)~0x88;
+    }
+    if ((mod_state & need) != need) return false;
+    /* no extra modifiers allowed */
+    uint8_t allowed = 0;
+    if (c->mods & 0x11) allowed |= 0x11;
+    if (c->mods & 0x22) allowed |= 0x22;
+    if (c->mods & 0x44) allowed |= 0x44;
+    if (c->mods & 0x88) allowed |= 0x88;
+    if ((mod_state & (uint8_t)~allowed) != 0) return false;
+    return true;
+}
+
+static void switch_mode(enum pk_mode new_mode, const char *reason);
+
+static void fire_combo_action(const char *action) {
+    if (!strcmp(action, "mode-wired")) switch_mode(MODE_WIRED, "shortcut");
+    else if (!strcmp(action, "mode-wireless")) switch_mode(MODE_WIRELESS, "shortcut");
+    else if (!strcmp(action, "mode-both")) switch_mode(MODE_BOTH, "shortcut");
+    else if (!strcmp(action, "mode-cycle")) switch_mode((enum pk_mode)((mode + 1) % 3), "shortcut");
+    stat_shortcuts++;
+}
+
+static struct combo c_wired, c_wireless, c_both, c_cycle;
+
+static void reload_combos(void) {
+    c_wired.valid = parse_combo(sc_wired, &c_wired.mods, &c_wired.key);
+    c_wireless.valid = parse_combo(sc_wireless, &c_wireless.mods, &c_wireless.key);
+    c_both.valid = parse_combo(sc_both, &c_both.mods, &c_both.key);
+    c_cycle.valid = sc_cycle[0] ? parse_combo(sc_cycle, &c_cycle.mods, &c_cycle.key) : false;
+}
+
+/* returns true when the event must NOT be forwarded */
+static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t modbit) {
+    bool pressed = value != 0;
+
+    /* swallow releases/presses of keys that took part in a fired combo */
+    if (swallow_contains(hid, modbit)) {
+        if (!pressed) swallow_remove(hid, modbit);
+        return true;
+    }
+    if (!shortcut_enabled || !pressed || !hid) return false;
+    /* auto-repeat (value 2) of a swallowed key: swallow too */
+    /* combo detection only on fresh key presses */
+    const char *action = NULL;
+    if (combo_matches(&c_wired, hid)) action = "mode-wired";
+    else if (combo_matches(&c_wireless, hid)) action = "mode-wireless";
+    else if (combo_matches(&c_both, hid)) action = "mode-both";
+    else if (c_cycle.valid && combo_matches(&c_cycle, hid)) action = "mode-cycle";
+    if (!action) return false;
+
+    /* combo fired: suppress this key and the currently held modifiers */
+    swallow_add(hid, 0);
+    uint8_t mods = mod_state;
+    for (int b = 0; b < 8; b++) {
+        if (mods & (1u << b)) swallow_add(0, (uint8_t)(1u << b));
+    }
+    /* clean slate everywhere, then act */
+    release_all();
+    fire_combo_action(action);
+    return true;
+}
+
+static void handle_key_event(uint16_t code, int32_t value) {
     uint8_t hid = pk_linux_to_hid(code);
     uint8_t modbit = pk_linux_to_hid_modifier(code);
     uint16_t consumer = pk_linux_to_consumer(code);
     bool pressed = value != 0;
 
+    if (shortcut_filter(code, value, hid, modbit)) return;
+
+    /* key repeats (value 2): the HID boot protocol handles repeat host-side,
+       so repeats only matter to keep state consistent; state unchanged */
     if (modbit) {
         uint8_t before = mod_state;
         if (pressed) mod_state |= modbit;
@@ -229,49 +509,36 @@ static void handle_key_event(uint16_t code, int32_t value, uint64_t event_ts_us)
     } else if (hid) {
         if (pressed) push_key(hid);
         else release_key(hid);
-        kbd_dirty = true;
+        if (value != 2) kbd_dirty = true;
     } else if (consumer) {
         uint16_t before = consumer_state;
         if (pressed) consumer_state = consumer;
         else if (consumer_state == consumer) consumer_state = 0;
         if (before != consumer_state) consumer_dirty = true;
     }
-    (void)event_ts_us;
 }
 
-static void flush_reports(void) {
-    if (kbd_dirty) {
-        uint8_t report[8];
-        rebuild_keyboard_report(report);
-        send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
-        stat_reports_sent++;
-        kbd_dirty = false;
+/* ---------- mode switching ---------- */
+
+static const char *mode_name(enum pk_mode m) {
+    switch (m) {
+        case MODE_WIRED: return "wired";
+        case MODE_WIRELESS: return "wireless";
+        case MODE_BOTH: return "both";
     }
-    if (consumer_dirty) {
-        uint8_t payload[2];
-        pk_put_u16le(payload, consumer_state);
-        send_frame(PK_MSG_HID_CONSUMER, payload, sizeof(payload));
-        stat_reports_sent++;
-        consumer_dirty = false;
-    }
+    return "?";
 }
 
-/* release everything, used on exit and on UART loss */
-static void release_all(void) {
-    mod_state = 0;
-    memset(key_slots, 0, sizeof(key_slots));
-    consumer_state = 0;
-    kbd_dirty = true;
-    consumer_dirty = true;
-    flush_reports();
+static void switch_mode(enum pk_mode new_mode, const char *reason) {
+    if (new_mode == mode) return;
+    /* release everything on the OLD outputs before switching */
+    release_all();
+    mode = new_mode;
+    stat_mode_switches++;
+    fprintf(stderr, "pkdaemon: mode -> %s (%s)\n", mode_name(mode), reason);
 }
 
 /* ---------- evdev ---------- */
-
-static bool device_already_open(const char *path) {
-    (void)path;
-    return false;
-}
 
 static int open_keyboard_devices(const char *match_substring) {
     DIR *dir = opendir("/dev/input");
@@ -285,30 +552,17 @@ static int open_keyboard_devices(const char *match_substring) {
         int fd = open(path, O_RDONLY | O_NONBLOCK);
         if (fd < 0) continue;
         char name[256] = {0};
-        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
-            close(fd);
-            continue;
-        }
-        /* match configured keyboard, skip our own pico-keyboard output device */
-        if (strstr(name, "pico-keyboard") != NULL) {
-            close(fd);
-            continue;
-        }
-        if (match_substring && !strstr(name, match_substring)) {
-            close(fd);
-            continue;
-        }
-        /* must have key events */
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) { close(fd); continue; }
+        if (strstr(name, "pico-keyboard") != NULL) { close(fd); continue; }
+        if (strstr(name, "pkrecv") != NULL) { close(fd); continue; }
+        if (match_substring && !strstr(name, match_substring)) { close(fd); continue; }
         unsigned long evbits[(EV_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
         if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0 ||
             !(evbits[EV_KEY / (8 * sizeof(long))] & (1ul << (EV_KEY % (8 * sizeof(long)))))) {
             close(fd);
             continue;
         }
-        if (ioctl(fd, EVIOCGRAB, 1) < 0) {
-            close(fd);
-            continue;
-        }
+        if (ioctl(fd, EVIOCGRAB, 1) < 0) { close(fd); continue; }
         inputs[count].fd = fd;
         strncpy(inputs[count].name, name, sizeof(inputs[count].name) - 1);
         count++;
@@ -317,11 +571,9 @@ static int open_keyboard_devices(const char *match_substring) {
     return count;
 }
 
-/* ---------- UART RX handling ---------- */
+/* ---------- UART RX ---------- */
 
 static uint64_t last_hid_send_us;
-static bool hid_complete_pending;
-static uint64_t hid_roundtrip_us;
 
 static void on_frame(void *context, const pk_frame_t *frame) {
     (void)context;
@@ -330,8 +582,7 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         uint64_t delta = now_us() - last_hid_send_us;
         stat_roundtrip_us_total += delta;
         if (delta > stat_roundtrip_us_max) stat_roundtrip_us_max = delta;
-        hid_roundtrip_us = delta;
-        hid_complete_pending = false;
+        lat_ring[lat_pos++ % PKD_LAT_SAMPLES] = delta;
     }
 }
 
@@ -352,42 +603,321 @@ static void uart_read_available(void) {
     }
 }
 
+/* ---------- config file ---------- */
+
+static void config_trim(char *s) {
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static void config_apply(const char *key, const char *val);
+
+static void config_load(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        config_trim(line);
+        config_trim(eq + 1);
+        config_apply(line, eq + 1);
+    }
+    fclose(f);
+}
+
+static int udp_target_add(const char *hostport) {
+    if (udp_target_count >= PKD_MAX_UDP_TARGETS) return -1;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", hostport);
+    char *colon = strrchr(buf, ':');
+    const char *port = "7210";
+    if (colon) {
+        *colon = 0;
+        port = colon + 1;
+    }
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(buf, port, &hints, &res) != 0 || !res) return -1;
+    struct udp_target *t = &udp_targets[udp_target_count];
+    memcpy(&t->addr, res->ai_addr, res->ai_addrlen);
+    t->addrlen = (socklen_t)res->ai_addrlen;
+    freeaddrinfo(res);
+    t->fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (t->fd < 0) return -1;
+    t->valid = true;
+    udp_target_count++;
+    return 0;
+}
+
+static void config_apply(const char *key, const char *val) {
+    if (!strcmp(key, "mode")) {
+        if (!strcmp(val, "wireless")) mode = MODE_WIRELESS;
+        else if (!strcmp(val, "both")) mode = MODE_BOTH;
+        else mode = MODE_WIRED;
+    } else if (!strcmp(key, "udp_enabled")) {
+        udp_enabled = !strcmp(val, "1") || !strcmp(val, "yes");
+    } else if (!strcmp(key, "udp_target")) {
+        udp_target_add(val);
+    } else if (!strcmp(key, "match")) {
+        snprintf(match_cfg, sizeof(match_cfg), "%s", val);
+    } else if (!strcmp(key, "uart")) {
+        snprintf(uart_path_cfg, sizeof(uart_path_cfg), "%s", val);
+    } else if (!strcmp(key, "baud")) {
+        baud_cfg = (uint32_t)atoi(val);
+    } else if (!strcmp(key, "shortcut_wired")) {
+        snprintf(sc_wired, sizeof(sc_wired), "%s", val);
+    } else if (!strcmp(key, "shortcut_wireless")) {
+        snprintf(sc_wireless, sizeof(sc_wireless), "%s", val);
+    } else if (!strcmp(key, "shortcut_both")) {
+        snprintf(sc_both, sizeof(sc_both), "%s", val);
+    } else if (!strcmp(key, "shortcut_cycle")) {
+        snprintf(sc_cycle, sizeof(sc_cycle), "%s", val);
+    } else if (!strcmp(key, "shortcuts_enabled")) {
+        shortcut_enabled = !strcmp(val, "1") || !strcmp(val, "yes");
+    }
+}
+
+static void config_save(void) {
+    /* write through the control socket only; preserve simplicity with a
+       fixed layout */
+    char tmp[300];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", config_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        /* fallback path when /etc is not writable */
+        snprintf(config_path, sizeof(config_path), "%s", PKD_CONFIG_FALLBACK);
+        snprintf(tmp, sizeof(tmp), "%s.tmp", config_path);
+        f = fopen(tmp, "w");
+        if (!f) return;
+    }
+    fprintf(f, "mode=%s\n", mode_name(mode));
+    fprintf(f, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
+    fprintf(f, "match=%s\n", match_cfg);
+    fprintf(f, "uart=%s\n", uart_path_cfg);
+    fprintf(f, "baud=%u\n", baud_cfg);
+    fprintf(f, "shortcut_wired=%s\n", sc_wired);
+    fprintf(f, "shortcut_wireless=%s\n", sc_wireless);
+    fprintf(f, "shortcut_both=%s\n", sc_both);
+    fprintf(f, "shortcut_cycle=%s\n", sc_cycle);
+    fprintf(f, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
+    fclose(f);
+    rename(tmp, config_path);
+}
+
+/* ---------- control socket ---------- */
+
+static int control_fd = -1;
+static int clients[PKD_MAX_CLIENTS];
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static size_t build_status(char *out, size_t cap) {
+    size_t n = 0;
+    uint64_t sorted[PKD_LAT_SAMPLES];
+    size_t cnt = stat_completions < PKD_LAT_SAMPLES ? (size_t)stat_completions : PKD_LAT_SAMPLES;
+    for (size_t i = 0; i < cnt; i++) sorted[i] = lat_ring[i];
+    qsort(sorted, cnt, sizeof(uint64_t), cmp_u64);
+    uint64_t p50 = cnt ? sorted[cnt / 2] : 0;
+    uint64_t p95 = cnt ? sorted[(cnt * 95) / 100] : 0;
+    uint64_t p99 = cnt ? sorted[(cnt * 99) / 100] : 0;
+    uint64_t min = cnt ? sorted[0] : 0;
+    n += snprintf(out + n, cap - n, "mode=%s\n", mode_name(mode));
+    n += snprintf(out + n, cap - n, "uptime_s=%llu\n", (unsigned long long)((now_us() - started_us) / 1000000ull));
+    n += snprintf(out + n, cap - n, "inputs=%d\n", input_count);
+    n += snprintf(out + n, cap - n, "events=%llu\n", (unsigned long long)stat_events);
+    n += snprintf(out + n, cap - n, "reports=%llu\n", (unsigned long long)stat_reports_sent);
+    n += snprintf(out + n, cap - n, "uart_bytes=%llu\n", (unsigned long long)stat_uart_bytes);
+    n += snprintf(out + n, cap - n, "uart_overruns=%u\n", tx_overruns);
+    n += snprintf(out + n, cap - n, "uart_write_errors=%llu\n", (unsigned long long)stat_write_errors);
+    n += snprintf(out + n, cap - n, "hid_completions=%llu\n", (unsigned long long)stat_completions);
+    n += snprintf(out + n, cap - n, "roundtrip_min_us=%llu\n", (unsigned long long)min);
+    n += snprintf(out + n, cap - n, "roundtrip_avg_us=%llu\n",
+                  stat_completions ? (unsigned long long)(stat_roundtrip_us_total / stat_completions) : 0ull);
+    n += snprintf(out + n, cap - n, "roundtrip_p50_us=%llu\n", (unsigned long long)p50);
+    n += snprintf(out + n, cap - n, "roundtrip_p95_us=%llu\n", (unsigned long long)p95);
+    n += snprintf(out + n, cap - n, "roundtrip_p99_us=%llu\n", (unsigned long long)p99);
+    n += snprintf(out + n, cap - n, "roundtrip_max_us=%llu\n", (unsigned long long)stat_roundtrip_us_max);
+    n += snprintf(out + n, cap - n, "shortcuts=%llu\n", (unsigned long long)stat_shortcuts);
+    n += snprintf(out + n, cap - n, "mode_switches=%llu\n", (unsigned long long)stat_mode_switches);
+    n += snprintf(out + n, cap - n, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
+    for (int i = 0; i < udp_target_count; i++) {
+        n += snprintf(out + n, cap - n, "udp_target%d_tx=%llu\n", i, (unsigned long long)udp_targets[i].tx_packets);
+        n += snprintf(out + n, cap - n, "udp_target%d_err=%llu\n", i, (unsigned long long)udp_targets[i].tx_errors);
+    }
+    n += snprintf(out + n, cap - n, ".\n");
+    return n;
+}
+
+static void control_reply(int fd, const char *msg) {
+    size_t len = strlen(msg);
+    const char *p = msg;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n <= 0) break;
+        p += n;
+        len -= (size_t)n;
+    }
+}
+
+static void control_handle_command(int fd, char *line) {
+    config_trim(line);
+    if (!strncmp(line, "STATUS", 6)) {
+        static char buf[2048];
+        build_status(buf, sizeof(buf));
+        control_reply(fd, buf);
+    } else if (!strncmp(line, "SETMODE ", 8)) {
+        const char *m = line + 8;
+        enum pk_mode nm = mode;
+        if (!strcmp(m, "wired")) nm = MODE_WIRED;
+        else if (!strcmp(m, "wireless")) nm = MODE_WIRELESS;
+        else if (!strcmp(m, "both")) nm = MODE_BOTH;
+        else { control_reply(fd, "ERR unknown mode\n"); return; }
+        switch_mode(nm, "control");
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "GETMODE", 7)) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "mode=%s\n", mode_name(mode));
+        control_reply(fd, buf);
+    } else if (!strncmp(line, "SET ", 4)) {
+        char *eq = strchr(line + 4, '=');
+        if (!eq) { control_reply(fd, "ERR syntax\n"); return; }
+        *eq = 0;
+        config_trim(line + 4);
+        config_trim(eq + 1);
+        config_apply(line + 4, eq + 1);
+        reload_combos();
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "GETCONF", 7)) {
+        char buf[768];
+        int n = 0;
+        n += snprintf(buf + n, sizeof(buf) - n, "mode=%s\n", mode_name(mode));
+        n += snprintf(buf + n, sizeof(buf) - n, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
+        n += snprintf(buf + n, sizeof(buf) - n, "match=%s\n", match_cfg);
+        n += snprintf(buf + n, sizeof(buf) - n, "baud=%u\n", baud_cfg);
+        n += snprintf(buf + n, sizeof(buf) - n, "shortcut_wired=%s\n", sc_wired);
+        n += snprintf(buf + n, sizeof(buf) - n, "shortcut_wireless=%s\n", sc_wireless);
+        n += snprintf(buf + n, sizeof(buf) - n, "shortcut_both=%s\n", sc_both);
+        n += snprintf(buf + n, sizeof(buf) - n, "shortcut_cycle=%s\n", sc_cycle);
+        n += snprintf(buf + n, sizeof(buf) - n, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
+        n += snprintf(buf + n, sizeof(buf) - n, ".\n");
+        control_reply(fd, buf);
+    } else if (!strncmp(line, "PING", 4)) {
+        control_reply(fd, "PONG\n");
+    } else {
+        control_reply(fd, "ERR unknown\n");
+    }
+}
+
+static void control_accept(void) {
+    for (;;) {
+        int fd = accept4(control_fd, NULL, NULL, SOCK_NONBLOCK);
+        if (fd < 0) break;
+        int slot = -1;
+        for (int i = 0; i < PKD_MAX_CLIENTS; i++) {
+            if (clients[i] < 0) { slot = i; break; }
+        }
+        if (slot < 0) { close(fd); break; }
+        clients[slot] = fd;
+        struct epoll_event ev = { .events = EPOLLIN, .data.u32 = (uint32_t)(0x300 + slot) };
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev);
+    }
+}
+
+static void control_client_io(int slot) {
+    int fd = clients[slot];
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n <= 0) {
+        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+        close(fd);
+        clients[slot] = -1;
+        return;
+    }
+    buf[n] = 0;
+    /* one command per line; process the first line only per read burst
+       (commands are short and infrequent) */
+    char *nl = strchr(buf, '\n');
+    if (nl) *nl = 0;
+    control_handle_command(fd, buf);
+    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+    close(fd);
+    clients[slot] = -1;
+}
+
+static int control_open(void) {
+    const char *path = PKD_CONTROL_SOCK;
+    mkdir("/run/pi-keyboard", 0755);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un un = {0};
+    un.sun_family = AF_UNIX;
+    snprintf(un.sun_path, sizeof(un.sun_path), "%s", path);
+    unlink(path);
+    if (bind(fd, (struct sockaddr *)&un, sizeof(un)) < 0) {
+        snprintf(un.sun_path, sizeof(un.sun_path), "%s", PKD_CONTROL_SOCK_FALLBACK);
+        unlink(PKD_CONTROL_SOCK_FALLBACK);
+        if (bind(fd, (struct sockaddr *)&un, sizeof(un)) < 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    chmod(un.sun_path, 0666);
+    if (listen(fd, 4) < 0) { close(fd); return -1; }
+    return fd;
+}
+
 /* ---------- main ---------- */
+
+static void on_signal(int sig) {
+    (void)sig;
+    running = 0;
+}
 
 static void print_stats(void) {
     fprintf(stderr,
             "pkdaemon stats: events=%llu reports=%llu uart_bytes=%llu overruns=%u write_errors=%llu\n"
-            "  evdev_to_uart_us: avg=%llu max=%llu\n"
-            "  hid_roundtrip_us: n=%llu avg=%llu max=%llu\n",
+            "  hid_roundtrip_us: n=%llu avg=%llu max=%llu mode_switches=%llu shortcuts=%llu\n",
             (unsigned long long)stat_events,
             (unsigned long long)stat_reports_sent,
             (unsigned long long)stat_uart_bytes,
             tx_overruns,
             (unsigned long long)stat_write_errors,
-            stat_events ? (unsigned long long)(stat_evdev_to_uart_us_total / stat_events) : 0ull,
-            (unsigned long long)stat_evdev_to_uart_us_max,
             (unsigned long long)stat_completions,
             stat_completions ? (unsigned long long)(stat_roundtrip_us_total / stat_completions) : 0ull,
-            (unsigned long long)stat_roundtrip_us_max);
+            (unsigned long long)stat_roundtrip_us_max,
+            (unsigned long long)stat_mode_switches,
+            (unsigned long long)stat_shortcuts);
 }
 
 int main(int argc, char **argv) {
-    const char *uart_path = "/dev/serial0";
-    const char *match = "Evision";
-    uint32_t baud = 115200;
-    uint32_t target_baud = 0;
     bool realtime = false;
+    started_us = now_us();
+
+    config_load(PKD_CONFIG_PATH);
+    config_load(PKD_CONFIG_FALLBACK);
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--uart") && i + 1 < argc) uart_path = argv[++i];
-        else if (!strcmp(argv[i], "--match") && i + 1 < argc) match = argv[++i];
-        else if (!strcmp(argv[i], "--baud") && i + 1 < argc) baud = (uint32_t)atoi(argv[++i]);
+        if (!strcmp(argv[i], "--uart") && i + 1 < argc) snprintf(uart_path_cfg, sizeof(uart_path_cfg), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--match") && i + 1 < argc) snprintf(match_cfg, sizeof(match_cfg), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--baud") && i + 1 < argc) baud_cfg = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--rt")) realtime = true;
         else if (!strcmp(argv[i], "--help")) {
-            printf("usage: pkdaemon [--uart /dev/serial0] [--match Evision] [--baud 115200] [--rt]\n");
+            printf("usage: pkdaemon [--uart /dev/serial0] [--match Evision] [--baud 2000000] [--rt]\n");
             return 0;
         }
     }
-    target_baud = baud;
+    reload_combos();
 
     mlockall(MCL_CURRENT | MCL_FUTURE);
     if (realtime) {
@@ -397,15 +927,19 @@ int main(int argc, char **argv) {
         }
     }
 
-    uart_fd = uart_open(uart_path, 115200);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    for (int i = 0; i < PKD_MAX_CLIENTS; i++) clients[i] = -1;
+
+    uart_fd = uart_open(uart_path_cfg, 115200);
     if (uart_fd < 0) {
-        fprintf(stderr, "cannot open %s: %s\n", uart_path, strerror(errno));
+        fprintf(stderr, "cannot open %s: %s\n", uart_path_cfg, strerror(errno));
         return 1;
     }
 
-    input_count = open_keyboard_devices(match);
+    input_count = open_keyboard_devices(match_cfg);
     if (input_count <= 0) {
-        fprintf(stderr, "no keyboard input device matching '%s' found/grabbed\n", match);
+        fprintf(stderr, "no keyboard input device matching '%s' found/grabbed\n", match_cfg);
         close(uart_fd);
         return 1;
     }
@@ -413,15 +947,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "grabbed: %s\n", inputs[i].name);
     }
 
-    /* negotiate baudrate upward if requested */
-    if (target_baud != 115200) {
-        uint32_t baud_le = target_baud;
+    if (baud_cfg != 115200) {
         uint8_t payload[4];
-        pk_put_u32le(payload, baud_le);
+        pk_put_u32le(payload, baud_cfg);
         send_frame(PK_MSG_SET_BAUD, payload, 4);
         txbuf_drain();
         usleep(30000);
-        if (uart_set_baud(uart_fd, target_baud) == 0) {
+        if (uart_set_baud(uart_fd, baud_cfg) == 0) {
             tcflush(uart_fd, TCIOFLUSH);
         }
     }
@@ -441,8 +973,16 @@ int main(int argc, char **argv) {
     ev.data.u32 = 0x200;
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, uart_fd, &ev);
 
+    control_fd = control_open();
+    if (control_fd >= 0) {
+        ev.events = EPOLLIN;
+        ev.data.u32 = 0x400;
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, control_fd, &ev);
+    }
+
     pk_rx_parser_init(&parser, on_frame, on_error, NULL);
-    fprintf(stderr, "pkdaemon running baud=%u inputs=%d\n", target_baud ? target_baud : 115200, input_count);
+    fprintf(stderr, "pkdaemon running mode=%s baud=%u inputs=%d udp_targets=%d\n",
+            mode_name(mode), baud_cfg, input_count, udp_target_count);
 
     struct epoll_event events[PKD_MAX_EVENTS];
     while (running) {
@@ -457,6 +997,14 @@ int main(int argc, char **argv) {
                 uart_read_available();
                 continue;
             }
+            if (tag == 0x400) {
+                control_accept();
+                continue;
+            }
+            if ((tag & 0x300) == 0x300) {
+                control_client_io((int)(tag & 0xff));
+                continue;
+            }
             int idx = (int)(tag & 0xff);
             if (idx >= input_count) continue;
             struct input_event iev[32];
@@ -467,22 +1015,20 @@ int main(int argc, char **argv) {
                 for (int e = 0; e < count; e++) {
                     if (iev[e].type == EV_KEY) {
                         uint64_t t0 = now_us();
-                        handle_key_event((uint16_t)iev[e].code, iev[e].value, t0);
+                        handle_key_event((uint16_t)iev[e].code, iev[e].value);
                         stat_events++;
                         uint64_t t1 = now_us();
                         stat_evdev_to_uart_us_total += t1 - t0;
                         if (t1 - t0 > stat_evdev_to_uart_us_max) stat_evdev_to_uart_us_max = t1 - t0;
                     } else if (iev[e].type == EV_SYN && iev[e].code == SYN_REPORT) {
                         flush_reports();
+                        if (wired_active()) last_hid_send_us = now_us();
                     }
                 }
             }
         }
         flush_reports();
-        bool empty = txbuf_drain();
-        if (!empty) {
-            /* TX backlog: poll again quickly; epoll timeout handles it */
-        }
+        txbuf_drain();
     }
 
     release_all();
@@ -493,6 +1039,7 @@ int main(int argc, char **argv) {
         ioctl(inputs[i].fd, EVIOCGRAB, 0);
         close(inputs[i].fd);
     }
+    if (control_fd >= 0) close(control_fd);
     close(uart_fd);
     return 0;
 }
