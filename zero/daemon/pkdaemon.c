@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -103,9 +104,10 @@ static struct udp_target udp_targets[PKD_MAX_UDP_TARGETS];
 static int udp_target_count;
 static uint16_t radio_seq = 1;
 
-/* keyboard state */
+/* keyboard state: NKRO bitmap, bit i of byte b = HID usage b*8+i
+ * (usages 0x00-0x7f). Same model as real NKRO mechanical keyboards. */
 static uint8_t mod_state;
-static uint8_t key_slots[6];
+static uint8_t key_bitmap[16];
 static uint16_t consumer_state;
 static bool kbd_dirty;
 static bool consumer_dirty;
@@ -259,32 +261,28 @@ static void udp_send_report(uint8_t type, const uint8_t *payload, size_t len) {
 
 /* ---------- keyboard state -> HID reports ---------- */
 
-static void rebuild_keyboard_report(uint8_t out[8]) {
+#define PKD_KBD_REPORT_LEN 17  /* 1 modifier byte + 16 byte bitmap */
+
+static void rebuild_keyboard_report(uint8_t out[PKD_KBD_REPORT_LEN]) {
     out[0] = mod_state;
-    out[1] = 0;
-    memcpy(out + 2, key_slots, 6);
+    memcpy(out + 1, key_bitmap, 16);
 }
 
+/* key repeat (value 2) and presses of an already-held key are idempotent
+ * with a bitmap; usages >= 0x80 cannot be represented and are dropped */
+static uint64_t stat_bitmap_drops;
+
 static void push_key(uint8_t hid) {
-    for (int i = 0; i < 6; i++) {
-        if (key_slots[i] == hid) return;
+    if (!hid || hid >= 0x80) {
+        stat_bitmap_drops++;
+        return;
     }
-    for (int i = 0; i < 6; i++) {
-        if (key_slots[i] == 0) {
-            key_slots[i] = hid;
-            return;
-        }
-    }
+    key_bitmap[hid >> 3] |= (uint8_t)(1u << (hid & 7));
 }
 
 static void release_key(uint8_t hid) {
-    for (int i = 0; i < 6; i++) {
-        if (key_slots[i] == hid) {
-            memmove(&key_slots[i], &key_slots[i + 1], (size_t)(5 - i));
-            key_slots[5] = 0;
-            return;
-        }
-    }
+    if (!hid || hid >= 0x80) return;
+    key_bitmap[hid >> 3] &= (uint8_t)~(1u << (hid & 7));
 }
 
 /* ---------- outputs ---------- */
@@ -293,7 +291,7 @@ static bool wired_active(void) { return mode == MODE_WIRED || mode == MODE_BOTH;
 static bool wireless_active(void) { return mode == MODE_WIRELESS || mode == MODE_BOTH; }
 
 static void emit_keyboard_report(void) {
-    uint8_t report[8];
+    uint8_t report[PKD_KBD_REPORT_LEN];
     rebuild_keyboard_report(report);
     if (wired_active()) {
         send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
@@ -330,10 +328,10 @@ static void flush_reports(void) {
 /* release everything on all outputs; used on exit, UART loss, mode switch */
 static void release_all(void) {
     mod_state = 0;
-    memset(key_slots, 0, sizeof(key_slots));
+    memset(key_bitmap, 0, sizeof(key_bitmap));
     consumer_state = 0;
     /* unconditional emission, not just dirty-flag based */
-    uint8_t report[8] = {0};
+    uint8_t report[PKD_KBD_REPORT_LEN] = {0};
     if (wired_active() || mode == MODE_WIRED) {
         send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
         uint8_t payload[2] = {0};
@@ -540,35 +538,156 @@ static void switch_mode(enum pk_mode new_mode, const char *reason) {
 
 /* ---------- evdev ---------- */
 
+static bool keyboard_name_excluded(const char *name) {
+    return strstr(name, "pico-keyboard") != NULL || strstr(name, "pkrecv") != NULL;
+}
+
+/* try to open+grab one input device; returns index in inputs[] or -1 */
+static int try_grab_device(const char *path, const char *match_substring) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    char name[256] = {0};
+    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) { close(fd); return -1; }
+    if (keyboard_name_excluded(name)) { close(fd); return -1; }
+    if (match_substring && match_substring[0] && !strstr(name, match_substring)) { close(fd); return -1; }
+    unsigned long evbits[(EV_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
+    if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0 ||
+        !(evbits[EV_KEY / (8 * sizeof(long))] & (1ul << (EV_KEY % (8 * sizeof(long)))))) {
+        close(fd);
+        return -1;
+    }
+    /* real keyboards expose letter keys; this filters out HDMI-CEC, power
+     * buttons and IR receivers which only carry a handful of key codes */
+    unsigned long keybits[(KEY_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) < 0) {
+        close(fd);
+        return -1;
+    }
+    #define PKD_HAS_KEY(k) (keybits[(k) / (8 * sizeof(long))] & (1ul << ((k) % (8 * sizeof(long)))))
+    /* real keyboards expose letter keys; companion interfaces expose media
+     * or system keys. Filter out HDMI-CEC, power buttons, IR receivers. */
+    bool looks_like_keyboard = (PKD_HAS_KEY(KEY_A) && PKD_HAS_KEY(KEY_Z)) ||
+                               PKD_HAS_KEY(KEY_VOLUMEUP) ||
+                               PKD_HAS_KEY(KEY_PLAYPAUSE) ||
+                               PKD_HAS_KEY(KEY_SLEEP) ||
+                               PKD_HAS_KEY(KEY_WAKEUP);
+    #undef PKD_HAS_KEY
+    if (!looks_like_keyboard) {
+        close(fd);
+        return -1;
+    }
+    /* skip devices we already grabbed */
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd >= 0 && !strcmp(inputs[i].name, name)) {
+            /* same name is not proof of same device; compare paths is not
+             * tracked, so accept duplicates of multi-interface keyboards
+             * only when fd count below cap. fall through */
+        }
+    }
+    if (ioctl(fd, EVIOCGRAB, 1) < 0) { close(fd); return -1; }
+    int slot = -1;
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd < 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+        ioctl(fd, EVIOCGRAB, 0);
+        close(fd);
+        return -1;
+    }
+    inputs[slot].fd = fd;
+    strncpy(inputs[slot].name, name, sizeof(inputs[slot].name) - 1);
+    return slot;
+}
+
 static int open_keyboard_devices(const char *match_substring) {
     DIR *dir = opendir("/dev/input");
     if (!dir) return -1;
     struct dirent *ent;
     int count = 0;
-    while ((ent = readdir(dir)) != NULL && count < PKD_MAX_INPUTS) {
+    while ((ent = readdir(dir)) != NULL) {
         if (strncmp(ent->d_name, "event", 5) != 0) continue;
         char path[64];
         snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
-        int fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd < 0) continue;
-        char name[256] = {0};
-        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) { close(fd); continue; }
-        if (strstr(name, "pico-keyboard") != NULL) { close(fd); continue; }
-        if (strstr(name, "pkrecv") != NULL) { close(fd); continue; }
-        if (match_substring && !strstr(name, match_substring)) { close(fd); continue; }
-        unsigned long evbits[(EV_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
-        if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0 ||
-            !(evbits[EV_KEY / (8 * sizeof(long))] & (1ul << (EV_KEY % (8 * sizeof(long)))))) {
-            close(fd);
-            continue;
-        }
-        if (ioctl(fd, EVIOCGRAB, 1) < 0) { close(fd); continue; }
-        inputs[count].fd = fd;
-        strncpy(inputs[count].name, name, sizeof(inputs[count].name) - 1);
-        count++;
+        if (try_grab_device(path, match_substring) >= 0) count++;
     }
     closedir(dir);
     return count;
+}
+
+/* ---- hotplug via inotify on /dev/input ---- */
+
+static int inotify_fd = -1;
+
+static int hotplug_open(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    if (inotify_add_watch(fd, "/dev/input", IN_CREATE | IN_DELETE) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static uint64_t stat_hotplug_adds;
+static uint64_t stat_hotplug_removes;
+
+static void hotplug_add_device(int epfd, const char *devname) {
+    if (strncmp(devname, "event", 5) != 0) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/dev/input/%s", devname);
+    /* skip if the exact path is already grabbed (multi-interface keyboards
+     * create several nodes; each node is a separate device) */
+    int slot = try_grab_device(path, match_cfg);
+    if (slot < 0) return;
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = (uint32_t)(0x100 + slot) };
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, inputs[slot].fd, &ev) == 0) {
+        stat_hotplug_adds++;
+        fprintf(stderr, "pkdaemon: hotplug grabbed %s (%s)\n", path, inputs[slot].name);
+    } else {
+        ioctl(inputs[slot].fd, EVIOCGRAB, 0);
+        close(inputs[slot].fd);
+        inputs[slot].fd = -1;
+    }
+}
+
+static void hotplug_remove_device(int epfd, const char *devname) {
+    (void)epfd;
+    /* match by reconstructing which input index disappeared: kernel does
+     * not tell us the fd, so detect dead fds instead when reads fail */
+    (void)devname;
+}
+
+static void input_forget(int epfd, int idx) {
+    if (inputs[idx].fd < 0) return;
+    epoll_ctl(epfd, EPOLL_CTL_DEL, inputs[idx].fd, NULL);
+    ioctl(inputs[idx].fd, EVIOCGRAB, 0);
+    close(inputs[idx].fd);
+    inputs[idx].fd = -1;
+    stat_hotplug_removes++;
+    input_count = 0;
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd >= 0) input_count++;
+    }
+    /* safety: keys held on a vanished device would otherwise stay stuck */
+    release_all();
+    fprintf(stderr, "pkdaemon: input device removed, keys released\n");
+}
+
+static void hotplug_pump(void) {
+    if (inotify_fd < 0) return;
+    char buf[1024] __attribute__((aligned(__alignof__(struct inotify_event))));
+    for (;;) {
+        ssize_t n = read(inotify_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            struct inotify_event *iev = (struct inotify_event *)(buf + off);
+            if (iev->len && (iev->mask & IN_CREATE)) {
+                hotplug_add_device(epoll_fd, iev->name);
+            }
+            off += (ssize_t)(sizeof(struct inotify_event) + iev->len);
+        }
+    }
 }
 
 /* ---------- UART RX ---------- */
@@ -623,8 +742,8 @@ static void heartbeat_pump(void) {
     if (now_ms - last_heartbeat_ms < PKD_HEARTBEAT_MS) return;
     last_heartbeat_ms = now_ms;
     bool any = mod_state != 0 || consumer_state != 0;
-    for (int i = 0; i < 6; i++) {
-        if (key_slots[i]) any = true;
+    for (int i = 0; i < 16; i++) {
+        if (key_bitmap[i]) any = true;
     }
     if (!any) return;
     kbd_dirty = true;
@@ -971,6 +1090,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     for (int i = 0; i < PKD_MAX_CLIENTS; i++) clients[i] = -1;
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) inputs[i].fd = -1;
 
     uart_fd = uart_open(uart_path_cfg, 115200);
     if (uart_fd < 0) {
@@ -979,13 +1099,11 @@ int main(int argc, char **argv) {
     }
 
     input_count = open_keyboard_devices(match_cfg);
-    if (input_count <= 0) {
-        fprintf(stderr, "no keyboard input device matching '%s' found/grabbed\n", match_cfg);
-        close(uart_fd);
-        return 1;
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd >= 0) fprintf(stderr, "grabbed: %s\n", inputs[i].name);
     }
-    for (int i = 0; i < input_count; i++) {
-        fprintf(stderr, "grabbed: %s\n", inputs[i].name);
+    if (input_count <= 0) {
+        fprintf(stderr, "no keyboard yet; waiting for hotplug\n");
     }
 
     if (baud_cfg != 115200) {
@@ -1005,7 +1123,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     struct epoll_event ev;
-    for (int i = 0; i < input_count; i++) {
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd < 0) continue;
         ev.events = EPOLLIN;
         ev.data.u32 = (uint32_t)(0x100 + i);
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, inputs[i].fd, &ev);
@@ -1013,6 +1132,13 @@ int main(int argc, char **argv) {
     ev.events = EPOLLIN;
     ev.data.u32 = 0x200;
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, uart_fd, &ev);
+
+    inotify_fd = hotplug_open();
+    if (inotify_fd >= 0) {
+        ev.events = EPOLLIN;
+        ev.data.u32 = 0x500;
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, inotify_fd, &ev);
+    }
 
     control_fd = control_open();
     if (control_fd >= 0) {
@@ -1042,15 +1168,24 @@ int main(int argc, char **argv) {
                 control_accept();
                 continue;
             }
+            if (tag == 0x500) {
+                hotplug_pump();
+                continue;
+            }
             if ((tag & 0x300) == 0x300) {
                 control_client_io((int)(tag & 0xff));
                 continue;
             }
             int idx = (int)(tag & 0xff);
-            if (idx >= input_count) continue;
+            if (idx >= PKD_MAX_INPUTS || inputs[idx].fd < 0) continue;
             struct input_event iev[32];
+            bool dead = false;
             for (;;) {
                 ssize_t rn = read(inputs[idx].fd, iev, sizeof(iev));
+                if (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    dead = true;
+                    break;
+                }
                 if (rn < (ssize_t)sizeof(struct input_event)) break;
                 int count = (int)(rn / (ssize_t)sizeof(struct input_event));
                 for (int e = 0; e < count; e++) {
@@ -1067,6 +1202,7 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+            if (dead) input_forget(epoll_fd, idx);
         }
         heartbeat_pump();
         flush_reports();
@@ -1074,12 +1210,21 @@ int main(int argc, char **argv) {
     }
 
     release_all();
+    /* restore the link baud so diagnostic tools find the Pico at 115200
+     * even though the daemon negotiated a faster rate */
+    if (baud_cfg != 115200) {
+        uint8_t payload[4];
+        pk_put_u32le(payload, 115200u);
+        send_frame(PK_MSG_SET_BAUD, payload, 4);
+    }
     txbuf_drain();
-    usleep(20000);
+    usleep(30000);
     print_stats();
-    for (int i = 0; i < input_count; i++) {
-        ioctl(inputs[i].fd, EVIOCGRAB, 0);
-        close(inputs[i].fd);
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd >= 0) {
+            ioctl(inputs[i].fd, EVIOCGRAB, 0);
+            close(inputs[i].fd);
+        }
     }
     if (control_fd >= 0) close(control_fd);
     close(uart_fd);

@@ -44,7 +44,9 @@ static uint32_t loop_led_max_us;
 static uint32_t loop_usb_max_us;
 static bool kbd_active;
 static bool consumer_active;
-static uint8_t kbd_report[8];
+#define PK_KBD_REPORT_LEN 17u  /* 1 modifier byte + 16 byte usage bitmap */
+static uint8_t kbd_report[PK_KBD_REPORT_LEN];
+static uint8_t kbd_boot_protocol;
 static bool kbd_dirty;
 static uint8_t consumer_report[2];
 static bool consumer_dirty;
@@ -111,9 +113,12 @@ static void led_core1_main(void) {
     }
 }
 
-static bool report_all_neutral(const uint8_t *keys, uint8_t modifier) {
-    return modifier == 0 && keys[0] == 0 && keys[1] == 0 && keys[2] == 0 &&
-           keys[3] == 0 && keys[4] == 0 && keys[5] == 0;
+static bool report_all_neutral(const uint8_t *bitmap, uint8_t modifier) {
+    if (modifier != 0) return false;
+    for (int i = 0; i < 16; i++) {
+        if (bitmap[i] != 0) return false;
+    }
+    return true;
 }
 
 static void neutral_keyboard(void) {
@@ -131,7 +136,23 @@ static void neutral_keyboard(void) {
 static void hid_pump(void) {
     if (!tud_mounted()) return;
     if (kbd_dirty && tud_hid_n_ready(HID_INSTANCE_KEYBOARD)) {
-        if (tud_hid_n_keyboard_report(HID_INSTANCE_KEYBOARD, 0, kbd_report[0], kbd_report + 2)) {
+        bool sent;
+        if (kbd_boot_protocol) {
+            /* boot protocol hosts (BIOS/UEFI): convert the bitmap to the
+             * fixed 8-byte boot format, first six usages win */
+            uint8_t boot[8] = {0};
+            boot[0] = kbd_report[0];
+            int slot = 0;
+            for (int u = 0; u < 128 && slot < 6; u++) {
+                if (kbd_report[1 + (u >> 3)] & (1u << (u & 7))) {
+                    boot[2 + slot++] = (uint8_t)u;
+                }
+            }
+            sent = tud_hid_n_keyboard_report(HID_INSTANCE_KEYBOARD, 0, boot[0], boot + 2);
+        } else {
+            sent = tud_hid_n_report(HID_INSTANCE_KEYBOARD, 0, kbd_report, PK_KBD_REPORT_LEN);
+        }
+        if (sent) {
             kbd_dirty = false;
         }
     }
@@ -226,16 +247,16 @@ static void enter_update_mode(uint16_t sequence) {
 }
 
 static void handle_keyboard_report(const pk_frame_t *frame) {
-    if (frame->payload_len != 8) {
+    if (frame->payload_len != PK_KBD_REPORT_LEN) {
         rx_errors++;
         return;
     }
     hid_reports++;
     uint32_t now = time_us_32();
     last_hid_rx_us = now;
-    memcpy(kbd_report, frame->payload, 8);
+    memcpy(kbd_report, frame->payload, PK_KBD_REPORT_LEN);
     kbd_dirty = true;
-    kbd_active = !report_all_neutral(frame->payload + 2, frame->payload[0]);
+    kbd_active = !report_all_neutral(frame->payload + 1, frame->payload[0]);
     if (hid_ack_enabled) {
         hid_pending = true;
         hid_pending_seq = frame->sequence;
@@ -390,6 +411,17 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_
         uint8_t payload[1] = { buffer[0] };
         pk_uart_send(PK_MSG_HID_LED, 0, payload, sizeof(payload));
     }
+}
+
+void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol) {
+    if (instance == HID_INSTANCE_KEYBOARD) {
+        kbd_boot_protocol = protocol == HID_PROTOCOL_BOOT;
+    }
+}
+
+uint8_t tud_hid_get_protocol_cb(uint8_t instance) {
+    (void)instance;
+    return kbd_boot_protocol ? HID_PROTOCOL_BOOT : HID_PROTOCOL_REPORT;
 }
 
 int main(void) {

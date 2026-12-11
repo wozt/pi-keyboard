@@ -25,8 +25,44 @@ uint8_t const *tud_descriptor_device_cb(void) {
     return (uint8_t const *)&desc_device;
 }
 
+/* NKRO keyboard: 1 modifier byte + a 128-bit key bitmap (usages 0x00-0x7f,
+ * bit i of byte b = usage b*8+i) + the standard 5-bit LED output report.
+ * This is the design used by real NKRO mechanical keyboards. In boot
+ * protocol mode the firmware converts the bitmap to the fixed 8-byte boot
+ * format, so BIOS/UEFI keeps working. */
 static uint8_t const desc_hid_report_keyboard[] = {
-    TUD_HID_REPORT_DESC_KEYBOARD()
+    HID_USAGE_PAGE(HID_USAGE_PAGE_DESKTOP),
+    HID_USAGE(HID_USAGE_DESKTOP_KEYBOARD),
+    HID_COLLECTION(HID_COLLECTION_APPLICATION),
+        /* byte 0: 8 modifier bits */
+        HID_USAGE_PAGE(HID_USAGE_PAGE_KEYBOARD),
+        HID_USAGE_MIN(224),
+        HID_USAGE_MAX(231),
+        HID_LOGICAL_MIN(0),
+        HID_LOGICAL_MAX(1),
+        HID_REPORT_COUNT(8),
+        HID_REPORT_SIZE(1),
+        HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+        /* bytes 1-16: bitmap of usages 0x00-0x7f */
+        HID_USAGE_PAGE(HID_USAGE_PAGE_KEYBOARD),
+        HID_USAGE_MIN(0),
+        HID_USAGE_MAX(127),
+        HID_LOGICAL_MIN(0),
+        HID_LOGICAL_MAX(1),
+        HID_REPORT_COUNT(128),
+        HID_REPORT_SIZE(1),
+        HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+        /* output: 5 LED bits + padding */
+        HID_USAGE_PAGE(HID_USAGE_PAGE_LED),
+        HID_USAGE_MIN(1),
+        HID_USAGE_MAX(5),
+        HID_REPORT_COUNT(5),
+        HID_REPORT_SIZE(1),
+        HID_OUTPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+        HID_REPORT_COUNT(1),
+        HID_REPORT_SIZE(3),
+        HID_OUTPUT(HID_CONSTANT),
+    HID_COLLECTION_END
 };
 
 static uint8_t const desc_hid_report_consumer[] = {

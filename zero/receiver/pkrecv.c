@@ -65,7 +65,7 @@ static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
 
 /* currently-pressed state as reported by the wire */
 static uint8_t cur_mods;
-static uint8_t cur_keys[6];
+static uint8_t cur_bitmap[16]; /* NKRO bitmap, same layout as the wire */
 static uint16_t cur_consumer;
 static uint64_t last_packet_us;
 static uint16_t last_seq;
@@ -76,35 +76,21 @@ static const uint8_t mod_linux[8] = {
     KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_RIGHTALT, KEY_RIGHTMETA
 };
 
-/* apply a full keyboard report diffed against current state */
-static void apply_keyboard(int ufd, uint8_t mods, const uint8_t keys[6]) {
-    /* release keys that disappeared */
+/* apply a full NKRO keyboard report diffed against current state */
+static void apply_keyboard(int ufd, uint8_t mods, const uint8_t bitmap[16]) {
     for (int b = 0; b < 8; b++) {
         bool was = (cur_mods >> b) & 1, is = (mods >> b) & 1;
         if (was != is) emit(ufd, EV_KEY, mod_linux[b], is ? 1 : 0);
     }
-    for (int i = 0; i < 6; i++) {
-        uint8_t old = cur_keys[i];
-        if (!old) continue;
-        bool still = false;
-        for (int j = 0; j < 6; j++) if (keys[j] == old) still = true;
-        if (!still) {
-            uint16_t lc = pk_hid_to_linux(old);
-            if (lc) emit(ufd, EV_KEY, lc, 0);
-        }
-    }
-    for (int i = 0; i < 6; i++) {
-        uint8_t nk = keys[i];
-        if (!nk) continue;
-        bool was = false;
-        for (int j = 0; j < 6; j++) if (cur_keys[j] == nk) was = true;
-        if (!was) {
-            uint16_t lc = pk_hid_to_linux(nk);
-            if (lc) emit(ufd, EV_KEY, lc, 1);
-        }
+    for (int u = 0; u < 128; u++) {
+        bool was = (cur_bitmap[u >> 3] >> (u & 7)) & 1;
+        bool is = (bitmap[u >> 3] >> (u & 7)) & 1;
+        if (was == is) continue;
+        uint16_t lc = pk_hid_to_linux((uint8_t)u);
+        if (lc) emit(ufd, EV_KEY, lc, is ? 1 : 0);
     }
     cur_mods = mods;
-    memcpy(cur_keys, keys, 6);
+    memcpy(cur_bitmap, bitmap, 16);
     emit(ufd, EV_SYN, SYN_REPORT, 0);
 }
 
@@ -133,7 +119,7 @@ static uint16_t consumer_to_linux(uint16_t usage) {
 }
 
 static void release_all_local(int ufd) {
-    uint8_t empty[6] = {0};
+    uint8_t empty[16] = {0};
     apply_keyboard(ufd, 0, empty);
     if (cur_consumer) {
         uint16_t lc = consumer_to_linux(cur_consumer);
@@ -166,7 +152,7 @@ int main(int argc, char **argv) {
         uint64_t now = now_us();
         if (n < 0) {
             /* idle watchdog: release keys after 1000 ms of silence */
-            if ((cur_mods || cur_keys[0] || cur_consumer) && now - last_packet_us > 1000000ull) {
+            if ((cur_mods || cur_bitmap[0] || cur_consumer) && now - last_packet_us > 1000000ull) {
                 release_all_local(ufd);
             }
             continue;
@@ -181,8 +167,8 @@ int main(int argc, char **argv) {
         uint16_t seq = (uint16_t)(buf[5] | (buf[6] << 8));
         if (last_seq && seq != (uint16_t)(last_seq + 1)) stat_gaps++;
         last_seq = seq;
-        if (type == PKR_TYPE_KEYBOARD && n >= 15) {
-            apply_keyboard(ufd, buf[7], buf + 9);
+        if (type == PKR_TYPE_KEYBOARD && n >= 24) {
+            apply_keyboard(ufd, buf[7], buf + 8);
         } else if (type == PKR_TYPE_CONSUMER && n >= 9) {
             uint16_t usage = (uint16_t)(buf[7] | (buf[8] << 8));
             if (cur_consumer) {
