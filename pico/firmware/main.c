@@ -8,6 +8,7 @@
 #include "hardware/uart.h"
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
+#include "pico/flash.h"
 #include "pico/cyw43_arch.h"
 #include "tusb.h"
 
@@ -72,6 +73,9 @@ static bool led_core1_available;
 #define LED_PWM_PERIOD_MS 10u
 
 static void led_core1_main(void) {
+    /* required for flash_safe_execute on core0: without this registration
+     * the lockout never completes and safe flash writes always time out */
+    flash_safe_execute_core_init();
     led_core1_available = cyw43_arch_init() == 0;
     bool value = false;
     for (;;) {
@@ -202,13 +206,22 @@ static bool valid_baud(uint32_t baud) {
     return baud == 115200u || baud == 460800u || baud == 921600u || baud == 1000000u || baud == 2000000u;
 }
 
+static volatile bool bootctl_write_result;
+
+static void bootctl_write_update_trampoline(void *param) {
+    int8_t slot = *(const int8_t *)param;
+    bootctl_write_result = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_UPDATE, 1, slot, 0);
+}
+
 static void enter_update_mode(uint16_t sequence) {
-    pk_uart_send_ack(sequence, 0);
-    uart_tx_wait_blocking(uart0);
-    if (!pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_UPDATE, 1, active_partition, 0)) {
+    int8_t slot = active_partition;
+    bootctl_write_result = false;
+    int rc = flash_safe_execute(bootctl_write_update_trampoline, &slot, 500);
+    if (rc != 0 || !bootctl_write_result) {
         pk_uart_send_nack(sequence, 6);
         return;
     }
+    pk_uart_send_ack(sequence, 0);
     reboot_to_update = true;
 }
 
@@ -372,6 +385,10 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_
     (void)report_id;
     if (instance == HID_INSTANCE_KEYBOARD && report_type == HID_REPORT_TYPE_OUTPUT && bufsize >= 1) {
         keyboard_leds = buffer[0];
+        /* forward the host LED state to the daemon, which applies it to the
+         * physical keyboard LEDs through evdev */
+        uint8_t payload[1] = { buffer[0] };
+        pk_uart_send(PK_MSG_HID_LED, 0, payload, sizeof(payload));
     }
 }
 

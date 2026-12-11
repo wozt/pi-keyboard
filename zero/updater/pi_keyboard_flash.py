@@ -165,24 +165,26 @@ def enter_bootloader(uart: PicoUart) -> dict:
     if version.get("role") == "application":
         uart.ack(MSG_ENTER_UPDATE, timeout=1.0)
         time.sleep(1.0)
-    deadline = time.monotonic() + 5.0
+    # only an explicit GET_VERSION answer proving the bootloader role is
+    # acceptable here: bare ACKs can come from the application itself, which
+    # also handles ENTER_UPDATE, and would fool the rest of the update flow
+    deadline = time.monotonic() + 8.0
+    last_enter = 0.0
     while time.monotonic() < deadline:
-        try:
-            seq = uart.send(MSG_ENTER_UPDATE)
-        except serial.SerialException:
-            time.sleep(0.05)
-            continue
-        for frame in uart.read_frames(0.25):
-            if (frame.msg_type == MSG_ACK and frame.sequence == seq
-                    and time.monotonic() - enter_started >= 1.0):
-                return {"role": "bootloader", "version": "present", "protocol": "1.0"}
         try:
             version = get_version(uart, quiet=True)
             if version.get("role") == "bootloader":
                 return version
+            # still the application: re-request the transition periodically
+            if version.get("role") == "application" and time.monotonic() - last_enter > 1.0:
+                try:
+                    uart.ack(MSG_ENTER_UPDATE, timeout=0.6)
+                except Exception:
+                    pass
+                last_enter = time.monotonic()
         except Exception:
             pass
-        time.sleep(0.05)
+        time.sleep(0.1)
     raise TimeoutError("Pico did not enter bootloader update mode")
 
 

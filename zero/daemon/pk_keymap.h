@@ -26,9 +26,34 @@ static inline uint8_t pk_linux_to_hid_modifier(uint16_t code) {
 
 /* keyboard page usage, 0 when the key is not a keyboard-page key */
 static inline uint8_t pk_linux_to_hid(uint16_t code) {
-    if (code >= KEY_A && code <= KEY_Z) return (uint8_t)(0x04 + (code - KEY_A));
     if (code >= KEY_1 && code <= KEY_9) return (uint8_t)(0x1e + (code - KEY_1));
     switch (code) {
+        case KEY_A: return 0x04;
+        case KEY_B: return 0x05;
+        case KEY_C: return 0x06;
+        case KEY_D: return 0x07;
+        case KEY_E: return 0x08;
+        case KEY_F: return 0x09;
+        case KEY_G: return 0x0a;
+        case KEY_H: return 0x0b;
+        case KEY_I: return 0x0c;
+        case KEY_J: return 0x0d;
+        case KEY_K: return 0x0e;
+        case KEY_L: return 0x0f;
+        case KEY_M: return 0x10;
+        case KEY_N: return 0x11;
+        case KEY_O: return 0x12;
+        case KEY_P: return 0x13;
+        case KEY_Q: return 0x14;
+        case KEY_R: return 0x15;
+        case KEY_S: return 0x16;
+        case KEY_T: return 0x17;
+        case KEY_U: return 0x18;
+        case KEY_V: return 0x19;
+        case KEY_W: return 0x1a;
+        case KEY_X: return 0x1b;
+        case KEY_Y: return 0x1c;
+        case KEY_Z: return 0x1d;
         case KEY_0:          return 0x27;
         case KEY_ENTER:      return 0x28;
         case KEY_ESC:        return 0x29;

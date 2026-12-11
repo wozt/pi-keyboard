@@ -583,12 +583,53 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         stat_roundtrip_us_total += delta;
         if (delta > stat_roundtrip_us_max) stat_roundtrip_us_max = delta;
         lat_ring[lat_pos++ % PKD_LAT_SAMPLES] = delta;
+    } else if (frame->type == PK_MSG_HID_LED && frame->payload_len >= 1) {
+        /* host-driven keyboard LEDs, forwarded by the Pico: apply them to
+         * the physical keyboards. HID bit order: 0=num 1=caps 2=scroll */
+        uint8_t leds = frame->payload[0];
+        for (int i = 0; i < input_count; i++) {
+            struct input_event ev = {0};
+            ev.type = EV_LED;
+            ev.code = LED_NUML;
+            ev.value = (leds >> 0) & 1;
+            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { /* best effort */ }
+            ev.code = LED_CAPSL;
+            ev.value = (leds >> 1) & 1;
+            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
+            ev.code = LED_SCROLLL;
+            ev.value = (leds >> 2) & 1;
+            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
+        }
     }
 }
 
 static void on_error(void *context, uint8_t error) {
     (void)context;
     (void)error;
+}
+
+/* heartbeat: while any key is held, re-emit the current state every
+ * PKD_HEARTBEAT_MS so the firmware communication-loss timeout does not
+ * release keys that are simply being held. Reports are idempotent state,
+ * so duplicates are harmless. Reference: HID 1.11 typematic is host-side,
+ * the device only reports held state. */
+#define PKD_HEARTBEAT_MS 100
+static uint64_t last_heartbeat_ms;
+
+static void heartbeat_pump(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now_ms = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+    if (now_ms - last_heartbeat_ms < PKD_HEARTBEAT_MS) return;
+    last_heartbeat_ms = now_ms;
+    bool any = mod_state != 0 || consumer_state != 0;
+    for (int i = 0; i < 6; i++) {
+        if (key_slots[i]) any = true;
+    }
+    if (!any) return;
+    kbd_dirty = true;
+    if (consumer_state) consumer_dirty = true;
+    flush_reports();
 }
 
 static void uart_read_available(void) {
@@ -1027,6 +1068,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        heartbeat_pump();
         flush_reports();
         txbuf_drain();
     }
