@@ -44,3 +44,31 @@
   release_all pour le cas exit) — à relire.
 - compile pkrecv cible : hôte distant Linux quelconque (tester sur le PC
   local d'abord).
+
+## Validation clavier réel (11/12/2025 soir) — VALIDÉ
+
+- Frappe quotidienne complète à travers la chaîne (message tapé par l'utilisateur).
+- Toutes les lettres corrigées (bug ordre de scan Linux vs alphabétique HID).
+- Appui long : répétition continue validée (heartbeat 100 ms dans le daemon).
+- Multi-appuis : NKRO bitmap 128 touches implémenté de bout en bout
+  (descripteur custom, conversion boot protocol dans le firmware pour BIOS).
+- LEDs caps/num : chaîne complète validée. PC envoie output report au
+  pico-keyboard -> Pico forwarde via UART (PK_MSG_HID_LED) -> daemon écrit
+  EV_LED dans le clavier physique. Bug clé : le daemon ouvrait les devices
+  en O_RDONLY, les écritures LED échouaient silencieusement (corrigé O_RDWR).
+- Arrêt défil / scroll lock : ignoré volontairement. Preuve par evtest que
+  le clavier Evision n'émet AUCUN événement pour cette touche (matériel),
+  et Linux/Wayland ignore scroll lock même avec un clavier en direct.
+- Hotplug validé en architecture (inotify), à tester plus en profondeur.
+- Limitation restante : la limite de rollover constatée dépend de la matrice
+  du clavier physique branché, pas de notre chaîne (128 usages NKRO).
+
+## DÉCISION DESIGN POUR LA SUITE (à implémenter)
+
+**La touche Pause/Attn (Pause/Break) est la "special key" remplaçant Fn.**
+Elle doit être TOTALEMENT bypassée : jamais transmise aux destinataires,
+elle sert de touche modificatrice pour les raccourcis système
+(Pause+1/2/3 pour les modes, etc.). Le daemon doit l'intercepter comme
+modificateur spécial dans le moteur de raccourcis. Linux KEY_PAUSE = 119,
+HID usage 0x48. Attention : certains claviers émettent Pause avec une
+séquence spéciale (ctrl+numlock historiquement) — à vérifier sur evtest.

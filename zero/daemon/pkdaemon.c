@@ -134,6 +134,7 @@ static uint64_t stat_roundtrip_us_total;
 static uint64_t stat_roundtrip_us_max;
 static uint64_t lat_ring[PKD_LAT_SAMPLES];
 static size_t lat_pos;
+static uint64_t stat_led_frames;
 static uint64_t stat_shortcuts;
 static uint64_t stat_mode_switches;
 static uint64_t started_us;
@@ -544,7 +545,8 @@ static bool keyboard_name_excluded(const char *name) {
 
 /* try to open+grab one input device; returns index in inputs[] or -1 */
 static int try_grab_device(const char *path, const char *match_substring) {
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    /* O_RDWR: LED feedback events are written back to the device */
+    int fd = open(path, O_RDWR | O_NONBLOCK);
     if (fd < 0) return -1;
     char name[256] = {0};
     if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) { close(fd); return -1; }
@@ -703,6 +705,7 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         if (delta > stat_roundtrip_us_max) stat_roundtrip_us_max = delta;
         lat_ring[lat_pos++ % PKD_LAT_SAMPLES] = delta;
     } else if (frame->type == PK_MSG_HID_LED && frame->payload_len >= 1) {
+        stat_led_frames++;
         /* host-driven keyboard LEDs, forwarded by the Pico: apply them to
          * the physical keyboards. HID bit order: 0=num 1=caps 2=scroll */
         uint8_t leds = frame->payload[0];
@@ -717,6 +720,10 @@ static void on_frame(void *context, const pk_frame_t *frame) {
             if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
             ev.code = LED_SCROLLL;
             ev.value = (leds >> 2) & 1;
+            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
+            ev.type = EV_SYN;
+            ev.code = SYN_REPORT;
+            ev.value = 0;
             if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
         }
     }
@@ -907,6 +914,7 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "roundtrip_p95_us=%llu\n", (unsigned long long)p95);
     n += snprintf(out + n, cap - n, "roundtrip_p99_us=%llu\n", (unsigned long long)p99);
     n += snprintf(out + n, cap - n, "roundtrip_max_us=%llu\n", (unsigned long long)stat_roundtrip_us_max);
+    n += snprintf(out + n, cap - n, "led_frames=%llu\n", (unsigned long long)stat_led_frames);
     n += snprintf(out + n, cap - n, "shortcuts=%llu\n", (unsigned long long)stat_shortcuts);
     n += snprintf(out + n, cap - n, "mode_switches=%llu\n", (unsigned long long)stat_mode_switches);
     n += snprintf(out + n, cap - n, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
