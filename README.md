@@ -13,8 +13,8 @@ Phase 0001 : socle hybride Raspberry Pi Zero 2 W ↔ Raspberry Pi Pico 2 W.
 Sur le Zero, après synchronisation du dépôt :
 
 ```sh
-python3 zero/updater/pi_keyboard_flash.py info
-python3 zero/updater/pi_keyboard_flash.py update build/pico/pk_firmware_0001b.bin
+pi-keyboard-flash info
+pi-keyboard-flash update build/pico/pk_firmware_0001b.bin
 python3 zero/updater/pi_keyboard_flash.py reboot
 ```
 

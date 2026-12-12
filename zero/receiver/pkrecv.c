@@ -73,8 +73,9 @@ static uint8_t cur_mods;
 static uint8_t cur_bitmap[16]; /* NKRO bitmap, same layout as the wire */
 static uint16_t cur_consumer;
 static uint64_t last_packet_us;
+static uint64_t last_stats_us;
 static uint16_t last_seq;
-static uint64_t stat_packets, stat_bad, stat_gaps;
+static uint64_t stat_packets, stat_bad, stat_gaps, stat_reorder, stat_releases;
 
 static const uint8_t mod_linux[8] = {
     KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTMETA,
@@ -176,6 +177,7 @@ int main(int argc, char **argv) {
     if (bind(sfd, (struct sockaddr *)&sin, sizeof(sin)) < 0) { perror("bind"); return 1; }
     fprintf(stderr, "pkrecv listening udp/%d\n", port);
     last_packet_us = now_us();
+    last_stats_us = last_packet_us;
     for (;;) {
         uint8_t buf[64];
         struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
@@ -184,8 +186,21 @@ int main(int argc, char **argv) {
         uint64_t now = now_us();
         if (n < 0) {
             /* idle watchdog: release keys after 1000 ms of silence */
-            if ((cur_mods || cur_bitmap[0] || cur_consumer) && now - last_packet_us > 1000000ull) {
+            bool any_key = cur_mods || cur_consumer || cur_mouse_buttons;
+            if (!any_key)
+                for (int i = 0; i < 16; i++)
+                    if (cur_bitmap[i]) { any_key = true; break; }
+            if (any_key && now - last_packet_us > 1000000ull) {
                 release_all_local(ufd);
+                stat_releases++;
+            }
+            /* periodic diagnostics, counters only */
+            if (now - last_stats_us > 60000000ull) {
+                last_stats_us = now;
+                fprintf(stderr, "pkrecv stats: packets=%llu bad=%llu gaps=%llu reordered=%llu watchdog_releases=%llu\n",
+                        (unsigned long long)stat_packets, (unsigned long long)stat_bad,
+                        (unsigned long long)stat_gaps, (unsigned long long)stat_reorder,
+                        (unsigned long long)stat_releases);
             }
             continue;
         }
@@ -197,7 +212,16 @@ int main(int argc, char **argv) {
         last_packet_us = now;
         uint8_t type = buf[4];
         uint16_t seq = (uint16_t)(buf[5] | (buf[6] << 8));
-        if (last_seq && seq != (uint16_t)(last_seq + 1)) stat_gaps++;
+        if (last_seq) {
+            int16_t delta = (int16_t)(seq - last_seq);
+            if (delta <= 0) {
+                /* reordered or duplicate: keyboard/mouse reports carry full
+                   state, so applying an older one would resurrect keys */
+                stat_reorder++;
+                continue;
+            }
+            if (delta != 1) stat_gaps++;
+        }
         last_seq = seq;
         if (type == PKR_TYPE_KEYBOARD && n >= 24) {
             apply_keyboard(ufd, buf[7], buf + 8);
