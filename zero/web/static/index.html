@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0004c4">
+<link rel="stylesheet" href="/style.css?v=0004d1">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -140,8 +140,21 @@
     <span id="net-result"></span>
     <h2>Statistiques UDP</h2>
     <table id="net-stats"><tbody></tbody></table>
-    <h2>Wi-Fi Pico / Bluetooth</h2>
-    <p class="info-box">Transports en cours de développement — indisponibles pour l'instant.</p>
+    <h2>Wi-Fi natif du Pico (0004-D)</h2>
+    <div id="picowifi-body" class="kv-block"><p class="info-box">état en cours de lecture…</p></div>
+    <table class="sc-table"><tbody>
+      <tr><td>SSID</td><td><input id="pw-ssid" size="22" placeholder="nom du réseau" autocomplete="off"></td></tr>
+      <tr><td>Mot de passe</td><td><input id="pw-pass" type="password" size="22" placeholder="jamais stocké sur le zero" autocomplete="new-password"></td></tr>
+    </tbody></table>
+    <div class="btn-row">
+      <button class="action" onclick="picoWifiProvision()">Provisionner le Pico</button>
+      <button class="action" onclick="picoWifiCtrl(true)">Activer</button>
+      <button class="action" onclick="picoWifiCtrl(false)">Désactiver</button>
+    </div>
+    <span id="pw-msg"></span>
+    <p class="info-box">le mot de passe est transmis au pico qui le persiste dans
+    son propre flash — il n'est ni stocké ni lisible sur le zero. les destinataires
+    se configurent par pc dans la section « pc &amp; routage » (endpoint udp-pico).</p>
   </section>
 
   <section id="tab-admin" class="cadre"><h2 class="cadre-titre">Maintenance</h2>
@@ -165,6 +178,6 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0004c4"></script>
+<script src="/app.js?v=0004d1"></script>
 </body>
 </html>

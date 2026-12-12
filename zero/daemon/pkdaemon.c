@@ -1665,8 +1665,10 @@ static void config_save(void) {
         fprintf(f, "pcbroadcast=%s|%d\n", pc->id, pc->broadcast ? 1 : 0);
         for (int e = 0; e < pc->ep_count; e++) {
             if (!pc->ep[e].enabled) continue;
-            if (pc->ep[e].type == PKRT_UDP_ZERO || pc->ep[e].type == PKRT_UDP_PICO)
+            if (pc->ep[e].type == PKRT_UDP_ZERO)
                 fprintf(f, "pcudp=%s|%s|%d\n", pc->id, pc->ep[e].target, pc->ep[e].sub_prio);
+            else if (pc->ep[e].type == PKRT_UDP_PICO)
+                fprintf(f, "pcpicoudp=%s|%s\n", pc->id, pc->ep[e].target);
             else if (pc->ep[e].type == PKRT_BT_ZERO)
                 fprintf(f, "pcbt=%s|%s\n", pc->id, pc->ep[e].target);
         }

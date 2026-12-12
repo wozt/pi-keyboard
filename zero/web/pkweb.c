@@ -584,13 +584,52 @@ static void route_api(request_t *r) {
         return;
     }
 
+    if (!strcmp(path, "/api/picowifi")) {
+        if (is_post) {
+            /* provisioning: ssid + mot de passe poussés au pico. le pass
+             * transite en mémoire seulement — jamais journalisé ni relu */
+            char ssid[48] = {0}, pass[80] = {0};
+            json_get_string(r->body, "ssid", ssid, sizeof(ssid));
+            json_get_string(r->body, "pass", pass, sizeof(pass));
+            if (!ssid[0]) {
+                send_json(r->fd, 400, "{\"error\":\"ssid manquant\"}");
+                return;
+            }
+            char cmd[180];
+            snprintf(cmd, sizeof(cmd), "PICOWIFI %s %s", ssid, pass);
+            memset(pass, 0, sizeof(pass));
+            char reply[512];
+            daemon_cmd(cmd, reply, sizeof(reply));
+            memset(cmd, 0, sizeof(cmd));
+            send_json(r->fd, 200, "{\"ok\":true}");
+            return;
+        }
+        char reply[512];
+        if (daemon_cmd("PICOWIFISTATUS", reply, sizeof(reply)) < 0) {
+            send_json(r->fd, 200, "{\"state\":\"offline\"}");
+            return;
+        }
+        /* format: state=x rssi=N ip=a.b.c.d tx=N drop_ring=N ... */
+        char state[16] = "off";
+        int rssi = 0, a = 0, b = 0, c = 0, d = 0;
+        unsigned tx = 0, dr = 0, dl = 0, errs = 0, rc = 0;
+        sscanf(reply, "state=%15s rssi=%d ip=%d.%d.%d.%d tx=%u drop_ring=%u drop_link=%u errs=%u reconnects=%u",
+               state, &rssi, &a, &b, &c, &d, &tx, &dr, &dl, &errs, &rc);
+        char out[512];
+        snprintf(out, sizeof(out),
+            "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%d.%d.%d.%d\",\"tx\":%u,\"drop_ring\":%u,\"drop_link\":%u,\"errors\":%u,\"reconnects\":%u}",
+            state, rssi, a, b, c, d, tx, dr, dl, errs, rc);
+        send_json(r->fd, 200, out);
+        return;
+    }
+
     if (is_post && !strcmp(path, "/api/pc-cmd")) {
         /* passthrough contrôlé des commandes du moteur multi-PC —
          * whitelist explicite, rien d'autre ne passe */
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCACTIVE ", "ROUTEMODE ",
             "PCUDPADD ", "PCUSB ", "PCBROADCAST ", "PCSUBPRIO ", "PCENABLE ",
-            "BTPAIR", "PCBTADD ",
+            "BTPAIR", "PCBTADD ", "PICOWIFICTRL ", "PCPICOUDP ",
             NULL
         };
         char cmd[200] = {0};

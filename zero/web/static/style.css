@@ -110,3 +110,10 @@ main { padding: 0 14px 20px; max-width: none; }
   .tab { padding: 7px 9px; font-size: 13px; }
   main { padding: 0 8px 16px; }
 }
+
+/* blocs clé/valeur (wi-fi pico, états détaillés) */
+.kv-block { margin: 6px 0; }
+.kv { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 13px; }
+.kv .k { color: #7d8aa0; }
+.kv .v { text-align: right; word-break: break-all; }
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 4px; }
