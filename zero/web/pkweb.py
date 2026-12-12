@@ -10,6 +10,8 @@ exists; read-only endpoints are open on the LAN.
 
 Privacy: this service never sees key contents, only daemon counters.
 """
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -20,7 +22,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DAEMON_SOCK_CANDIDATES = ["/run/pi-keyboard/control.sock", "/tmp/pi-keyboard-control.sock"]
-TOKEN_FILE = "/etc/pi-keyboard/web-token"
+PASSWORD_FILE = "/etc/pi-keyboard/web-password"  # sha256 hex of the admin password
+DEFAULT_PASSWORD = "changeme"
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 UPDATER = "/home/wozt/pi-keyboard/zero/updater/pi_keyboard_flash.py"
 FIRMWARE_GLOB = "/tmp/pk_firmware_upload.bin"
@@ -67,12 +70,20 @@ def kv_parse(text):
     return out
 
 
-def load_token():
+def password_hash(password):
+    return hashlib.sha256(password.encode()).hexdigest()
+
+
+def stored_hash():
     try:
-        with open(TOKEN_FILE) as f:
+        with open(PASSWORD_FILE) as f:
             return f.read().strip()
     except OSError:
-        return None
+        return password_hash(DEFAULT_PASSWORD)
+
+
+def check_password(pw):
+    return hmac.compare_digest(password_hash(pw), stored_hash())
 
 
 def get_status():
@@ -157,11 +168,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _authorized(self):
-        token = load_token()
-        if not token:
-            return True  # no token configured: LAN-trusted
         auth = self.headers.get("Authorization", "")
-        return auth == "Bearer " + token
+        return auth.startswith("Bearer ") and check_password(auth[7:])
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -184,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/update-status":
             self._json(update_state)
         elif path == "/api/auth-needed":
-            self._json({"token_required": load_token() is not None})
+            self._json({"default_password": stored_hash() == password_hash(DEFAULT_PASSWORD)})
         else:
             self._static(path)
 
@@ -211,6 +219,20 @@ class Handler(BaseHTTPRequestHandler):
                 reply = daemon_cmd("SET %s=%s" % (key, val))
                 results[key] = reply.strip()
             self._json(results)
+        elif path == "/api/password":
+            if not self._authorized():
+                return self._json({"error": "unauthorized"}, 401)
+            body = json.loads(self._read_body() or b"{}")
+            new = body.get("new", "")
+            if len(new) < 4:
+                return self._json({"error": "mot de passe trop court (min 4)"}, 400)
+            os.makedirs("/etc/pi-keyboard", exist_ok=True)
+            tmp = PASSWORD_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(password_hash(new))
+            os.chmod(tmp, 0o600)
+            os.rename(tmp, PASSWORD_FILE)
+            self._json({"result": "OK"})
         elif path == "/api/daemon/restart":
             if not self._authorized():
                 return self._json({"error": "unauthorized"}, 401)

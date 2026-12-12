@@ -176,6 +176,17 @@ document.getElementById('adm-save-token').addEventListener('click', () => {
   localStorage.setItem('pkweb-token', token);
   alert('token mémorisé');
 });
+document.getElementById('adm-chpass').addEventListener('click', async () => {
+  const np = document.getElementById('adm-newpass').value;
+  const r = await api('/api/password', { json: { new: np } });
+  const el = document.getElementById('adm-chpass-result');
+  if (r.error) { el.textContent = 'erreur: ' + r.error; return; }
+  token = np;
+  localStorage.setItem('pkweb-token', token);
+  document.getElementById('adm-token').value = np;
+  document.getElementById('adm-newpass').value = '';
+  el.textContent = 'mot de passe changé et mémorisé';
+});
 document.getElementById('adm-restart').addEventListener('click', async () => {
   const r = await api('/api/daemon/restart', { json: {} });
   document.getElementById('adm-restart-result').textContent = r.result || r.error || '';
