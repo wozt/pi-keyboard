@@ -58,6 +58,7 @@
 #define PKR_TYPE_KEYBOARD 1
 #define PKR_TYPE_CONSUMER 2
 #define PKR_TYPE_RELEASE_ALL 3
+#define PKR_TYPE_MOUSE 4
 
 enum pk_mode { MODE_WIRED = 0, MODE_WIRELESS = 1, MODE_BOTH = 2 };
 
@@ -339,7 +340,7 @@ static void flush_reports(void) {
         emit_consumer_report();
         consumer_dirty = false;
     }
-    if (mouse_dirty && wired_active()) {
+    if (mouse_dirty && (wired_active() || wireless_active())) {
         emit_mouse_report();
     }
 }
@@ -573,6 +574,9 @@ static void emit_mouse_report(void) {
     mouse_wheel -= (int)(int8_t)payload[3];
     if (wired_active()) {
         send_frame(PK_MSG_HID_MOUSE, payload, sizeof(payload));
+    }
+    if (wireless_active()) {
+        udp_send_report(PKR_TYPE_MOUSE, payload, sizeof(payload));
     }
     stat_reports_sent++;
     mouse_dirty = mouse_dx != 0 || mouse_dy != 0 || mouse_wheel != 0;

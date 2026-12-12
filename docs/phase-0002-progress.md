@@ -152,3 +152,20 @@ inter-machines), sommés.
 - Vérifié par evtest brut : l'Evision émet bien KEY_PAUSE (press/release/
   repeat) contrairement à scroll lock.
 - Validé live : shortcuts=3, mode_switches=2, pas de fuite du trigger.
+
+## Transport sans fil UDP via Zero — VALIDÉ (12/12/2025)
+
+- Chemin : clavier/souris USB -> Zero (daemon) -> WiFi UDP -> PC (pkrecv
+  uinput). Le Pico n'est PAS impliqué dans ce chemin.
+- pkrecv (zero/receiver/pkrecv.c, compilé /usr/local/bin/pkrecv sur PC) :
+  clavier NKRO bitmap diffe, consumer, souris (boutons/dx/dy/molette),
+  watchdog release-all apres 1s de silence, seq gap detection.
+- Protocole : magic PK01 + type + seq16 + payload. Types: keyboard(17o),
+  consumer(2o), release_all, mouse(4o buttons/dx/dy/wheel).
+- Bug corrigé : flush_reports gâtait la souris par wired_active() seul,
+  en mode wireless jamais émis.
+- Config daemon persistée : udp_enabled, udp_target=PC:7210, mode.
+- Validé live par l'utilisateur en mode wireless pur : clavier + souris.
+- NOTE SECU/limites : pas de chiffrement ni d'auth sur UDP (LAN trusted),
+  UDP = pertes possibles, le protocole tolère via etats complets + release
+  watchdog. Latence WiFi a mesurer (vs filaire 1.5-2ms).

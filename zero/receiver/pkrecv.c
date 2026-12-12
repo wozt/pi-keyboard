@@ -25,6 +25,7 @@
 #define PKR_TYPE_KEYBOARD 1
 #define PKR_TYPE_CONSUMER 2
 #define PKR_TYPE_RELEASE_ALL 3
+#define PKR_TYPE_MOUSE 4
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -41,11 +42,15 @@ static int create_uinput(void) {
     if (fd < 0) { perror("open uinput"); exit(1); }
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    ioctl(fd, UI_SET_EVBIT, EV_REL);
+    ioctl(fd, UI_SET_RELBIT, REL_X);
+    ioctl(fd, UI_SET_RELBIT, REL_Y);
+    ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
     for (int k = KEY_ESC; k < 248; k++) ioctl(fd, UI_SET_KEYBIT, k);
     /* consumer keys range */
     for (int k = 248; k <= KEY_MAX && k < 0x280; k++) ioctl(fd, UI_SET_KEYBIT, k);
     struct uinput_setup us = {0};
-    snprintf(us.name, sizeof(us.name), "pkrecv-keyboard");
+    snprintf(us.name, sizeof(us.name), "pkrecv-input");
     us.id.bustype = BUS_USB;
     us.id.vendor = 0x1209;
     us.id.product = 0x0003;
@@ -118,9 +123,36 @@ static uint16_t consumer_to_linux(uint16_t usage) {
     return 0;
 }
 
+static uint8_t cur_mouse_buttons;
+static const uint16_t mouse_btn_linux[5] = {
+    BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA
+};
+
+/* wire format: buttons, dx, dy, wheel - deltas are relative */
+static void apply_mouse(int ufd, const uint8_t *p) {
+    uint8_t buttons = p[0];
+    int8_t dx = (int8_t)p[1], dy = (int8_t)p[2], wheel = (int8_t)p[3];
+    for (int b = 0; b < 5; b++) {
+        bool was = (cur_mouse_buttons >> b) & 1, is = (buttons >> b) & 1;
+        if (was != is) emit(ufd, EV_KEY, mouse_btn_linux[b], is ? 1 : 0);
+    }
+    cur_mouse_buttons = buttons;
+    if (dx) emit(ufd, EV_REL, REL_X, dx);
+    if (dy) emit(ufd, EV_REL, REL_Y, dy);
+    if (wheel) emit(ufd, EV_REL, REL_WHEEL, wheel);
+    emit(ufd, EV_SYN, SYN_REPORT, 0);
+}
+
 static void release_all_local(int ufd) {
     uint8_t empty[16] = {0};
     apply_keyboard(ufd, 0, empty);
+    if (cur_mouse_buttons) {
+        for (int b = 0; b < 5; b++) {
+            if ((cur_mouse_buttons >> b) & 1) emit(ufd, EV_KEY, mouse_btn_linux[b], 0);
+        }
+        cur_mouse_buttons = 0;
+        emit(ufd, EV_SYN, SYN_REPORT, 0);
+    }
     if (cur_consumer) {
         uint16_t lc = consumer_to_linux(cur_consumer);
         if (lc) emit(ufd, EV_KEY, lc, 0);
@@ -181,6 +213,8 @@ int main(int argc, char **argv) {
                 if (lc) emit(ufd, EV_KEY, lc, 1);
             }
             emit(ufd, EV_SYN, SYN_REPORT, 0);
+        } else if (type == PKR_TYPE_MOUSE && n >= 11) {
+            apply_mouse(ufd, buf + 7);
         } else if (type == PKR_TYPE_RELEASE_ALL) {
             release_all_local(ufd);
         }
