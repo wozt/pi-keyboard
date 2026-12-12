@@ -42,6 +42,11 @@ static volatile bool persist_generation;    /* écriture génération boot */
 static volatile uint8_t state_shared = PK_WIFI_OFF;
 static volatile uint32_t st_tx, st_drop_ring, st_drop_link, st_err, st_reconnects;
 static volatile int8_t st_rssi;
+static volatile int8_t st_link;
+static volatile uint8_t st_core1_ok;
+static volatile int16_t st_init_rc = 0x7fff;  /* 0x7fff: cyw43_arch_init jamais revenu */
+
+void pk_wifi_note_init(int rc) { st_init_rc = (int16_t)rc; }
 static volatile uint8_t st_ip[4];
 
 /* ---------- anneau spsc core0 -> core1 ----------
@@ -121,6 +126,11 @@ void pk_wifi_get_status(pk_wifi_status_t *out) {
     out->tx_errors = st_err;
     out->reconnects = st_reconnects;
     out->rssi = st_rssi;
+    out->link = st_link;
+    out->core1_ok = st_core1_ok;
+    out->init_rc = st_init_rc;
+    out->enabled = cfg_shared.enabled;
+    out->has_ssid = cfg_shared.ssid[0] ? 1u : 0u;
     memcpy(out->ip, (const void *)st_ip, 4);
     out->generation = cfg_shared.generation;
     out->uptime_ms = to_ms_since_boot(get_absolute_time());
@@ -156,7 +166,7 @@ void pk_wifi_boot_init(void) {
      * perdue, mais une session redémarre de toute façon à zéro côté
      * pkrecv; ce qui compte est la monotonie pendant l'uptime. */
     memset((void *)&cfg_shared, 0, sizeof(pk_wifi_config_t));
-    cfg_shared.generation = 1;
+    cfg_shared.generation = 0;   /* 0 = non attribuée: le zero resynchronise */
     __dmb();
     cfg_revision = 1;
     applied_revision = 0;
@@ -204,6 +214,15 @@ void pk_wifi_set_dests(const uint8_t *flat, size_t n) {
     cfg_apply_persist(&cfg);
 }
 
+/* génération attribuée par le zero (compteur persistant côté daemon):
+ * strictement croissante d'un reboot du pico à l'autre, sans aucune
+ * écriture flash ici. appelé et lu sur core0 uniquement. */
+void pk_wifi_set_generation(uint32_t generation) {
+    if (!generation) return;
+    cfg_shared.generation = generation;
+    __dmb();
+}
+
 void pk_wifi_set_enabled(bool on) {
     pk_wifi_config_t cfg;
     memcpy(&cfg, (const void *)&cfg_shared, sizeof(cfg));
@@ -234,6 +253,12 @@ void pk_wifi_core1_init(void) {
      * (pk_wifi_boot_init) — ici uniquement la ressource lwip, protégée
      * comme tout appel lwip en mode poll */
     init_emitter_id();
+    /* mode station obligatoire avant toute connexion; économie d'énergie
+     * désactivée: le mode pm2 par défaut ajoute jusqu'à ~200 ms de latence
+     * en réception/émission — inacceptable pour un clavier (alimenté usb) */
+    cyw43_arch_enable_sta_mode();
+    st_core1_ok = 1;
+    cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
     cyw43_arch_lwip_begin();
     pcb = udp_new();
     cyw43_arch_lwip_end();
@@ -271,8 +296,11 @@ static void apply_network_config(const pk_wifi_config_t *cfg) {
                                            (const char *)cfg->pass,
                                            CYW43_AUTH_WPA2_AES_PSK);
     if (rc != 0) {
-        state_shared = PK_WIFI_ERROR;
+        /* échec immédiat: nouvelle tentative temporisée, jamais d'état figé */
+        st_err++;
+        state_shared = PK_WIFI_DOWN;
         connect_pending = false;
+        link_down_since = to_ms_since_boot(get_absolute_time());
     }
 }
 
@@ -294,6 +322,7 @@ void pk_wifi_core1_poll(void) {
 
     /* suivi du lien */
     int link = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    st_link = (int8_t)link;
     if (link == CYW43_LINK_UP) {
         if (state_shared != PK_WIFI_UP) {
             state_shared = PK_WIFI_UP;
@@ -305,7 +334,7 @@ void pk_wifi_core1_poll(void) {
         int32_t rssi = 0;
         cyw43_wifi_get_rssi(&cyw43_state, &rssi);
         st_rssi = (int8_t)rssi;
-    } else if (link == CYW43_LINK_FAIL || link == CYW43_LINK_NONET) {
+    } else if (link == CYW43_LINK_FAIL || link == CYW43_LINK_NONET || link == CYW43_LINK_BADAUTH) {
         if (state_shared == PK_WIFI_UP || connect_pending) {
             /* nouvelle tentative — délai géré par le comptage de polls */
             state_shared = PK_WIFI_DOWN;
@@ -323,9 +352,14 @@ void pk_wifi_core1_poll(void) {
         if (now - link_down_since > 5000u) {
             state_shared = PK_WIFI_CONNECTING;
             connect_pending = true;
-            cyw43_arch_wifi_connect_async((const char *)cfg_shared.ssid,
-                                          (const char *)cfg_shared.pass,
-                                          CYW43_AUTH_WPA2_AES_PSK);
+            if (cyw43_arch_wifi_connect_async((const char *)cfg_shared.ssid,
+                                              (const char *)cfg_shared.pass,
+                                              CYW43_AUTH_WPA2_AES_PSK) != 0) {
+                st_err++;
+                state_shared = PK_WIFI_DOWN;
+                connect_pending = false;
+                link_down_since = now;
+            }
         }
     }
 

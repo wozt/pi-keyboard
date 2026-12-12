@@ -67,6 +67,7 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         PICO_STDIO_UART=0
         PICO_STDIO_USB=0
         CYW43_USE_FIRMWARE_PARTITION=1
+        CYW43_HOST_NAME="pico-keyboard"
         PICO_CRT0_VERSION_MAJOR=${image_major}
         PICO_CRT0_VERSION_MINOR=${image_minor}
         PK_FIRMWARE_VERSION="${version_string}"

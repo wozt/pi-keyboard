@@ -83,7 +83,10 @@ static void led_core1_main(void) {
     /* required for flash_safe_execute on core0: without this registration
      * the lockout never completes and safe flash writes always time out */
     flash_safe_execute_core_init();
-    led_core1_available = cyw43_arch_init() == 0;
+    pk_wifi_note_init(0x7ffe);   /* 0x7ffe: appel en cours */
+    int init_rc = cyw43_arch_init();
+    pk_wifi_note_init(init_rc);
+    led_core1_available = init_rc == 0;
     /* réseau wi-fi udp (0004-D): tout le trafic vit sur core1 — le spi
      * cyw43 bloque jusqu'à ~1ms par transaction, incompatible avec core0 */
     if (led_core1_available) pk_wifi_core1_init();
@@ -439,7 +442,10 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
         }
         case PK_MSG_WIFI_CTRL:
             /* [op:1] 0=stop 1=start — active/désactive le transport udp */
-            if (frame->payload_len == 1) {
+            /* forme étendue: [op:1][generation:4le] attribuée par le zero;
+             * la forme 1 octet reste acceptée (compatibilité) */
+            if (frame->payload_len == 1 || frame->payload_len == 5) {
+                if (frame->payload_len == 5) pk_wifi_set_generation(pk_get_u32le(frame->payload + 1));
                 pk_wifi_set_enabled(frame->payload[0] == 1);
                 pk_uart_send_ack(frame->sequence, 0);
             } else {
@@ -472,6 +478,11 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             pk_put_u32le(payload + 22, st.reconnects);
             pk_put_u32le(payload + 26, st.generation);
             pk_put_u32le(payload + 30, st.uptime_ms);
+            payload[34] = (uint8_t)st.link;
+            payload[35] = st.core1_ok;
+            payload[36] = st.enabled;
+            payload[37] = st.has_ssid;
+            pk_put_u16le(payload + 38, (uint16_t)st.init_rc);
             pk_uart_send(PK_MSG_WIFI_STATUS, frame->sequence, payload, sizeof(payload));
             tx_frames++;
             break;

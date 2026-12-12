@@ -65,7 +65,14 @@ typedef struct {
     uint8_t ip[4];               /* ip courante si up */
     uint32_t generation;
     uint32_t uptime_ms;
+    int8_t link;                 /* cyw43_tcpip_link_status brut */
+    uint8_t core1_ok;            /* cyw43 initialisé, réseau vivant sur core1 */
+    uint8_t enabled;
+    uint8_t has_ssid;
+    int16_t init_rc;             /* retour de cyw43_arch_init, 0x7fff si bloqué */
 } pk_wifi_status_t;
+
+void pk_wifi_note_init(int rc);
 
 /* paquetise un rapport hid (type 1/2/4) en datagramme udp v2 — core0.
  * no-op si le transport est inactif. quelques dizaines de cycles. */
@@ -91,6 +98,8 @@ void pk_wifi_set_enabled(bool on);
  * cyw43/lwip doivent avoir été initialisés sur core1 avant. */
 void pk_wifi_core1_init(void);
 void pk_wifi_boot_init(void);
+void pk_wifi_set_generation(uint32_t generation);
+
 void pk_wifi_core1_poll(void);
 
 #endif
