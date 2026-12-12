@@ -15,7 +15,7 @@ Sur le Zero, après synchronisation du dépôt :
 ```sh
 pi-keyboard-flash info
 pi-keyboard-flash update build/pico/pk_firmware_0001b.bin
-python3 zero/updater/pi_keyboard_flash.py reboot
+pi-keyboard-flash reboot
 ```
 
 Documentation :

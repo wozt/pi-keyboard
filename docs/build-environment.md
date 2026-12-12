@@ -54,8 +54,7 @@ Cette commande effectue :
 - compilation du bootloader, des firmwares `0001-A` et `0001-B`, et du firmware CYW43 séparé ;
 - vérification de la présence des artefacts ;
 - compilation hôte du protocole C commun avec GCC ;
-- byte-compilation des composants Python du Zero ;
-- tests unitaires Python du protocole ;
+- tests unitaires C du protocole (tests/test_pk_protocol) ;
 - inspection picotool des métadonnées principales.
 
 `./tools/build/build-pico.sh` et `./tools/build/build-zero.sh` peuvent aussi être utilisés séparément. `CLEAN_BUILD=1 ./tools/build/build-pico.sh` recrée le dossier de build.

@@ -38,6 +38,7 @@
 
 #include "pk_protocol.h"
 #include "pk_keymap.h"
+#include "pkrouter.h"
 
 #define PKD_MAX_INPUTS 8
 #define PKD_UART_TXBUF 2048
@@ -55,6 +56,8 @@
 #define PKR_MAGIC1 'K'
 #define PKR_MAGIC2 '0'
 #define PKR_MAGIC3 '1'
+#define PKD_KBD_REPORT_LEN 17  /* 1 modifier byte + 16 byte bitmap */
+
 #define PKR_TYPE_KEYBOARD 1
 #define PKR_TYPE_CONSUMER 2
 #define PKR_TYPE_RELEASE_ALL 3
@@ -106,6 +109,10 @@ static uint32_t tx_overruns;
 
 /* wireless */
 static struct udp_target udp_targets[PKD_MAX_UDP_TARGETS];
+static struct pkrouter router;
+/* execution layer: endpoint (pc, ep) -> slot dans udp_targets, -1 si none */
+static int ep_udp_slot[PKRT_MAX_PCS][PKRT_MAX_EPS];
+static int pc_last_transport[PKRT_MAX_PCS];
 static int udp_target_count;
 static uint16_t radio_seq = 1;
 
@@ -286,9 +293,87 @@ static void udp_send_report(uint8_t type, const uint8_t *payload, size_t len) {
     }
 }
 
-/* ---------- keyboard state -> HID reports ---------- */
+/* envoi udp vers un slot unique — couche d'execution, sans decision */
+static void udp_send_one(int slot, uint8_t type, const uint8_t *payload, size_t len) {
+    if (slot < 0 || slot >= udp_target_count) return;
+    struct udp_target *t = &udp_targets[slot];
+    if (!t->valid) return;
+    uint8_t pkt[32];
+    pkt[0] = PKR_MAGIC0;
+    pkt[1] = PKR_MAGIC1;
+    pkt[2] = PKR_MAGIC2;
+    pkt[3] = PKR_MAGIC3;
+    pkt[4] = type;
+    pkt[5] = (uint8_t)(radio_seq & 0xff);
+    pkt[6] = (uint8_t)(radio_seq >> 8);
+    radio_seq++;
+    if (!radio_seq) radio_seq = 1;
+    if (len > sizeof(pkt) - 7) len = sizeof(pkt) - 7;
+    memcpy(pkt + 7, payload, len);
+    ssize_t n = sendto(t->fd, pkt, 7 + len, MSG_DONTWAIT,
+                       (struct sockaddr *)&t->addr, t->addrlen);
+    if (n < 0) t->tx_errors++;
+    else t->tx_packets++;
+}
 
-#define PKD_KBD_REPORT_LEN 17  /* 1 modifier byte + 16 byte bitmap */
+static uint64_t route_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+/* etat neutre pour les transitions de transport/PC (toujours zero) */
+static void emit_neutral_to(int pc_index, int transport) {
+    static const uint8_t kbd_zero[PKD_KBD_REPORT_LEN] = {0};
+    static const uint8_t mouse_zero[4] = {0};
+    static const uint8_t consumer_zero[2] = {0};
+    if (transport == -2) {
+        send_frame(PK_MSG_HID_REPORT, kbd_zero, sizeof(kbd_zero));
+        send_frame(PK_MSG_HID_MOUSE, mouse_zero, sizeof(mouse_zero));
+        send_frame(PK_MSG_HID_CONSUMER, consumer_zero, sizeof(consumer_zero));
+    } else if (transport >= 0) {
+        int slot = ep_udp_slot[pc_index][transport];
+        udp_send_one(slot, PKR_TYPE_KEYBOARD, kbd_zero, sizeof(kbd_zero));
+        udp_send_one(slot, PKR_TYPE_MOUSE, mouse_zero, sizeof(mouse_zero));
+    }
+}
+
+/* emission routee: le seul chemin de sortie des rapports HID.
+ * le routeur garantit au plus une cible par PC — jamais de doublon. */
+static void emit_routed(uint8_t uart_msg, uint8_t udp_type,
+                        const uint8_t *payload, size_t len) {
+    struct pkrt_target targets[PKRT_MAX_PCS];
+    uint64_t now = route_now_ms();
+    pkrt_set_usb_health(&router, wired_healthy, now);
+    int n = pkrt_route(&router, now, targets, PKRT_MAX_PCS);
+    /* transition de transport: neutraliser l'ancien chemin avant d'émettre
+     * sur le nouveau, sinon les touches maintenues restent collées sur
+     * l'ancien destinataire (spec 5.2) */
+    for (int i = 0; i < n; i++) {
+        int pi = targets[i].pc_index;
+        if (pc_last_transport[pi] != -99 && pc_last_transport[pi] != targets[i].transport)
+            emit_neutral_to(pi, pc_last_transport[pi]);
+    }
+    for (int i = 0; i < n; i++) {
+        int pi = targets[i].pc_index;
+        int tr = targets[i].transport;
+        if (tr == -2) send_frame(uart_msg, payload, len);
+        else if (tr >= 0) udp_send_one(ep_udp_slot[pi][tr], udp_type, payload, len);
+        pc_last_transport[pi] = tr;
+    }
+    /* PC devenu non routé (désactivé, changement de PC actif): neutraliser
+     * son dernier transport une fois */
+    for (int pi = 0; pi < router.pc_count; pi++) {
+        bool routed = false;
+        for (int i = 0; i < n; i++) if (targets[i].pc_index == pi) routed = true;
+        if (!routed && pc_last_transport[pi] != -99 && pc_last_transport[pi] != -1) {
+            emit_neutral_to(pi, pc_last_transport[pi]);
+            pc_last_transport[pi] = -1;
+        }
+    }
+}
+
+/* ---------- keyboard state -> HID reports ---------- */
 
 static void rebuild_keyboard_report(uint8_t out[PKD_KBD_REPORT_LEN]) {
     out[0] = mod_state;
@@ -332,28 +417,14 @@ static void route_outputs(bool *use_wired, bool *use_wireless) {
 static void emit_keyboard_report(void) {
     uint8_t report[PKD_KBD_REPORT_LEN];
     rebuild_keyboard_report(report);
-    bool use_wired, use_wireless;
-    route_outputs(&use_wired, &use_wireless);
-    if (use_wired) {
-        send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
-    }
-    if (use_wireless) {
-        udp_send_report(PKR_TYPE_KEYBOARD, report, sizeof(report));
-    }
+    emit_routed(PK_MSG_HID_REPORT, PKR_TYPE_KEYBOARD, report, sizeof(report));
     stat_reports_sent++;
 }
 
 static void emit_consumer_report(void) {
     uint8_t payload[2];
-    bool use_wired, use_wireless;
     pk_put_u16le(payload, consumer_state);
-    route_outputs(&use_wired, &use_wireless);
-    if (use_wired) {
-        send_frame(PK_MSG_HID_CONSUMER, payload, sizeof(payload));
-    }
-    if (use_wireless) {
-        udp_send_report(PKR_TYPE_CONSUMER, payload, sizeof(payload));
-    }
+    emit_routed(PK_MSG_HID_CONSUMER, PKR_TYPE_CONSUMER, payload, sizeof(payload));
     stat_reports_sent++;
 }
 
@@ -378,18 +449,14 @@ static void release_all(void) {
     consumer_state = 0;
     mouse_buttons = 0;
     mouse_dx = mouse_dy = mouse_wheel = 0;
-    uint8_t mreport[4] = {0};
-    if (wired_active() || mode == MODE_WIRED) {
-        send_frame(PK_MSG_HID_MOUSE, mreport, sizeof(mreport));
-    }
-    /* unconditional emission, not just dirty-flag based */
+    /* unconditional routed emission of neutral state; emit_routed also
+     * neutralizes any transport a pc just left, so no key can stick */
     uint8_t report[PKD_KBD_REPORT_LEN] = {0};
-    if (wired_active() || mode == MODE_WIRED) {
-        send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
-        uint8_t payload[2] = {0};
-        send_frame(PK_MSG_HID_CONSUMER, payload, sizeof(payload));
-    }
-    udp_send_report(PKR_TYPE_RELEASE_ALL, report, 0);
+    uint8_t mreport[4] = {0};
+    uint8_t creport[2] = {0};
+    emit_routed(PK_MSG_HID_REPORT, PKR_TYPE_KEYBOARD, report, sizeof(report));
+    emit_routed(PK_MSG_HID_MOUSE, PKR_TYPE_MOUSE, mreport, sizeof(mreport));
+    emit_routed(PK_MSG_HID_CONSUMER, PKR_TYPE_CONSUMER, creport, sizeof(creport));
     kbd_dirty = false;
     consumer_dirty = false;
 }
@@ -602,14 +669,7 @@ static void emit_mouse_report(void) {
     mouse_dx -= (int)(int8_t)payload[1];
     mouse_dy -= (int)(int8_t)payload[2];
     mouse_wheel -= (int)(int8_t)payload[3];
-    bool use_wired, use_wireless;
-    route_outputs(&use_wired, &use_wireless);
-    if (use_wired) {
-        send_frame(PK_MSG_HID_MOUSE, payload, sizeof(payload));
-    }
-    if (use_wireless) {
-        udp_send_report(PKR_TYPE_MOUSE, payload, sizeof(payload));
-    }
+    emit_routed(PK_MSG_HID_MOUSE, PKR_TYPE_MOUSE, payload, sizeof(payload));
     stat_reports_sent++;
     mouse_dirty = mouse_dx != 0 || mouse_dy != 0 || mouse_wheel != 0;
 }
@@ -997,15 +1057,94 @@ static int udp_target_add(const char *hostport) {
     return 0;
 }
 
+/* synchronise les masques d activation du routeur avec le mode legacy.
+ * wired = usb seul, wireless = udp seul, both = les deux. */
+static void router_sync_mode(void) {
+    router.usb_enabled = (mode == MODE_WIRED || mode == MODE_BOTH) ? 1 : 0;
+    router.udp_enabled = (mode == MODE_WIRELESS || mode == MODE_BOTH) ? 1 : 0;
+}
+
+/* pc par défaut de la migration legacy: usb propriétaire, actif. */
+static struct pkrt_pc *router_default_pc(void) {
+    struct pkrt_pc *pc = pkrt_pc_find(&router, "default");
+    if (!pc) {
+        pc = pkrt_pc_add(&router, "default", "PC principal");
+        if (pc) {
+            pc->usb_owner = 1;
+            pc->broadcast = 1;
+        }
+    }
+    if (pc && !router.active_pc[0])
+        snprintf(router.active_pc, sizeof(router.active_pc), "default");
+    return pc;
+}
+
+/* attache un endpoint udp au pc et crée le slot d'execution correspondant */
+static void router_attach_udp(struct pkrt_pc *pc, const char *hostport) {
+    int pi = (int)(pc - router.pc);
+    int ep = pkrt_ep_add(pc, PKRT_UDP_ZERO, hostport);
+    if (ep < 0) return;
+    /* slot udp existant avec ce host:port ? */
+    int slot = -1;
+    for (int i = 0; i < udp_target_count; i++)
+        if (udp_targets[i].valid && !strcmp(udp_targets[i].hostport, hostport)) slot = i;
+    if (slot < 0) {
+        slot = udp_target_count;
+        if (udp_target_add(hostport) != 0) return;
+    }
+    ep_udp_slot[pi][ep] = slot;
+}
+
 static void config_apply(const char *key, const char *val) {
     if (!strcmp(key, "mode")) {
         if (!strcmp(val, "wireless")) mode = MODE_WIRELESS;
         else if (!strcmp(val, "both")) mode = MODE_BOTH;
         else mode = MODE_WIRED;
+        router_sync_mode();
     } else if (!strcmp(key, "udp_enabled")) {
         udp_enabled = !strcmp(val, "1") || !strcmp(val, "yes");
     } else if (!strcmp(key, "udp_target")) {
-        udp_target_add(val);
+        /* legacy pre-0004: rattache au pc par défaut, usb propriétaire */
+        struct pkrt_pc *pc = router_default_pc();
+        if (pc) router_attach_udp(pc, val);
+        else udp_target_add(val);
+    } else if (!strcmp(key, "pc")) {
+        /* pc=<id>|<nom> */
+        char buf[96];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *sep = strchr(buf, '|');
+        const char *name = buf;
+        if (sep) { *sep = 0; name = sep + 1; }
+        pkrt_pc_add(&router, buf, name);
+    } else if (!strcmp(key, "pcudp")) {
+        /* pcudp=<id>|<host:port> */
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *sep = strchr(buf, '|');
+        if (sep) {
+            *sep = 0;
+            struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+            if (pc) router_attach_udp(pc, sep + 1);
+        }
+    } else if (!strcmp(key, "pcusb")) {
+        struct pkrt_pc *pc = pkrt_pc_find(&router, val);
+        if (pc) pc->usb_owner = 1;
+    } else if (!strcmp(key, "pcbroadcast")) {
+        /* pcbroadcast=<id>|0|1 */
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *sep = strchr(buf, '|');
+        if (sep) {
+            *sep = 0;
+            struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+            if (pc) pc->broadcast = sep[1] == '1' ? 1 : 0;
+        }
+    } else if (!strcmp(key, "routemode")) {
+        router.mode = !strcmp(val, "broadcast") ? PKRT_BROADCAST : PKRT_SINGLE;
+    } else if (!strcmp(key, "activepc")) {
+        snprintf(router.active_pc, sizeof(router.active_pc), "%s", val);
+    } else if (!strcmp(key, "settle_ms")) {
+        router.settle_ms = (uint32_t)atoi(val);
     } else if (!strcmp(key, "match")) {
         snprintf(match_cfg, sizeof(match_cfg), "%s", val);
     } else if (!strcmp(key, "uart")) {
@@ -1051,6 +1190,18 @@ static void config_save(void) {
     fprintf(f, "shortcut_wireless=%s\n", sc_wireless);
     fprintf(f, "shortcut_both=%s\n", sc_both);
     fprintf(f, "shortcut_cycle=%s\n", sc_cycle);
+    fprintf(f, "routemode=%s\n", router.mode == PKRT_BROADCAST ? "broadcast" : "single");
+    if (router.active_pc[0]) fprintf(f, "activepc=%s\n", router.active_pc);
+    fprintf(f, "settle_ms=%u\n", router.settle_ms);
+    for (int i = 0; i < router.pc_count; i++) {
+        struct pkrt_pc *pc = &router.pc[i];
+        fprintf(f, "pc=%s|%s\n", pc->id, pc->name);
+        if (pc->usb_owner) fprintf(f, "pcusb=%s\n", pc->id);
+        fprintf(f, "pcbroadcast=%s|%d\n", pc->id, pc->broadcast ? 1 : 0);
+        for (int e = 0; e < pc->ep_count; e++)
+            if (pc->ep[e].enabled)
+                fprintf(f, "pcudp=%s|%s\n", pc->id, pc->ep[e].target);
+    }
     fprintf(f, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
     fclose(f);
     rename(tmp, config_path);
@@ -1155,6 +1306,7 @@ static void control_handle_command(int fd, char *line) {
         else if (!strcmp(m, "both")) nm = MODE_BOTH;
         else { control_reply(fd, "ERR unknown mode\n"); return; }
         switch_mode(nm, "control");
+        router_sync_mode();
         config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "GETMODE", 7)) {
@@ -1169,6 +1321,70 @@ static void control_handle_command(int fd, char *line) {
         config_trim(eq + 1);
         config_apply(line + 4, eq + 1);
         reload_combos();
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCLIST", 6)) {
+        static char buf[2048];
+        int n = 0;
+        n += snprintf(buf + n, sizeof(buf) - n, "routemode=%s\nactivepc=%s\n",
+                      router.mode == PKRT_BROADCAST ? "broadcast" : "single", router.active_pc);
+        for (int i = 0; i < router.pc_count; i++) {
+            struct pkrt_pc *pc = &router.pc[i];
+            n += snprintf(buf + n, sizeof(buf) - n, "pc=%s|name=%s|usb=%d|broadcast=%d|cur=%d\n",
+                          pc->id, pc->name, pc->usb_owner, pc->broadcast, pc->cur);
+            for (int e = 0; e < pc->ep_count; e++)
+                n += snprintf(buf + n, sizeof(buf) - n, "  ep%d=udp:%s|enabled=%d\n",
+                              e, pc->ep[e].target, pc->ep[e].enabled);
+        }
+        control_reply(fd, buf);
+    } else if (!strncmp(line, "PCADD ", 6)) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "%s", line + 6);
+        char *sep = strchr(buf, '|');
+        const char *name = buf;
+        if (sep) { *sep = 0; name = sep + 1; }
+        control_reply(fd, pkrt_pc_add(&router, buf, name) ? "OK\n" : "ERR full\n");
+        config_save();
+    } else if (!strncmp(line, "PCACTIVE ", 9)) {
+        char *id = line + 9;
+        if (pkrt_pc_find(&router, id)) {
+            snprintf(router.active_pc, sizeof(router.active_pc), "%s", id);
+            release_all();
+            config_save();
+            control_reply(fd, "OK\n");
+        } else control_reply(fd, "ERR unknown pc\n");
+    } else if (!strncmp(line, "ROUTEMODE ", 10)) {
+        router.mode = !strncmp(line + 10, "broadcast", 9) ? PKRT_BROADCAST : PKRT_SINGLE;
+        release_all();
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCUDPADD ", 9)) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", line + 9);
+        char *sep = strchr(buf, '|');
+        if (!sep) { control_reply(fd, "ERR syntax\n"); return; }
+        *sep = 0;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        router_attach_udp(pc, sep + 1);
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCUSB ", 6)) {
+        struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        for (int i = 0; i < router.pc_count; i++) router.pc[i].usb_owner = 0;
+        pc->usb_owner = 1;
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCBROADCAST ", 12)) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s", line + 12);
+        char *sep = strchr(buf, ' ');
+        if (!sep) { control_reply(fd, "ERR syntax\n"); return; }
+        *sep = 0;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        pc->broadcast = atoi(sep + 1) ? 1 : 0;
         config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "GETCONF", 7)) {
@@ -1280,8 +1496,25 @@ int main(int argc, char **argv) {
     bool realtime = false;
     started_us = now_us();
 
+    pkrt_init(&router);
+    for (int i = 0; i < PKRT_MAX_PCS; i++) {
+        pc_last_transport[i] = -99;
+        for (int e = 0; e < PKRT_MAX_EPS; e++) ep_udp_slot[i][e] = -1;
+    }
     config_load(PKD_CONFIG_PATH);
     config_load(PKD_CONFIG_FALLBACK);
+    /* migration legacy: sans aucune définition de PC, tout repose sur le
+     * pc par défaut usb — comportement strictement identique à pré-0004 */
+    if (!router.pc_count) {
+        struct pkrt_pc *pc = router_default_pc();
+        if (pc) {
+            for (int i = 0; i < udp_target_count; i++)
+                if (udp_targets[i].valid) router_attach_udp(pc, udp_targets[i].hostport);
+        }
+    }
+    if (!router.active_pc[0] && router.pc_count)
+        snprintf(router.active_pc, sizeof(router.active_pc), "%s", router.pc[0].id);
+    router_sync_mode();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--uart") && i + 1 < argc) snprintf(uart_path_cfg, sizeof(uart_path_cfg), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--match") && i + 1 < argc) snprintf(match_cfg, sizeof(match_cfg), "%s", argv[++i]);
