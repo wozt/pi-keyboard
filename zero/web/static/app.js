@@ -324,7 +324,8 @@ function parsePcs(raw) {
         const i = p.indexOf('=');
         if (i > 0) kv[p.slice(0, i)] = p.slice(i + 1);
       });
-      cur = { id: kv.pc, name: kv.name, usb: kv.usb === '1', broadcast: kv.broadcast === '1', cur: parseInt(kv.cur || '-1'), eps: [] };
+      const bare = ln.slice(3).split('|')[0];
+      cur = { id: kv.pc || bare, name: kv.name, usb: kv.usb === '1', broadcast: kv.broadcast === '1', cur: parseInt(kv.cur || '-1'), eps: [] };
       out.pcs.push(cur);
     } else if (cur && ln.trim().startsWith('ep')) {
       const m = ln.trim().match(/^ep(\d+)=([\w-]+):([^|]*)\|enabled=(\d)\|subprio=(\d+)\|state=(\w+)/);
