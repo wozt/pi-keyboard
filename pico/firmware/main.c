@@ -76,16 +76,34 @@ static __attribute__((aligned(4))) uint8_t rom_workarea[4096];
  */
 static volatile uint32_t led_mode_shared;
 static bool led_core1_available;
+static void boot_stage(uint32_t stage);
+#define PK_STAGE_VALIDATED   0x10u
+#define PK_STAGE_WIFI_INIT   0x11u
+#define PK_STAGE_CYW43_PRE   0x12u
+#define PK_STAGE_CYW43_POST  0x13u
+#define PK_STAGE_CORE1_UP    0x14u
+#define PK_STAGE_MAIN_LOOP   0x15u
 
 #define LED_PWM_PERIOD_MS 10u
 
 static void led_core1_main(void) {
-    /* required for flash_safe_execute on core0: without this registration
-     * the lockout never completes and safe flash writes always time out */
-    flash_safe_execute_core_init();
+    /* init cyw43 sur core1 — chemin éprouvé (identique à arch_none depuis
+     * des mois) maintenant que CYW43_USE_FIRMWARE_PARTITION est retiré:
+     * les appels bootrom qui bloquaient core1 ont disparu avec lui.
+     * arch lwip_poll: le polling reste intégralement sur ce cœur. */
+    /* init cyw43 sur core1 — chemin éprouvé depuis des mois (même config
+     * que arch_none: threadsafe_background + driver, sans lwip). les appels
+     * bootrom de la partition firmware ont disparu avec le blob embarqué,
+     * et lwip a été retiré: tx ethernet/udp construit à la main. */
     pk_wifi_note_init(0x7ffe);   /* 0x7ffe: appel en cours */
+    boot_stage(PK_STAGE_CYW43_PRE);
+#if PK_SKIP_CYW43_INIT
+    int init_rc = -99;
+#else
     int init_rc = cyw43_arch_init();
+#endif
     pk_wifi_note_init(init_rc);
+    boot_stage(PK_STAGE_CYW43_POST);
     led_core1_available = init_rc == 0;
     /* réseau wi-fi udp (0004-D): tout le trafic vit sur core1 — le spi
      * cyw43 bloque jusqu'à ~1ms par transaction, incompatible avec core0 */
@@ -93,12 +111,13 @@ static void led_core1_main(void) {
     bool value = false;
     for (;;) {
         if (led_core1_available) {
-            cyw43_arch_poll();
+            /* arch threadsafe_background: travail cyw43 dispatché par irq
+             * — pas de cyw43_arch_poll() explicite à appeler */
             pk_wifi_core1_poll();
         }
         uint32_t mode = led_mode_shared;
         uint32_t on_ms = 0;
-        if (mode == 1u) on_ms = 1u;         /* dim: 10% duty at 100 Hz */
+        if (mode == 1u) on_ms = 5u;         /* mid: 50% duty at 100 Hz */
         else if (mode == 2u) on_ms = 5u;    /* fast blink: 50% */
         else if (mode == 3u) on_ms = LED_PWM_PERIOD_MS; /* full */
         if (!led_core1_available) {
@@ -107,20 +126,26 @@ static void led_core1_main(void) {
         }
         if (on_ms == 0) {
             if (value) {
+                cyw43_arch_lwip_begin();
                 cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+                cyw43_arch_lwip_end();
                 value = false;
             }
             sleep_ms(LED_PWM_PERIOD_MS);
             continue;
         }
         if (!value) {
+            cyw43_arch_lwip_begin();
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
+            cyw43_arch_lwip_end();
             value = true;
         }
         sleep_ms(on_ms);
         if (on_ms < LED_PWM_PERIOD_MS) {
             if (value) {
+                cyw43_arch_lwip_begin();
                 cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+                cyw43_arch_lwip_end();
                 value = false;
             }
             sleep_ms(LED_PWM_PERIOD_MS - on_ms);
@@ -265,6 +290,27 @@ static void bootctl_write_update_trampoline(void *param) {
  * échouait (NACK 6) dès que core1 fait vivre le cyw43, et réinitialiser
  * core1 en plein trafic spi laissait un verrou tenu: core0 figé. */
 #define PK_UPDATE_SCRATCH_MAGIC 0x504b5550u /* 'PKUP' */
+
+/* diagnostic boot: étape courante en scratch[1] — survit au reset
+ * watchdog; le boot suivant la relit pour rapporter où
+ * le boot précédent a mouru. */
+static uint32_t prev_boot_stage;
+static uint32_t prev_panic_stage;
+static void boot_stage(uint32_t stage) {
+    watchdog_hw->scratch[1] = stage;
+}
+
+/* PICO_PANIC_FUNCTION: tout panic/assert du sdk (y compris les stubs
+ * weak « no ethernet » du driver cyw43, le hardfault handler, etc.) doit
+ * redémarrer la puce au lieu de figer un cœur en boucle — un panic sur
+ * core1 laissait core0 vivant mais sans led ni wi-fi; un panic sur core0
+ * figeait tout sans que le watchdog (nourri nulle part) ne réagisse. */
+void __attribute__((noreturn)) pk_panic(const char *fmt, ...) {
+    (void)fmt;
+    watchdog_hw->scratch[2] = watchdog_hw->scratch[1] | 0x80000000u;
+    watchdog_reboot(0, 0, 10);
+    for (;;) tight_loop_contents();
+}
 
 static void enter_update_mode(uint16_t sequence) {
     watchdog_hw->scratch[0] = PK_UPDATE_SCRATCH_MAGIC;
@@ -466,7 +512,7 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
         case PK_MSG_WIFI_STATUS: {
             pk_wifi_status_t st;
             pk_wifi_get_status(&st);
-            uint8_t payload[40];
+            uint8_t payload[48];
             memset(payload, 0, sizeof(payload));
             payload[0] = st.state;
             payload[1] = (uint8_t)st.rssi;
@@ -483,6 +529,8 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             payload[36] = st.enabled;
             payload[37] = st.has_ssid;
             pk_put_u16le(payload + 38, (uint16_t)st.init_rc);
+            pk_put_u32le(payload + 40, prev_boot_stage);
+            pk_put_u32le(payload + 44, prev_panic_stage);
             pk_uart_send(PK_MSG_WIFI_STATUS, frame->sequence, payload, sizeof(payload));
             tx_frames++;
             break;
@@ -572,6 +620,12 @@ uint8_t tud_hid_get_protocol_cb(uint8_t instance) {
 }
 
 int main(void) {
+    /* diagnostic: relit l'étape atteinte par le boot précédent avant de
+     * poser la nôtre — survit au reset watchdog */
+    prev_boot_stage = watchdog_hw->scratch[1];
+    prev_panic_stage = watchdog_hw->scratch[2];
+    watchdog_hw->scratch[1] = 0;
+    watchdog_hw->scratch[2] = 0;
     stdio_init_all();
     pk_uart_init(PK_UART_DEFAULT_BAUD);
     watchdog_enable(2000, true);
@@ -611,13 +665,17 @@ int main(void) {
         hid_pump();
     }
     boot_validated = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, active_partition, 0);
+    boot_stage(PK_STAGE_VALIDATED);
     /* configuration wi-fi + génération monotone: persistance flash sur core0,
      * avant tout lancement de core1 — écriture directe, zéro lockout */
     pk_wifi_boot_init();
+    boot_stage(PK_STAGE_WIFI_INIT);
     led_mode_shared = 1u;
     multicore_launch_core1(led_core1_main);
+    boot_stage(PK_STAGE_CORE1_UP);
 
     for (;;) {
+        boot_stage(PK_STAGE_MAIN_LOOP);
         watchdog_update();
         uint32_t t0 = time_us_32();
         tud_task();

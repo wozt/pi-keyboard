@@ -66,8 +66,10 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     target_compile_definitions(${target} PRIVATE
         PICO_STDIO_UART=0
         PICO_STDIO_USB=0
-        CYW43_USE_FIRMWARE_PARTITION=1
+        CYW43_LWIP=0
         CYW43_HOST_NAME="pico-keyboard"
+        PICO_PANIC_FUNCTION=pk_panic
+        PICO_PANIC_FUNCTION_DOES_NOT_RETURN=1
         PICO_CRT0_VERSION_MAJOR=${image_major}
         PICO_CRT0_VERSION_MINOR=${image_minor}
         PK_FIRMWARE_VERSION="${version_string}"
@@ -76,7 +78,7 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         target_compile_definitions(${target} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
     endif()
     target_compile_options(${target} PRIVATE -Os)
-    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_lwip_poll pico_multicore pico_flash)
+    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_threadsafe_background pico_multicore pico_flash)
     pico_add_extra_outputs(${target})
 endfunction()
 
