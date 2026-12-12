@@ -9,6 +9,9 @@ cd "$(dirname "$0")"
 [ -x pi-keyboard-companion ] || ./build.sh
 mkdir -p "$HOME/.local/bin"
 cp pi-keyboard-companion "$HOME/.local/bin/"
+mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
+cp pi-keyboard.svg "$HOME/.local/share/icons/hicolor/scalable/apps/"
+gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 mkdir -p "$HOME/.local/share/applications"
 cp pi-keyboard-companion.desktop "$HOME/.local/share/applications/"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true

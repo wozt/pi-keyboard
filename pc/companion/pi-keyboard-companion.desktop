@@ -4,6 +4,6 @@ Name=pi-keyboard
 GenericName=compagnon pi-keyboard
 Comment=supervision et contrôle du clavier pi-keyboard (pkrecv, zero, routage)
 Exec=pi-keyboard-companion
-Icon=input-keyboard
+Icon=pi-keyboard
 Categories=Utility;Settings;
 Keywords=clavier;keyboard;pi;

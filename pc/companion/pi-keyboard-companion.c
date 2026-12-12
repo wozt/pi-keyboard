@@ -640,8 +640,14 @@ static void tray_quit(GtkMenuItem *it, gpointer ud) {
 }
 static void tray_setup(GtkWidget *win) {
     g_mainwin = win;
-    g_indicator = app_indicator_new("pi-keyboard-companion", "input-keyboard",
+    g_indicator = app_indicator_new("pi-keyboard-companion", "pi-keyboard",
                                     APP_INDICATOR_CATEGORY_HARDWARE);
+    const char *home = g_get_home_dir();
+    if (home) {
+        char *ip = g_build_filename(home, ".local", "share", "icons", NULL);
+        app_indicator_set_icon_theme_path(g_indicator, ip);
+        g_free(ip);
+    }
     app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_ACTIVE);
     app_indicator_set_title(g_indicator, "pi-keyboard");
     GtkWidget *menu = gtk_menu_new();
