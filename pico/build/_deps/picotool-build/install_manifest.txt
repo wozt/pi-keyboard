@@ -1,0 +1,7 @@
+/home/wozt/dev/pi-keyboard/pico/build/_deps/picotool/picotool
+/home/wozt/dev/pi-keyboard/pico/build/_deps/picotool/picotoolTargets.cmake
+/home/wozt/dev/pi-keyboard/pico/build/_deps/picotool/picotoolTargets-release.cmake
+/home/wozt/dev/pi-keyboard/pico/build/_deps/picotool/picotoolConfig.cmake
+/home/wozt/dev/pi-keyboard/pico/build/_deps/picotool/picotoolConfigVersion.cmake
+/home/wozt/dev/pi-keyboard/pico/build/_deps/picotool/enc_bootloader.elf
+/home/wozt/dev/pi-keyboard/pico/build/_deps/picotool/enc_bootloader_mbedtls.elf

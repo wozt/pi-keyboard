@@ -16,6 +16,7 @@
 #include "pk_uart.h"
 #include "pk_boot_control.h"
 #include "pk_status_led.h"
+#include "pk_wifi.h"
 
 #ifndef PK_FIRMWARE_VERSION
 #define PK_FIRMWARE_VERSION "PI-KEYBOARD 0001-A"
@@ -83,8 +84,15 @@ static void led_core1_main(void) {
      * the lockout never completes and safe flash writes always time out */
     flash_safe_execute_core_init();
     led_core1_available = cyw43_arch_init() == 0;
+    /* réseau wi-fi udp (0004-D): tout le trafic vit sur core1 — le spi
+     * cyw43 bloque jusqu'à ~1ms par transaction, incompatible avec core0 */
+    if (led_core1_available) pk_wifi_core1_init();
     bool value = false;
     for (;;) {
+        if (led_core1_available) {
+            cyw43_arch_poll();
+            pk_wifi_core1_poll();
+        }
         uint32_t mode = led_mode_shared;
         uint32_t on_ms = 0;
         if (mode == 1u) on_ms = 1u;         /* dim: 10% duty at 100 Hz */
@@ -372,6 +380,83 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             }
             tx_frames++;
             break;
+        case PK_MSG_HID_UDP:
+            /* [udp_type:1][slot_destination:1][rapport hid] — le zero
+             * décide le routage trame par trame: ce message ne sort PAS
+             * sur usb, il est paquetisé en udp v2 et émis vers le seul
+             * destinataire désigné. aucun doublon possible, même en
+             * diffusion multi-pc. */
+            if (frame->payload_len >= 3) {
+                pk_wifi_emit_report(frame->payload[0], frame->payload[1],
+                                    frame->payload + 2, frame->payload_len - 2);
+                pk_uart_send_ack(frame->sequence, 0);
+            } else {
+                pk_uart_send_nack(frame->sequence, 2);
+            }
+            tx_frames++;
+            break;
+        case PK_MSG_WIFI_CONFIG: {
+            /* [flags:1][ssid:32][pass:64][ip:4][gw:4][mask:4] — 105 octets.
+             * flags bit0 = ip statique. le mot de passe ne ressort jamais. */
+            if (frame->payload_len != 105) {
+                pk_uart_send_nack(frame->sequence, 2);
+            } else {
+                pk_wifi_config_t cfg;
+                memset(&cfg, 0, sizeof(cfg));
+                cfg.use_static = frame->payload[0] & 1u;
+                memcpy(cfg.ssid, frame->payload + 1, PK_WIFI_SSID_LEN);
+                memcpy(cfg.pass, frame->payload + 33, PK_WIFI_PASS_LEN);
+                memcpy(cfg.static_ip, frame->payload + 97, 4);
+                memcpy(cfg.static_gw, frame->payload + 101, 4);
+                memcpy(cfg.static_mask, frame->payload + 105, 4);
+                /* zéro-terminaison garantie quelle que soit la saisie */
+                cfg.ssid[PK_WIFI_SSID_LEN - 1] = 0;
+                cfg.pass[PK_WIFI_PASS_LEN - 1] = 0;
+                pk_wifi_set_config(&cfg);
+                pk_uart_send_ack(frame->sequence, 0);
+            }
+            tx_frames++;
+            break;
+        }
+        case PK_MSG_WIFI_CTRL:
+            /* [op:1] 0=stop 1=start — active/désactive le transport udp */
+            if (frame->payload_len == 1) {
+                pk_wifi_set_enabled(frame->payload[0] == 1);
+                pk_uart_send_ack(frame->sequence, 0);
+            } else {
+                pk_uart_send_nack(frame->sequence, 2);
+            }
+            tx_frames++;
+            break;
+        case PK_MSG_UDP_DESTS:
+            /* n × [ip:4][port:2le] — table de diffusion, max 4 */
+            if (frame->payload_len % 6 != 0 || frame->payload_len > 24) {
+                pk_uart_send_nack(frame->sequence, 2);
+            } else {
+                pk_wifi_set_dests(frame->payload, frame->payload_len);
+                pk_uart_send_ack(frame->sequence, 0);
+            }
+            tx_frames++;
+            break;
+        case PK_MSG_WIFI_STATUS: {
+            pk_wifi_status_t st;
+            pk_wifi_get_status(&st);
+            uint8_t payload[40];
+            memset(payload, 0, sizeof(payload));
+            payload[0] = st.state;
+            payload[1] = (uint8_t)st.rssi;
+            memcpy(payload + 2, st.ip, 4);
+            pk_put_u32le(payload + 6, st.tx_packets);
+            pk_put_u32le(payload + 10, st.tx_dropped_ring);
+            pk_put_u32le(payload + 14, st.tx_dropped_link);
+            pk_put_u32le(payload + 18, st.tx_errors);
+            pk_put_u32le(payload + 22, st.reconnects);
+            pk_put_u32le(payload + 26, st.generation);
+            pk_put_u32le(payload + 30, st.uptime_ms);
+            pk_uart_send(PK_MSG_WIFI_STATUS, frame->sequence, payload, sizeof(payload));
+            tx_frames++;
+            break;
+        }
         case PK_MSG_ENTER_UPDATE:
             enter_update_mode(frame->sequence);
             break;

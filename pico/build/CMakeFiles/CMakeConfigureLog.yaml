@@ -536,3 +536,72 @@ events:
       
       
 ...
+
+---
+events:
+  -
+    kind: "try_compile-v1"
+    backtrace:
+      - "/home/wozt/dev/pi-keyboard-external/pico-sdk/src/rp2_common/pico_thread_local/CMakeLists.txt:53 (try_compile)"
+      - "/home/wozt/dev/pi-keyboard-external/pico-sdk/src/rp2_common/pico_thread_local/CMakeLists.txt:85 (pico_detect_tls_type)"
+    directories:
+      source: "/home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_thread_local/CMakeFiles/CMakeTmp"
+      binary: "/home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_thread_local/CMakeFiles/CMakeTmp"
+    cmakeVariables:
+      CMAKE_C_FLAGS: "-mcpu=cortex-m33 -mthumb -march=armv8-m.main+fp+dsp -mcmse -mfloat-abi=softfp -ftls-model=local-exec"
+      CMAKE_C_FLAGS_DEBUG: "-Og -g"
+      CMAKE_EXE_LINKER_FLAGS: ""
+      CMAKE_MODULE_PATH: "/home/wozt/dev/pi-keyboard-external/pico-sdk/cmake"
+      PICO_SDK_PATH: "/home/wozt/dev/pi-keyboard-external/pico-sdk"
+    buildResult:
+      variable: "CAN_COMPILE_TLS"
+      cached: true
+      stdout: |
+        Change Dir: '/home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_thread_local/CMakeFiles/CMakeTmp'
+        
+        Run Build Command(s): /usr/bin/cmake -E env VERBOSE=1 /usr/bin/gmake -f Makefile cmTC_92e13/fast
+        /usr/bin/gmake  -f CMakeFiles/cmTC_92e13.dir/build.make CMakeFiles/cmTC_92e13.dir/build
+        gmake[1] : on entre dans le répertoire « /home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_thread_local/CMakeFiles/CMakeTmp »
+        Building C object CMakeFiles/cmTC_92e13.dir/tls_check.c.o
+        /usr/bin/arm-none-eabi-gcc   -mcpu=cortex-m33 -mthumb -march=armv8-m.main+fp+dsp -mcmse -mfloat-abi=softfp -ftls-model=local-exec  -std=gnu11 -o CMakeFiles/cmTC_92e13.dir/tls_check.c.o -c /home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_thread_local/tls_check.c
+        Linking C static library libcmTC_92e13.a
+        /usr/bin/cmake -P CMakeFiles/cmTC_92e13.dir/cmake_clean_target.cmake
+        /usr/bin/cmake -E cmake_link_script CMakeFiles/cmTC_92e13.dir/link.txt --verbose=1
+        /usr/bin/arm-none-eabi-ar qc libcmTC_92e13.a CMakeFiles/cmTC_92e13.dir/tls_check.c.o
+        /usr/bin/arm-none-eabi-ranlib libcmTC_92e13.a
+        gmake[1] : on quitte le répertoire « /home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_thread_local/CMakeFiles/CMakeTmp »
+        
+      exitCode: 0
+  -
+    kind: "try_compile-v1"
+    backtrace:
+      - "/home/wozt/dev/pi-keyboard-external/pico-sdk/src/rp2_common/pico_clib_interface/CMakeLists.txt:64 (try_compile)"
+    directories:
+      source: "/home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_clib_interface/CMakeFiles/CMakeTmp"
+      binary: "/home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_clib_interface/CMakeFiles/CMakeTmp"
+    cmakeVariables:
+      CMAKE_C_FLAGS: "-mcpu=cortex-m33 -mthumb -march=armv8-m.main+fp+dsp -mcmse -mfloat-abi=softfp -ftls-model=local-exec"
+      CMAKE_C_FLAGS_DEBUG: "-Og -g"
+      CMAKE_EXE_LINKER_FLAGS: ""
+      CMAKE_MODULE_PATH: "/home/wozt/dev/pi-keyboard-external/pico-sdk/cmake"
+      PICO_SDK_PATH: "/home/wozt/dev/pi-keyboard-external/pico-sdk"
+    buildResult:
+      variable: "CLIB_MATCHED"
+      cached: true
+      stdout: |
+        Change Dir: '/home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_clib_interface/CMakeFiles/CMakeTmp'
+        
+        Run Build Command(s): /usr/bin/cmake -E env VERBOSE=1 /usr/bin/gmake -f Makefile cmTC_1a602/fast
+        /usr/bin/gmake  -f CMakeFiles/cmTC_1a602.dir/build.make CMakeFiles/cmTC_1a602.dir/build
+        gmake[1] : on entre dans le répertoire « /home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_clib_interface/CMakeFiles/CMakeTmp »
+        Building C object CMakeFiles/cmTC_1a602.dir/clib_check.c.o
+        /usr/bin/arm-none-eabi-gcc -Dnewlib=1  -mcpu=cortex-m33 -mthumb -march=armv8-m.main+fp+dsp -mcmse -mfloat-abi=softfp -ftls-model=local-exec  -std=gnu11 -o CMakeFiles/cmTC_1a602.dir/clib_check.c.o -c /home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_clib_interface/clib_check.c
+        Linking C static library libcmTC_1a602.a
+        /usr/bin/cmake -P CMakeFiles/cmTC_1a602.dir/cmake_clean_target.cmake
+        /usr/bin/cmake -E cmake_link_script CMakeFiles/cmTC_1a602.dir/link.txt --verbose=1
+        /usr/bin/arm-none-eabi-ar qc libcmTC_1a602.a CMakeFiles/cmTC_1a602.dir/clib_check.c.o
+        /usr/bin/arm-none-eabi-ranlib libcmTC_1a602.a
+        gmake[1] : on quitte le répertoire « /home/wozt/dev/pi-keyboard/pico/build/pico-sdk/src/rp2_common/pico_clib_interface/CMakeFiles/CMakeTmp »
+        
+      exitCode: 0
+...

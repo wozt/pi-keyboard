@@ -58,6 +58,7 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     add_executable(${target}
         firmware/main.c
         firmware/usb_descriptors.c
+        firmware/pk_wifi.c
         ${COMMON_SRC}
         ${SHARED_SRC}
     )
@@ -74,7 +75,7 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         target_compile_definitions(${target} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
     endif()
     target_compile_options(${target} PRIVATE -Os)
-    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_none pico_multicore pico_flash)
+    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_lwip_poll pico_multicore pico_flash)
     pico_add_extra_outputs(${target})
 endfunction()
 
