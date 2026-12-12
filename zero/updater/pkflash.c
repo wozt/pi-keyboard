@@ -391,28 +391,53 @@ static int align_baud_115200(uart_t *u, version_info_t *v) {
     return -1;
 }
 
+/* the bootloader only accepts ENTER_UPDATE during its 700 ms boot window,
+   then chains to the application. the application is never asked to
+   enter update mode itself (its handler writes flash while core1 runs the
+   cyw43 — fragile on every firmware generation): it is rebooted with the
+   plain REBOOT command and the window is caught by sending ENTER_UPDATE
+   in a tight burst at the boot baud (115200). */
+static int catch_boot_window(uart_t *u, double seconds) {
+    /* only harmless GET_VERSION probes until the bootloader itself answers:
+       ENTER_UPDATE must never reach an application by accident */
+    double deadline = now_s() + seconds;
+    while (now_s() < deadline) {
+        const pk_frame_t *f = uart_request_once(u, PK_MSG_GET_VERSION, NULL, 0, PK_MSG_GET_VERSION, 0.03, NULL);
+        if (!f || f->payload_len < 1 || f->payload[0] != 1) continue;
+        bool nack = false;
+        if (uart_request_once(u, PK_MSG_ENTER_UPDATE, NULL, 0, PK_MSG_ACK, 0.1, &nack)) return 0;
+    }
+    return -1;
+}
+
 static int enter_bootloader(uart_t *u, version_info_t *out) {
     version_info_t v = {0};
     if (scan_device(u, &v) < 0) return -1;
-    if (v.role == 1) { *out = v; return 0; }
-    if (v.role != 2) {
+    if (v.role == 1) {
+        /* already in the bootloader: lock update mode before the window ends */
+        if (catch_boot_window(u, 0.5) == 0) {
+            version_info_t chk = get_version(u, true);
+            if (chk.valid && chk.role == 1) { *out = chk; return 0; }
+        }
+    } else if (v.role != 2) {
         fprintf(stderr, "error: unexpected device role %d\n", v.role);
         return -1;
     }
-    if (align_baud_115200(u, &v) < 0) return -1;
-    if (uart_ack(u, PK_MSG_ENTER_UPDATE, NULL, 0, 1.0) < 0)
-        fprintf(stderr, "warning: ENTER_UPDATE not acknowledged, retrying\n");
-    usleep(1000000);
-    double deadline = now_s() + 8.0;
-    double last_enter = 0;
-    while (now_s() < deadline) {
-        v = get_version(u, true);
-        if (v.valid && v.role == 1) { *out = v; return 0; }
-        if (v.valid && v.role == 2 && now_s() - last_enter > 1.0) {
-            uart_ack(u, PK_MSG_ENTER_UPDATE, NULL, 0, 0.6);
-            last_enter = now_s();
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        if (align_baud_115200(u, &v) < 0) {
+            if (scan_device(u, &v) < 0) return -1;
+            if (align_baud_115200(u, &v) < 0) return -1;
         }
-        usleep(100000);
+        if (v.role == 2 && uart_ack(u, PK_MSG_REBOOT, NULL, 0, 1.0) < 0)
+            fprintf(stderr, "warning: REBOOT not acknowledged (attempt %d)\n", attempt);
+        if (catch_boot_window(u, 15.0) == 0) {
+            version_info_t chk = get_version(u, true);
+            if (chk.valid && chk.role == 1) { *out = chk; return 0; }
+        }
+        fprintf(stderr, "warning: boot window missed (attempt %d)\n", attempt);
+        usleep(300000);
+        if (scan_device(u, &v) < 0) return -1;
+        if (v.role == 1 && catch_boot_window(u, 0.5) == 0) { *out = v; return 0; }
     }
     fprintf(stderr, "error: Pico did not enter bootloader update mode\n");
     return -1;
@@ -434,7 +459,6 @@ static int cmd_update(const char *port, int baud, const char *path) {
     version_info_t bl;
     if (enter_bootloader(&u, &bl) < 0) goto out;
     printf("bootloader: %s\n", bl.version);
-    usleep(800000);
     if (uart_ack(&u, PK_MSG_ENTER_UPDATE, NULL, 0, 2.0) < 0) goto out;
     printf("bootloader update mode confirmed\n");
 

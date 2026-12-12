@@ -590,9 +590,11 @@ static void pico_dests_push(void) {
  * que sur l'uart local, jamais dans les journaux ni les api */
 static void pico_wifi_push_config(void) {
     if (!pico_ssid_cfg[0]) return;
-    uint8_t payload[105];
+    /* [flags:1][ssid:32][pass:64] — 97 octets, forme dhcp; l'ip statique
+     * (forme 109) n'est pas encore exposée côté daemon */
+    uint8_t payload[97];
     memset(payload, 0, sizeof(payload));
-    payload[0] = 0;  /* dhcp — ip statique pas encore exposée */
+    payload[0] = 0;
     strncpy((char *)payload + 1, pico_ssid_cfg, 31);
     strncpy((char *)payload + 33, pico_pass_cfg, 63);
     send_frame(PK_MSG_WIFI_CONFIG, payload, sizeof(payload));
