@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -163,6 +164,7 @@ static int swallow_count;
 /* protocol state */
 static uint16_t sequence = 1;
 static pk_rx_parser_t parser;
+static uint64_t last_uart_rx_ms;
 static bool wired_healthy = true;
 
 /* statistics (no key data, timing only) */
@@ -237,6 +239,73 @@ static int uart_set_baud(int fd, uint32_t baud) {
     cfsetispeed(&tio, spd);
     cfsetospeed(&tio, spd);
     return tcsetattr(fd, TCSANOW, &tio);
+}
+
+static void send_frame(uint8_t type, const uint8_t *payload, uint16_t len);
+static bool txbuf_drain(void);
+
+/* ---------- négociation de débit robuste ----------
+ *
+ * le pico démarre toujours à 115200 et le daemon négocie ensuite un débit
+ * rapide; un redémarrage de l'un sans l'autre laisse les deux extrémités
+ * désynchronisées (cause 3 de l'incident-0001). on sonde donc les débits
+ * jusqu'à réponse, puis on aligne — jamais de SET_BAUD à l'aveugle. */
+
+static volatile int probe_got_frame;
+static void probe_on_frame(void *ctx, const pk_frame_t *f) {
+    (void)ctx; (void)f;
+    probe_got_frame = 1;
+}
+static void probe_on_err(void *ctx, uint8_t err) { (void)ctx; (void)err; }
+
+/* retourne 1 si une trame valide revient à `baud` dans wait_ms. le 0x00
+ * envoyé en premier resynchronise le parseur cobs du pico: une trame
+ * partielle en cours est abandonnée au délimiteur. */
+static int pico_probe_baud(int fd, uint32_t baud, int wait_ms) {
+    if (uart_set_baud(fd, baud) < 0) return 0;
+    tcflush(fd, TCIOFLUSH);
+    uint8_t req[16];
+    size_t n = pk_encode_message(PK_MSG_GET_VERSION, (uint16_t)(sequence + 900), NULL, 0, req + 1, sizeof(req) - 1);
+    if (!n) return 0;
+    req[0] = 0;
+    if (write(fd, req, n + 1) < 0) return 0;
+    pk_rx_parser_t p;
+    pk_rx_parser_init(&p, probe_on_frame, probe_on_err, NULL);
+    probe_got_frame = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double end = ts.tv_sec + ts.tv_nsec / 1e9 + wait_ms / 1000.0;
+    uint8_t buf[256];
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        if (ts.tv_sec + ts.tv_nsec / 1e9 >= end || probe_got_frame) break;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        if (poll(&pfd, 1, 25) > 0) {
+            ssize_t r = read(fd, buf, sizeof(buf));
+            if (r > 0) for (ssize_t j = 0; j < r; j++) pk_rx_parser_push(&p, buf[j]);
+        }
+    }
+    return probe_got_frame;
+}
+
+/* balaie les débits, aligne sur baud_cfg, vérifie; retourne le débit actif
+ * ou 0 si rien ne répond (liaison maintenue à baud_cfg en dégradé). */
+static uint32_t pico_baud_handshake(void) {
+    static const uint32_t bauds[] = {115200, 460800, 921600, 1000000, 2000000};
+    for (size_t i = 0; i < sizeof(bauds) / sizeof(bauds[0]); i++) {
+        if (!pico_probe_baud(uart_fd, bauds[i], 350)) continue;
+        if (bauds[i] != baud_cfg) {
+            uint8_t pl[4];
+            pk_put_u32le(pl, baud_cfg);
+            send_frame(PK_MSG_SET_BAUD, pl, 4);
+            txbuf_drain();
+            usleep(40000);
+        }
+        for (int t = 0; t < 4; t++)
+            if (pico_probe_baud(uart_fd, baud_cfg, 350)) return baud_cfg;
+    }
+    uart_set_baud(uart_fd, baud_cfg);
+    return 0;
 }
 
 static size_t txbuf_used(void) { return (tx_head - tx_tail) % PKD_UART_TXBUF; }
@@ -531,6 +600,10 @@ static int8_t pico_wifi_rssi;
 static uint8_t pico_wifi_ip[4];
 static uint32_t pico_wifi_tx, pico_wifi_drop_ring, pico_wifi_drop_link;
 static uint32_t pico_wifi_errs, pico_wifi_reconnects, pico_wifi_generation;
+static int8_t pico_wifi_link;
+static uint8_t pico_wifi_core1_ok, pico_wifi_fw_enabled, pico_wifi_has_ssid;
+static int16_t pico_wifi_init_rc;
+static uint32_t pico_wifi_uptime_ms;
 static uint64_t pico_wifi_status_ms;  /* dernier état reçu */
 static bool pico_wifi_up(void) {
     /* l'état doit être frais — une info vieille de plus de 10s sans
@@ -586,6 +659,39 @@ static void pico_dests_push(void) {
     send_frame(PK_MSG_UDP_DESTS, payload, (uint16_t)(n * 6));
 }
 
+/* génération udp du pico: attribuée ici, jamais par le firmware (qui n'a
+ * plus de stockage flash à chaud): strictement croissante pour pkrecv, y
+ * compris quand le pico redémarre seul pendant que le daemon tourne. */
+static uint32_t pico_gen_sent;
+
+/* compteur dédié persistant: une écriture par attribution (démarrage du
+ * daemon ou reboot du pico — événements rares) */
+static uint32_t pico_gen_next(void) {
+    const char *path = "/var/lib/pi-keyboard/pico-generation";
+    uint32_t gen = 0;
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%u", &gen) != 1) gen = 0;
+        fclose(f);
+    }
+    gen++;
+    mkdir("/var/lib/pi-keyboard", 0755);
+    f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%u\n", gen);
+        fclose(f);
+    }
+    return gen;
+}
+
+static void pico_wifi_send_ctrl(void) {
+    uint8_t p[5];
+    p[0] = pico_wifi_enabled_cfg ? 1 : 0;
+    pico_gen_sent = pico_gen_next();
+    pk_put_u32le(p + 1, pico_gen_sent);
+    send_frame(PK_MSG_WIFI_CTRL, p, sizeof(p));
+}
+
 /* pousse la configuration wifi au pico — le mot de passe ne transite
  * que sur l'uart local, jamais dans les journaux ni les api */
 static void pico_wifi_push_config(void) {
@@ -598,8 +704,7 @@ static void pico_wifi_push_config(void) {
     strncpy((char *)payload + 1, pico_ssid_cfg, 31);
     strncpy((char *)payload + 33, pico_pass_cfg, 63);
     send_frame(PK_MSG_WIFI_CONFIG, payload, sizeof(payload));
-    uint8_t en = pico_wifi_enabled_cfg ? 1 : 0;
-    send_frame(PK_MSG_WIFI_CTRL, &en, 1);
+    pico_wifi_send_ctrl();
     pico_dests_push();
 }
 
@@ -1353,6 +1458,7 @@ static void led_state_restore(void) {
 
 static void on_frame(void *context, const pk_frame_t *frame) {
     wired_healthy = true;
+    last_uart_rx_ms = route_now_ms();
     (void)context;
     if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
@@ -1374,7 +1480,26 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         pico_wifi_errs = pk_get_u32le(frame->payload + 18);
         pico_wifi_reconnects = pk_get_u32le(frame->payload + 22);
         pico_wifi_generation = pk_get_u32le(frame->payload + 26);
+        if (frame->payload_len >= 38) {
+            pico_wifi_link = (int8_t)frame->payload[34];
+            pico_wifi_core1_ok = frame->payload[35];
+            pico_wifi_fw_enabled = frame->payload[36];
+            pico_wifi_has_ssid = frame->payload[37];
+            pico_wifi_uptime_ms = pk_get_u32le(frame->payload + 30);
+        }
+        if (frame->payload_len >= 40) {
+            pico_wifi_init_rc = (int16_t)(frame->payload[38] | (frame->payload[39] << 8));
+        }
         pico_wifi_status_ms = route_now_ms();
+        /* le pico a perdu sa configuration (reboot: tout est en ram) ou
+         * annonce une autre génération que celle attribuée: on repousse
+         * tout, au plus toutes les 5 s */
+        static uint64_t last_resync_ms;
+        if (pico_ssid_cfg[0] && pico_wifi_status_ms - last_resync_ms > 5000 &&
+            (pico_wifi_generation == 0 || pico_wifi_generation != pico_gen_sent)) {
+            last_resync_ms = pico_wifi_status_ms;
+            pico_wifi_push_config();
+        }
     } else if (frame->type == PK_MSG_HID_LED && frame->payload_len >= 1) {
         stat_led_frames++;
         uint8_t leds = frame->payload[0];
@@ -1676,6 +1801,13 @@ static void config_save(void) {
         }
     }
     fprintf(f, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
+    /* le fichier contient le mot de passe wi-fi du pico: lecture root seule */
+    fchmod(fileno(f), 0600);
+    if (pico_ssid_cfg[0]) {
+        fprintf(f, "pico_wifi_ssid=%s\n", pico_ssid_cfg);
+        fprintf(f, "pico_wifi_pass=%s\n", pico_pass_cfg);
+    }
+    fprintf(f, "pico_wifi_enabled=%d\n", pico_wifi_enabled_cfg ? 1 : 0);
     fclose(f);
     rename(tmp, config_path);
 }
@@ -1966,8 +2098,7 @@ static void control_handle_command(int fd, char *line) {
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PICOWIFICTRL ", 13)) {
         pico_wifi_enabled_cfg = line[13] == '1';
-        uint8_t en = pico_wifi_enabled_cfg ? 1 : 0;
-        send_frame(PK_MSG_WIFI_CTRL, &en, 1);
+        pico_wifi_send_ctrl();
         config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PICOWIFISTATUS", 14)) {
@@ -1975,12 +2106,14 @@ static void control_handle_command(int fd, char *line) {
         static const char *names[] = { "off", "connecting", "up", "down", "error" };
         const char *sn = pico_wifi_state < 5 ? names[pico_wifi_state] : "?";
         int n = snprintf(buf, sizeof(buf),
-            "state=%s rssi=%d ip=%u.%u.%u.%u tx=%u drop_ring=%u drop_link=%u errs=%u reconnects=%u generation=%u age_ms=%llu\n",
+            "state=%s rssi=%d ip=%u.%u.%u.%u tx=%u drop_ring=%u drop_link=%u errs=%u reconnects=%u generation=%u age_ms=%llu link=%d cyw43=%u init_rc=%d enabled=%u ssid=%u pico_uptime_ms=%u\n",
             sn, pico_wifi_rssi,
             pico_wifi_ip[0], pico_wifi_ip[1], pico_wifi_ip[2], pico_wifi_ip[3],
             pico_wifi_tx, pico_wifi_drop_ring, pico_wifi_drop_link,
             pico_wifi_errs, pico_wifi_reconnects, pico_wifi_generation,
-            (unsigned long long)(pico_wifi_status_ms ? route_now_ms() - pico_wifi_status_ms : 999999));
+            (unsigned long long)(pico_wifi_status_ms ? route_now_ms() - pico_wifi_status_ms : 999999),
+            pico_wifi_link, pico_wifi_core1_ok, pico_wifi_init_rc, pico_wifi_fw_enabled, pico_wifi_has_ssid,
+            pico_wifi_uptime_ms);
         (void)n;
         control_reply(fd, buf);
     } else if (!strncmp(line, "PCPICOUDP ", 10)) {
@@ -2207,16 +2340,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "no keyboard yet; waiting for hotplug\n");
     }
 
-    if (baud_cfg != 115200) {
-        uint8_t payload[4];
-        pk_put_u32le(payload, baud_cfg);
-        send_frame(PK_MSG_SET_BAUD, payload, 4);
-        txbuf_drain();
-        usleep(30000);
-        if (uart_set_baud(uart_fd, baud_cfg) == 0) {
-            tcflush(uart_fd, TCIOFLUSH);
-        }
-    }
+    if (!pico_baud_handshake())
+        fprintf(stderr, "warning: pico uart ne repond a aucun debit\n");
     /* ask the Pico for the current host LED state (it stores every output
      * report the usb host pushes). the answer arrives as a regular
      * HID_LED frame and is applied to the physical keyboards, restoring
@@ -2372,6 +2497,17 @@ int main(int argc, char **argv) {
         }
         flush_reports();
         txbuf_drain();
+
+        /* cause 3 incident-0001: le pico redémarre à 115200 sans prévenir.
+         * aucune trame reçue depuis 10s → renégociation complète du débit.
+         * la config wifi est repoussée par le resync du query pump. */
+        static uint64_t last_resync_ms;
+        if (route_now_ms() - last_uart_rx_ms > 10000 &&
+            route_now_ms() - last_resync_ms > 15000) {
+            last_resync_ms = route_now_ms();
+            fprintf(stderr, "uart silencieux depuis 10s, renégociation du débit\n");
+            pico_baud_handshake();
+        }
     }
 
     release_all();
