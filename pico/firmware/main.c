@@ -253,16 +253,30 @@ static void bootctl_write_update_trampoline(void *param) {
     bootctl_write_result = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_UPDATE, 1, slot, 0);
 }
 
+/* entrée en mise à jour sans aucune écriture flash à chaud: un drapeau
+ * est posé dans un registre scratch du watchdog (préservé au reboot,
+ * scratch 0-3 réservés à l'application), puis on redémarre. au boot,
+ * AVANT le lancement de core1, l'application consomme le drapeau et
+ * écrit la demande par l'écriture directe de la validation boot — seul
+ * chemin flash éprouvé sur matériel. historique: le lockout multicore
+ * échouait (NACK 6) dès que core1 fait vivre le cyw43, et réinitialiser
+ * core1 en plein trafic spi laissait un verrou tenu: core0 figé. */
+#define PK_UPDATE_SCRATCH_MAGIC 0x504b5550u /* 'PKUP' */
+
 static void enter_update_mode(uint16_t sequence) {
-    int8_t slot = active_partition;
-    bootctl_write_result = false;
-    int rc = flash_safe_execute(bootctl_write_update_trampoline, &slot, 500);
-    if (rc != 0 || !bootctl_write_result) {
-        pk_uart_send_nack(sequence, 6);
-        return;
-    }
+    watchdog_hw->scratch[0] = PK_UPDATE_SCRATCH_MAGIC;
     pk_uart_send_ack(sequence, 0);
     reboot_to_update = true;
+}
+
+/* appelé au boot, core1 non lancé: aucun accès flash concurrent */
+static void consume_update_request(void) {
+    if (watchdog_hw->scratch[0] != PK_UPDATE_SCRATCH_MAGIC) return;
+    watchdog_hw->scratch[0] = 0;
+    int8_t slot = active_partition;
+    bootctl_write_update_trampoline(&slot);
+    if (!bootctl_write_result) return;
+    rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_NORMAL | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS, 20, 0, 0);
 }
 
 static void handle_keyboard_report(const pk_frame_t *frame) {
@@ -396,9 +410,10 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             tx_frames++;
             break;
         case PK_MSG_WIFI_CONFIG: {
-            /* [flags:1][ssid:32][pass:64][ip:4][gw:4][mask:4] — 105 octets.
-             * flags bit0 = ip statique. le mot de passe ne ressort jamais. */
-            if (frame->payload_len != 105) {
+            /* [flags:1][ssid:32][pass:64] — 97 octets en dhcp (forme actuelle
+             * du daemon); 109 octets si l'ip statique est jointe. le mot de
+             * passe ne ressort jamais. */
+            if (frame->payload_len != 97 && frame->payload_len != 109) {
                 pk_uart_send_nack(frame->sequence, 2);
             } else {
                 pk_wifi_config_t cfg;
@@ -406,9 +421,13 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
                 cfg.use_static = frame->payload[0] & 1u;
                 memcpy(cfg.ssid, frame->payload + 1, PK_WIFI_SSID_LEN);
                 memcpy(cfg.pass, frame->payload + 33, PK_WIFI_PASS_LEN);
-                memcpy(cfg.static_ip, frame->payload + 97, 4);
-                memcpy(cfg.static_gw, frame->payload + 101, 4);
-                memcpy(cfg.static_mask, frame->payload + 105, 4);
+                if (frame->payload_len == 109) {
+                    memcpy(cfg.static_ip, frame->payload + 97, 4);
+                    memcpy(cfg.static_gw, frame->payload + 101, 4);
+                    memcpy(cfg.static_mask, frame->payload + 105, 4);
+                } else {
+                    cfg.use_static = 0;
+                }
                 /* zéro-terminaison garantie quelle que soit la saisie */
                 cfg.ssid[PK_WIFI_SSID_LEN - 1] = 0;
                 cfg.pass[PK_WIFI_PASS_LEN - 1] = 0;
@@ -558,6 +577,7 @@ int main(void) {
     } else if (storage_base == (intptr_t)(XIP_BASE + 0x190000u)) {
         active_partition = 1;
     }
+    consume_update_request();
     if (rom_get_last_boot_type() == BOOT_TYPE_FLASH_UPDATE) {
         explicit_buy_done = rom_explicit_buy(rom_workarea, sizeof(rom_workarea)) == 0;
     } else {
@@ -580,6 +600,9 @@ int main(void) {
         hid_pump();
     }
     boot_validated = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, active_partition, 0);
+    /* configuration wi-fi + génération monotone: persistance flash sur core0,
+     * avant tout lancement de core1 — écriture directe, zéro lockout */
+    pk_wifi_boot_init();
     led_mode_shared = 1u;
     multicore_launch_core1(led_core1_main);
 

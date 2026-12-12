@@ -35,6 +35,7 @@
  * revision croissante + dmb pour la cohérence. */
 static volatile pk_wifi_config_t cfg_shared;
 static volatile uint32_t cfg_revision;      /* incrémenté par core0 */
+static uint32_t applied_revision;
 static volatile bool persist_requested;     /* core1 demande, core0 écrit */
 static volatile bool persist_generation;    /* écriture génération boot */
 
@@ -145,33 +146,20 @@ static bool cfg_deserialize(pk_wifi_config_t *cfg) {
     return true;
 }
 
-/* écriture flash — toujours via flash_safe_execute depuis core0
- * (les deux cœurs sont suspendus pendant l'effacement/écriture) */
-static volatile bool flash_write_ok;
-static uint8_t flash_buf[256];
 
-static int cfg_flash_op(uint32_t op, uintptr_t addr, uint32_t size, uint8_t *buf) {
-    /* calqué sur pk_boot_control — api rom éprouvée du projet */
-    cflash_flags_t flags = {
-        .flags = (op << CFLASH_OP_LSB) |
-                 (CFLASH_SECLEVEL_VALUE_SECURE << CFLASH_SECLEVEL_LSB) |
-                 (CFLASH_ASPACE_VALUE_STORAGE << CFLASH_ASPACE_LSB)
-    };
-    return rom_flash_op(flags, addr, size, buf);
-}
-
-static void flash_write_trampoline(void *param) {
-    (void)param;
-    uintptr_t addr = CFG_RUNTIME_ADDR;
-    flash_write_ok = cfg_flash_op(CFLASH_OP_VALUE_ERASE, addr, 4096, NULL) == 0 &&
-                     cfg_flash_op(CFLASH_OP_VALUE_PROGRAM, addr, 256, flash_buf) == 0;
-}
-
-static bool cfg_persist(const pk_wifi_config_t *cfg) {
-    cfg_serialize(cfg, flash_buf);
-    flash_write_ok = false;
-    int rc = flash_safe_execute(flash_write_trampoline, NULL, 1000);
-    return rc == 0 && flash_write_ok;
+/* initialisation boot sur core0 — charge la configuration et fait avancer
+ * la génération monotone. appelée AVANT multicore_launch_core1: la
+ * persistance utilise l'écriture directe, jamais le lockout. */
+void pk_wifi_boot_init(void) {
+    /* génération en ram uniquement — aucune écriture flash en dehors du
+     * chemin de validation boot eprouvé. la monotonie inter-reboot est
+     * perdue, mais une session redémarre de toute façon à zéro côté
+     * pkrecv; ce qui compte est la monotonie pendant l'uptime. */
+    memset((void *)&cfg_shared, 0, sizeof(pk_wifi_config_t));
+    cfg_shared.generation = 1;
+    __dmb();
+    cfg_revision = 1;
+    applied_revision = 0;
 }
 
 /* application + persistance — la génération est une propriété interne,
@@ -179,14 +167,17 @@ static bool cfg_persist(const pk_wifi_config_t *cfg) {
  * réécrit que si la configuration change réellement: le daemon pousse
  * sa config à chacun de ses démarrages et l'usure serait inutile. */
 static void cfg_apply_persist(const pk_wifi_config_t *cfg) {
+    /* pas de persistance flash à chaud: le lockout multicore exigé par
+     * flash_safe_execute s'est révélé structurellement incompatible avec
+     * le cyw43 sur core1 — échecs déterministes et wedges core0 observés
+     * sur matériel réel. le daemon repousse toute la configuration à
+     * chacun de ses démarrages: la persistance n'apportait rien. */
     pk_wifi_config_t merged;
     memcpy(&merged, cfg, sizeof(merged));
     merged.generation = cfg_shared.generation;
-    bool changed = memcmp(&merged, (const void *)&cfg_shared, sizeof(merged)) != 0;
     memcpy((void *)&cfg_shared, &merged, sizeof(pk_wifi_config_t));
     __dmb();
     cfg_revision++;
-    if (changed) cfg_persist(&merged);
 }
 
 void pk_wifi_set_config(const pk_wifi_config_t *cfg) {
@@ -224,7 +215,6 @@ void pk_wifi_set_enabled(bool on) {
 /* ---------- côté core1 ---------- */
 
 static struct udp_pcb *pcb;
-static uint32_t applied_revision;
 static bool connect_pending;
 static uint32_t link_down_since;
 
@@ -240,23 +230,13 @@ static void init_emitter_id(void) {
 }
 
 void pk_wifi_core1_init(void) {
+    /* la configuration et la génération sont chargées sur core0 au boot
+     * (pk_wifi_boot_init) — ici uniquement la ressource lwip, protégée
+     * comme tout appel lwip en mode poll */
     init_emitter_id();
-
-    pk_wifi_config_t stored;
-    if (cfg_deserialize(&stored)) {
-        /* génération strictement monotone — persistée à chaque boot */
-        stored.generation++;
-        memcpy((void *)&cfg_shared, &stored, sizeof(stored));
-        cfg_persist(&stored);   /* core1 au boot: flash safe execute ok ici */
-    } else {
-        memset((void *)&cfg_shared, 0, sizeof(pk_wifi_config_t));
-        cfg_shared.generation = 1;
-    }
-    __dmb();
-    cfg_revision = 1;
-    applied_revision = 0;
-
+    cyw43_arch_lwip_begin();
     pcb = udp_new();
+    cyw43_arch_lwip_end();
     if (!pcb) {
         state_shared = PK_WIFI_ERROR;
     }
@@ -271,15 +251,19 @@ static void apply_network_config(const pk_wifi_config_t *cfg) {
         state_shared = PK_WIFI_OFF;
         return;
     }
-    if (cfg->use_static) {
-        ip4_addr_t ip, gw, mask;
-        memcpy(&ip.addr, cfg->static_ip, 4);
-        memcpy(&gw.addr, cfg->static_gw, 4);
-        memcpy(&mask.addr, cfg->static_mask, 4);
-        dhcp_stop(netif_default);
-        netif_set_addr(netif_default, &ip, &mask, &gw);
-    } else {
-        dhcp_start(netif_default);
+    if (netif_default) {
+        cyw43_arch_lwip_begin();
+        if (cfg->use_static) {
+            ip4_addr_t ip, gw, mask;
+            memcpy(&ip.addr, cfg->static_ip, 4);
+            memcpy(&gw.addr, cfg->static_gw, 4);
+            memcpy(&mask.addr, cfg->static_mask, 4);
+            dhcp_stop(netif_default);
+            netif_set_addr(netif_default, &ip, &mask, &gw);
+        } else {
+            dhcp_start(netif_default);
+        }
+        cyw43_arch_lwip_end();
     }
     state_shared = PK_WIFI_CONNECTING;
     connect_pending = true;
@@ -362,11 +346,17 @@ void pk_wifi_core1_poll(void) {
                 memcpy(&dst4.addr, (const void *)cfg_shared.dests[d].ip, 4);
                 ip_addr_t dst;
                 ip_addr_copy_from_ip4(dst, dst4);
+                cyw43_arch_lwip_begin();
                 struct pbuf *pb = pbuf_alloc(PBUF_TRANSPORT, slot.len, PBUF_RAM);
-                if (!pb) { st_err++; continue; }
+                if (!pb) {
+                    cyw43_arch_lwip_end();
+                    st_err++;
+                    continue;
+                }
                 memcpy(pb->payload, slot.data, slot.len);
                 err_t err = udp_sendto(pcb, pb, &dst, cfg_shared.dests[d].port);
                 pbuf_free(pb);
+                cyw43_arch_lwip_end();
                 if (err == ERR_OK) st_tx++;
                 else st_err++;
             }

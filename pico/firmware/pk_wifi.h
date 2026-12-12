@@ -90,6 +90,7 @@ void pk_wifi_set_enabled(bool on);
 /* côté core1 — boucle réseau, jamais appelée depuis core0.
  * cyw43/lwip doivent avoir été initialisés sur core1 avant. */
 void pk_wifi_core1_init(void);
+void pk_wifi_boot_init(void);
 void pk_wifi_core1_poll(void);
 
 #endif
