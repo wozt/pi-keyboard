@@ -4,6 +4,93 @@ function authHeaders() {
   return token ? { 'Authorization': 'Bearer ' + token } : {};
 }
 
+function showScreen(id) {
+  document.getElementById('screen-login').style.display = id === 'screen-login' ? 'flex' : 'none';
+  document.getElementById('screen-chpass').style.display = id === 'screen-chpass' ? 'flex' : 'none';
+  document.getElementById('screen-app').style.display = id === 'screen-app' ? 'block' : 'none';
+}
+
+function enterApp() {
+  showScreen('screen-app');
+  refresh(); refreshConfig(); refreshLogs();
+}
+
+async function boot() {
+  if (!token) return showScreen('screen-login');
+  try {
+    const r = await api('/api/auth-check');
+    if (r.error) {
+      localStorage.removeItem('pkweb-token');
+      token = '';
+      return showScreen('screen-login');
+    }
+    if (r.default) return showScreen('screen-chpass');
+    enterApp();
+  } catch (e) {
+    showScreen('screen-login');
+  }
+}
+
+async function doLogin() {
+  const pw = document.getElementById('login-pass').value;
+  const err = document.getElementById('login-error');
+  err.textContent = '';
+  try {
+    const r = await fetch('/api/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pw })
+    });
+    const j = await r.json();
+    if (j.error) { err.textContent = j.error; return; }
+    token = pw;
+    localStorage.setItem('pkweb-token', token);
+    document.getElementById('login-pass').value = '';
+    if (j.default) {
+      document.getElementById('chp-current').value = pw;
+      showScreen('screen-chpass');
+    } else {
+      enterApp();
+    }
+  } catch (e) {
+    err.textContent = 'serveur injoignable';
+  }
+}
+
+document.getElementById('login-btn').addEventListener('click', doLogin);
+document.getElementById('login-pass').addEventListener('keydown', e => {
+  if (e.key === 'Enter') doLogin();
+});
+
+function logout() {
+  token = '';
+  localStorage.removeItem('pkweb-token');
+  showScreen('screen-login');
+}
+
+async function doChangePassword(currentField, newField, confirmField, errEl) {
+  const cur = document.getElementById(currentField).value;
+  const nw = document.getElementById(newField).value;
+  const err = document.getElementById(errEl);
+  err.textContent = '';
+  if (confirmField) {
+    const conf = document.getElementById(confirmField).value;
+    if (nw !== conf) { err.textContent = 'la confirmation ne correspond pas'; return; }
+  }
+  if (nw.length < 4) { err.textContent = 'mot de passe trop court (min 4)'; return; }
+  const r = await api('/api/password', { json: { current: cur, new: nw } });
+  if (r.error) { err.textContent = r.error; return; }
+  // password changed: the bearer credential is now invalid, force re-login
+  logout();
+  document.getElementById('login-error').textContent = 'mot de passe changé — reconnectez-vous';
+}
+
+document.getElementById('chp-btn').addEventListener('click', () =>
+  doChangePassword('chp-current', 'chp-new', 'chp-confirm', 'chp-error'));
+document.getElementById('chp-confirm').addEventListener('keydown', e => {
+  if (e.key === 'Enter') document.getElementById('chp-btn').click();
+});
+document.getElementById('adm-logout').addEventListener('click', logout);
+
 async function api(path, opts = {}) {
   opts.headers = Object.assign({}, opts.headers || {}, authHeaders());
   if (opts.json) {
@@ -13,6 +100,9 @@ async function api(path, opts = {}) {
     delete opts.json;
   }
   const r = await fetch(path, opts);
+  if (r.status === 401 && document.getElementById('screen-app').style.display !== 'none') {
+    logout();
+  }
   return r.json();
 }
 
@@ -171,21 +261,17 @@ document.getElementById('net-save').addEventListener('click', async () => {
 });
 
 // admin
-document.getElementById('adm-save-token').addEventListener('click', () => {
-  token = document.getElementById('adm-token').value;
-  localStorage.setItem('pkweb-token', token);
-  alert('token mémorisé');
-});
 document.getElementById('adm-chpass').addEventListener('click', async () => {
-  const np = document.getElementById('adm-newpass').value;
-  const r = await api('/api/password', { json: { new: np } });
+  // the bearer password is the current one; change then force re-login
+  const nw = document.getElementById('adm-newpass').value;
   const el = document.getElementById('adm-chpass-result');
-  if (r.error) { el.textContent = 'erreur: ' + r.error; return; }
-  token = np;
-  localStorage.setItem('pkweb-token', token);
-  document.getElementById('adm-token').value = np;
+  el.textContent = '';
+  if (nw.length < 4) { el.textContent = 'mot de passe trop court (min 4)'; return; }
+  const r = await api('/api/password', { json: { current: token, new: nw } });
+  if (r.error) { el.textContent = r.error; return; }
   document.getElementById('adm-newpass').value = '';
-  el.textContent = 'mot de passe changé et mémorisé';
+  logout();
+  document.getElementById('login-error').textContent = 'mot de passe changé — reconnectez-vous';
 });
 document.getElementById('adm-restart').addEventListener('click', async () => {
   const r = await api('/api/daemon/restart', { json: {} });
@@ -206,6 +292,10 @@ document.getElementById('fw-upload').addEventListener('click', async () => {
   }, 800);
 });
 
-refresh(); refreshConfig(); refreshLogs();
-setInterval(refresh, 2500);
-setInterval(refreshLogs, 8000);
+boot();
+setInterval(() => {
+  if (document.getElementById('screen-app').style.display !== 'none') refresh();
+}, 2500);
+setInterval(() => {
+  if (document.getElementById('screen-app').style.display !== 'none') refreshLogs();
+}, 8000);

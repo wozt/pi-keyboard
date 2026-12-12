@@ -7,6 +7,29 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<div id="screen-login" class="screen">
+  <div class="login-box">
+    <h1>pi-keyboard</h1>
+    <p class="login-sub">connexion administrateur</p>
+    <input id="login-pass" type="password" placeholder="mot de passe" autofocus>
+    <button id="login-btn" class="action">Connexion</button>
+    <p id="login-error" class="login-error"></p>
+  </div>
+</div>
+
+<div id="screen-chpass" class="screen" style="display:none">
+  <div class="login-box">
+    <h1>pi-keyboard</h1>
+    <p class="login-sub">mot de passe par défaut détecté — changement obligatoire</p>
+    <input id="chp-current" type="password" placeholder="mot de passe actuel">
+    <input id="chp-new" type="password" placeholder="nouveau mot de passe">
+    <input id="chp-confirm" type="password" placeholder="confirmation du nouveau mot de passe">
+    <button id="chp-btn" class="action">Valider</button>
+    <p id="chp-error" class="login-error"></p>
+  </div>
+</div>
+
+<div id="screen-app" style="display:none">
 <header>
   <h1>pi-keyboard</h1>
   <span id="conn" class="pill pill-bad">connexion…</span>
@@ -82,13 +105,12 @@
   </section>
 
   <section id="tab-admin" class="pane">
-    <h2>Authentification</h2>
-    <p><input id="adm-token" type="password" size="24" placeholder="mot de passe admin">
-    <button id="adm-save-token">Mémoriser</button></p>
-    <p class="hint">Mot de passe par défaut : <code>changeme</code> — changez-le ci-dessous.</p>
+    <h2>Session</h2>
+    <p><button id="adm-logout" class="action danger">Déconnexion</button></p>
     <h2>Changer le mot de passe</h2>
     <p><input id="adm-newpass" type="password" size="24" placeholder="nouveau mot de passe">
     <button id="adm-chpass">Changer</button> <span id="adm-chpass-result"></span></p>
+    <p class="hint">Après un changement, vous serez déconnecté et devrez vous reconnecter.</p>
     <h2>Daemon</h2>
     <p><button id="adm-restart" class="action danger">Redémarrer le daemon</button> <span id="adm-restart-result"></span></p>
     <h2>Mise à jour firmware Pico</h2>
@@ -98,6 +120,7 @@
     <pre id="adm-logs" class="logs">(chargement…)</pre>
   </section>
 </main>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>

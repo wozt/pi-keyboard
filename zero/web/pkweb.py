@@ -177,6 +177,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/api/auth-check":
+            if not self._authorized():
+                return self._json({"error": "unauthorized"}, 401)
+            return self._json({"ok": True,
+                               "default": stored_hash() == password_hash(DEFAULT_PASSWORD)})
+        if path.startswith("/api/") and not self._authorized():
+            return self._json({"error": "unauthorized"}, 401)
         if path == "/api/status":
             self._json(get_status())
         elif path == "/api/config":
@@ -198,6 +205,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        if path == "/api/login":
+            body = json.loads(self._read_body() or b"{}")
+            if check_password(body.get("password", "")):
+                self._json({"ok": True,
+                            "default": stored_hash() == password_hash(DEFAULT_PASSWORD)})
+            else:
+                self._json({"error": "mot de passe incorrect"}, 401)
+            return
         if path == "/api/mode":
             if not self._authorized():
                 return self._json({"error": "unauthorized"}, 401)
@@ -224,8 +239,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "unauthorized"}, 401)
             body = json.loads(self._read_body() or b"{}")
             new = body.get("new", "")
+            current = body.get("current", "")
+            if not check_password(current):
+                return self._json({"error": "mot de passe actuel incorrect"}, 403)
             if len(new) < 4:
                 return self._json({"error": "mot de passe trop court (min 4)"}, 400)
+            if new == current:
+                return self._json({"error": "le nouveau mot de passe doit etre different"}, 400)
             os.makedirs("/etc/pi-keyboard", exist_ok=True)
             tmp = PASSWORD_FILE + ".tmp"
             with open(tmp, "w") as f:
