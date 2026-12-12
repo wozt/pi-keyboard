@@ -369,6 +369,8 @@ static void on_connect(GtkWidget *w, gpointer data) {
     ui_t *ui = data;
     (void)w;
     const char *pass = gtk_entry_get_text(GTK_ENTRY(ui->entry_pass));
+    if (!pass[0])
+        set_status(ui, "entrez le mot de passe web du zero (défaut : changeme)");
     snprintf(g_token, sizeof(g_token), "%s", pass);
     conf_save(ui);
     refresh_pcs(ui);
@@ -491,13 +493,25 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_entry_set_text(GTK_ENTRY(ui->entry_host), "192.168.2.62");
     gtk_grid_attach(GTK_GRID(zgrid), ui->entry_host, 1, zr, 2, 1);
     zr++;
-    gtk_grid_attach(GTK_GRID(zgrid), gtk_label_new("mot de passe :"), 0, zr, 1, 1);
+    GtkWidget *lpass = gtk_label_new("mot de passe web :");
+    gtk_grid_attach(GTK_GRID(zgrid), lpass, 0, zr, 1, 1);
     ui->entry_pass = gtk_entry_new();
     gtk_entry_set_visibility(GTK_ENTRY(ui->entry_pass), FALSE);
+    gtk_widget_set_tooltip_text(ui->entry_pass,
+        "mot de passe de l'interface web du zero — PAS votre mot de passe linux.\n"
+        "à la première installation c'est « changeme » ; l'interface web exige\n"
+        "de le changer à la première connexion.");
     gtk_grid_attach(GTK_GRID(zgrid), ui->entry_pass, 1, zr, 1, 1);
     GtkWidget *btconn = gtk_button_new_with_label("Connexion");
     g_signal_connect(btconn, "clicked", G_CALLBACK(on_connect), ui);
     gtk_grid_attach(GTK_GRID(zgrid), btconn, 2, zr++, 1, 1);
+
+    GtkWidget *hint = gtk_label_new("");
+    gtk_label_set_markup(GTK_LABEL(hint),
+        "<span foreground='#7d8aa0' size='small'>ce mot de passe est celui de l'interface web du zero "
+        "(défaut usine : changeme) —\npas votre mot de passe de session linux</span>");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0);
+    gtk_grid_attach(GTK_GRID(zgrid), hint, 0, zr++, 3, 1);
 
     GtkWidget *btdisc = gtk_button_new_with_label("Découvrir les zero");
     g_signal_connect(btdisc, "clicked", G_CALLBACK(do_discover), ui);

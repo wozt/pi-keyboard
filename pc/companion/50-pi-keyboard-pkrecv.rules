@@ -1,0 +1,13 @@
+/* pi-keyboard: les utilisateurs locaux actifs peuvent démarrer/arrêter/
+ * redémarrer le service pkrecv sans mot de passe — c'est un service de
+ * réception d'entrées utilisateur, pas un composant système sensible. */
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.systemd1.manage-units" ||
+         action.id == "org.freedesktop.systemd1.manage-unit-files") &&
+        subject.active && subject.local) {
+        var unit = action.lookup("unit");
+        if (unit == "pkrecv.service") {
+            return polkit.Result.YES;
+        }
+    }
+});
