@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0004c1">
+<link rel="stylesheet" href="/style.css?v=0004c2">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -73,22 +73,25 @@
     <p>Mode : <b id="pcs-routemode">?</b> — PC actif : <b id="pcs-active">?</b></p>
 
     <h2>PC destinataires</h2>
-    <table id="pcs-table"><thead><tr><th>PC</th><th>Transports</th><th>Actions</th></tr></thead><tbody></tbody></table>
+    <div id="pcs-list"></div>
 
     <h2>Ajouter un PC</h2>
-    <input id="pcs-new-id" size="12" placeholder="identifiant">
-    <input id="pcs-new-name" size="18" placeholder="nom affiché">
-    <button id="pcs-add" class="action">Ajouter</button>
-    <span id="pcs-result"></span>
+    <div class="pc-foot">
+      <input id="pcs-new-id" placeholder="identifiant">
+      <input id="pcs-new-name" placeholder="nom affiché">
+      <button id="pcs-add" class="action">Ajouter</button>
+      <span id="pcs-result" class="hint"></span>
+    </div>
 
     <h2>Bluetooth HID (Zero)</h2>
-    <div class="bt-panel">
-      <p>Service pkbt : <b id="bt-service">?</b> — hôte connecté : <b id="bt-host">?</b></p>
-      <p>Endpoint BT : <b id="bt-endpoint">aucun configuré</b></p>
-      <p>
+    <div class="panel">
+      <div class="status-line"><span class="lbl">Service pkbt</span><span id="bt-service" class="pill pill-dim">?</span></div>
+      <div class="status-line"><span class="lbl">Hôte connecté</span><span id="bt-host">non</span></div>
+      <div class="status-line"><span class="lbl">Endpoint configuré</span><span id="bt-endpoint" class="hint">aucun</span></div>
+      <div class="status-line">
         <button id="bt-pair" class="action">Lancer l'association</button>
-        <span id="bt-window"></span>
-      </p>
+        <span id="bt-window" class="hint"></span>
+      </div>
       <p class="hint">Raccourci clavier : <b>Pause/Attn + B</b> ouvre la même fenêtre d'association (60&nbsp;s). La fenêtre se referme automatiquement. Appareil à chercher côté hôte : <b>pi-keyboard</b>.</p>
       <p class="hint">Association Bluetooth du Pico (Pause/Attn + N) : <b>non implémenté</b> — firmware Pico sans support BT pour l'instant.</p>
     </div>
@@ -160,6 +163,6 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0004c1"></script>
+<script src="/app.js?v=0004c2"></script>
 </body>
 </html>

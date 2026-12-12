@@ -147,6 +147,8 @@ static int json_str(const char *json, const char *key, char *out, size_t cap) {
     return 1;
 }
 
+static void set_state_markup(GtkWidget *w, gboolean ok, const char *text);
+
 /* ---------- service pkrecv local ---------- */
 
 static void service_state(char *out, size_t cap) {
@@ -161,14 +163,14 @@ static gboolean refresh(gpointer data) {
     ui_t *ui = data;
     char val[128], state[64], buf[512];
     service_state(state, sizeof(state));
-    snprintf(buf, sizeof(buf), "service pkrecv : %s", state);
-    gtk_label_set_text(GTK_LABEL(ui->lb_state), buf);
+    snprintf(buf, sizeof(buf), "%s", state);
+    set_state_markup(ui->lb_state, !strcmp(state, "active"), buf);
 
     if (!read_key(STATUS_PATH, "packets", val, sizeof(val))) {
-        gtk_label_set_text(GTK_LABEL(ui->lb_packets), "pas de statut — récepteur arrêté");
-        gtk_label_set_text(GTK_LABEL(ui->lb_quality), "");
-        gtk_label_set_text(GTK_LABEL(ui->lb_emitter), "");
-        gtk_label_set_text(GTK_LABEL(ui->lb_age), "");
+        set_state_markup(ui->lb_packets, FALSE, "pas de statut — récepteur arrêté");
+        gtk_label_set_text(GTK_LABEL(ui->lb_quality), "—");
+        gtk_label_set_text(GTK_LABEL(ui->lb_emitter), "—");
+        gtk_label_set_text(GTK_LABEL(ui->lb_age), "—");
         return G_SOURCE_CONTINUE;
     }
     char gaps[64], reordered[64], stale[64], dup[64], sessions[64], emitters[64];
@@ -178,20 +180,33 @@ static gboolean refresh(gpointer data) {
     read_key(STATUS_PATH, "duplicates", dup, sizeof(dup));
     read_key(STATUS_PATH, "sessions", sessions, sizeof(sessions));
     read_key(STATUS_PATH, "emitters", emitters, sizeof(emitters));
-    snprintf(buf, sizeof(buf), "paquets reçus : %s   sessions : %s   émetteurs : %s", val, sessions, emitters);
-    gtk_label_set_text(GTK_LABEL(ui->lb_packets), buf);
-    snprintf(buf, sizeof(buf), "trous : %s   réordonnés : %s   duplicatas ignorés : %s   obsolètes : %s",
-             gaps, reordered, dup, stale);
-    gtk_label_set_text(GTK_LABEL(ui->lb_quality), buf);
+    snprintf(buf, sizeof(buf), "<b>%s</b> paquets · %s sessions · %s émetteurs", val, sessions, emitters);
+    gtk_label_set_markup(GTK_LABEL(ui->lb_packets), buf);
+    {
+        long g = atol(gaps);
+        const char *col = g == 0 ? "#4ecb8d" : "#e0a64e";
+        snprintf(buf, sizeof(buf),
+                 "<span foreground='%s'>%s trous</span> · %s réordonnés · %s duplicatas ignorés · %s obsolètes",
+                 col, gaps, reordered, dup, stale);
+        gtk_label_set_markup(GTK_LABEL(ui->lb_quality), buf);
+    }
     char em[64], gen[64];
     read_key(STATUS_PATH, "emitter", em, sizeof(em));
     read_key(STATUS_PATH, "generation", gen, sizeof(gen));
-    snprintf(buf, sizeof(buf), "émetteur : %s   génération : %s", em, gen);
+    snprintf(buf, sizeof(buf), "%s · génération %s", em, gen);
     gtk_label_set_text(GTK_LABEL(ui->lb_emitter), buf);
     char age[64];
     read_key(STATUS_PATH, "last_packet_age_ms", age, sizeof(age));
-    snprintf(buf, sizeof(buf), "dernier paquet il y a : %s ms", age);
-    gtk_label_set_text(GTK_LABEL(ui->lb_age), buf);
+    {
+        long ms = atol(age);
+        if (ms > 60000)
+            snprintf(buf, sizeof(buf), "il y a %ld min — normal si vous êtes en filaire", ms / 60000);
+        else if (ms > 1000)
+            snprintf(buf, sizeof(buf), "il y a %ld s", ms / 1000);
+        else
+            snprintf(buf, sizeof(buf), "<span foreground='#4ecb8d'>en direct</span> (%s ms)", age);
+        gtk_label_set_markup(GTK_LABEL(ui->lb_age), buf);
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -389,11 +404,30 @@ static void open_web(GtkWidget *w, gpointer data) {
 
 /* ---------- interface ---------- */
 
-static GtkWidget *row_label(GtkWidget *grid, int row, GtkWidget **store) {
+/* ligne étiquette + valeur : l'étiquette explique, la valeur est colorée
+ * selon l'état — présentation homogène dans toute l'application */
+static GtkWidget *row_pair(GtkWidget *grid, int row, const char *label,
+                           GtkWidget **store, const char *tooltip) {
+    GtkWidget *l = gtk_label_new(NULL);
+    char m[256];
+    snprintf(m, sizeof(m), "<span foreground='#7d8aa0'>%s</span>", label);
+    gtk_label_set_markup(GTK_LABEL(l), m);
+    gtk_label_set_xalign(GTK_LABEL(l), 0);
+    gtk_grid_attach(GTK_GRID(grid), l, 0, row, 1, 1);
     *store = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(*store), 0);
-    gtk_grid_attach(GTK_GRID(grid), *store, 0, row, 3, 1);
+    gtk_label_set_selectable(GTK_LABEL(*store), TRUE);
+    if (tooltip) gtk_widget_set_tooltip_text(GTK_WIDGET(*store), tooltip);
+    gtk_grid_attach(GTK_GRID(grid), *store, 1, row, 2, 1);
     return *store;
+}
+
+/* point d'état coloré + texte en markup pango */
+static void set_state_markup(GtkWidget *w, gboolean ok, const char *text) {
+    char m[512];
+    snprintf(m, sizeof(m), "<span foreground='%s'>●</span> %s",
+             ok ? "#4ecb8d" : "#e06c6c", text);
+    gtk_label_set_markup(GTK_LABEL(w), m);
 }
 
 static void activate(GtkApplication *app, gpointer data) {
@@ -409,7 +443,7 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_container_add(GTK_CONTAINER(win), vbox);
 
     /* --- récepteur local --- */
-    GtkWidget *fr_rx = gtk_frame_new("Récepteur local");
+    GtkWidget *fr_rx = gtk_frame_new("Réception sans fil sur ce PC");
     gtk_box_pack_start(GTK_BOX(vbox), fr_rx, FALSE, FALSE, 0);
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
@@ -418,11 +452,19 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_container_add(GTK_CONTAINER(fr_rx), grid);
 
     int row = 0;
-    row_label(grid, row++, &ui->lb_state);
-    row_label(grid, row++, &ui->lb_packets);
-    row_label(grid, row++, &ui->lb_quality);
-    row_label(grid, row++, &ui->lb_emitter);
-    row_label(grid, row++, &ui->lb_age);
+    row_pair(grid, row++, "Service pkrecv", &ui->lb_state,
+             "état du service de réception des événements sans fil sur ce pc");
+    row_pair(grid, row++, "Réception", &ui->lb_packets,
+             "paquets hid reçus, sessions udp v2 suivies, émetteurs connus");
+    row_pair(grid, row++, "Qualité de transmission", &ui->lb_quality,
+             "trous = paquets perdus · réordonnés = arrivés dans le désordre ·\n"
+             "duplicatas ignorés = protection souris/clavier · obsolètes = trop vieux");
+    row_pair(grid, row++, "Session courante", &ui->lb_emitter,
+             "identifiant de l'émetteur et génération de session —\n"
+             "la génération change à chaque redémarrage du zero");
+    row_pair(grid, row++, "Dernière activité", &ui->lb_age,
+             "l'usb filaire étant prioritaire, le sans fil peut rester\n"
+             "silencieux longtemps en fonctionnement normal");
 
     ui->bt_start = gtk_button_new_with_label("Démarrer");
     ui->bt_stop = gtk_button_new_with_label("Arrêter");
@@ -435,7 +477,7 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_grid_attach(GTK_GRID(grid), ui->bt_restart, 2, row++, 1, 1);
 
     /* --- zero / routage --- */
-    GtkWidget *fr_zero = gtk_frame_new("Zero — routage multi-PC");
+    GtkWidget *fr_zero = gtk_frame_new("Contrôle du Zero — routage multi-PC");
     gtk_box_pack_start(GTK_BOX(vbox), fr_zero, FALSE, FALSE, 0);
     GtkWidget *zgrid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(zgrid), 3);

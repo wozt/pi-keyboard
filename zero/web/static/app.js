@@ -334,90 +334,123 @@ function parsePcs(raw) {
   return out;
 }
 
+/* libellés et couleurs d'état unifiés — même langage partout */
+function statePill(state) {
+  const map = {
+    active:    ['actif', 'pill-active'],
+    proven:    ['prouvé', 'pill-proven'],
+    available: ['disponible', 'pill-available'],
+    degraded:  ['dégradé', 'pill-degraded'],
+    error:     ['erreur', 'pill-error'],
+    disabled:  ['désactivé', 'pill-dim'],
+  };
+  const [label, cls] = map[state] || ['inconnu', 'pill-dim'];
+  return `<span class="pill ${cls}">${label}</span>`;
+}
+
 async function refreshPcs() {
   const r = await api('/api/pcs');
-  const tb = document.querySelector('#pcs-table tbody');
-  if (!tb) return;
-  tb.innerHTML = '';
+  const list = document.getElementById('pcs-list');
+  if (!list) return;
+  list.innerHTML = '';
   if (!r.raw) {
     document.getElementById('pcs-routemode').textContent = 'daemon hors ligne';
     return;
   }
   const d = parsePcs(r.raw);
-  document.getElementById('pcs-routemode').textContent = d.routemode === 'broadcast' ? 'diffusion' : 'pc unique';
+  document.getElementById('pcs-routemode').textContent = d.routemode === 'broadcast' ? 'diffusion multi-pc' : 'pc actif unique';
   document.getElementById('pcs-active').textContent = d.activepc || '(aucun)';
+
   for (const pc of d.pcs) {
-    const tr = document.createElement('tr');
-    const eps = pc.eps.map(e =>
-      `<div>${e.type} → ${e.target} <span class="pill pill-${e.state === 'active' ? 'ok' : e.state === 'proven' ? 'ok' : e.state === 'error' || e.state === 'degraded' ? 'bad' : 'dim'}">${e.state}</span>` +
-      ` <button class="mini" data-prio="${pc.id}|${e.idx}|${e.subprio + 8}">−prio</button>` +
-      ` <button class="mini" data-unprio="${pc.id}|${e.idx}|${Math.max(0, e.subprio - 8)}">+prio</button>` +
-      ` <button class="mini" data-eptoggle="${pc.id}|${e.idx}|${e.enabled ? 0 : 1}">${e.enabled ? 'désactiver' : 'activer'}</button></div>`
-    ).join('');
-    const usbTag = pc.usb ? ' <span class="pill pill-ok">usb</span>' : '';
-    const curTag = pc.cur !== -1 ? ' <span class="pill pill-ok">actif</span>' : '';
-    tr.innerHTML = `<td><b>${pc.name}</b><br><small>${pc.id}</small>${usbTag}${curTag}<br>` +
-      `<label class="mini-label"><input type="checkbox" data-bcast="${pc.id}" ${pc.broadcast ? 'checked' : ''}> diffusion</label></td>` +
-      `<td>${eps || '<small>aucun transport configuré</small>'}</td>` +
-      `<td>` +
-      `<input size="12" placeholder="ip:port" data-udpinput="${pc.id}">` +
-      `<button class="mini" data-udpadd="${pc.id}">+udp</button><br>` +
-      `<button class="mini" data-activate="${pc.id}">pc actif</button> ` +
-      `<button class="mini" data-usb="${pc.id}">usb ici</button> ` +
-      `<button class="mini danger" data-del="${pc.id}">suppr.</button>` +
-      `</td>`;
-    tb.appendChild(tr);
+    const card = document.createElement('div');
+    card.className = 'pc-card' + (pc.cur !== -1 ? ' current' : '');
+
+    const badges =
+      (pc.usb ? '<span class="pill pill-available">usb ici</span>' : '') +
+      (pc.cur !== -1 ? '<span class="pill pill-active">en cours d\'utilisation</span>' : '') +
+      (pc.broadcast ? '<span class="pill pill-proven">diffusion</span>' : '');
+
+    const epsHtml = pc.eps.length ? pc.eps.map(e => {
+      const state = !e.enabled ? 'disabled' : e.state;
+      const isCur = pc.cur === e.idx;
+      return `<div class="tp-row">` +
+        `<span class="tp-type">${e.type}</span>` +
+        `<span class="tp-target">${e.target}</span>` +
+        (isCur ? '<span class="pill pill-active">← transport actif</span>' : statePill(state)) +
+        `<span class="tp-ctrl">` +
+        `<button class="mini" title="monter la préférence" data-unprio="${pc.id}|${e.idx}|${Math.max(0, e.subprio - 8)}">+prio</button>` +
+        `<button class="mini" title="baisser la préférence" data-prio="${pc.id}|${e.idx}|${e.subprio + 8}">−prio</button>` +
+        `<button class="mini" data-eptoggle="${pc.id}|${e.idx}|${e.enabled ? 0 : 1}">${e.enabled ? 'désactiver' : 'activer'}</button>` +
+        `</span></div>`;
+    }).join('') : '<div class="hint">aucun transport configuré — ajoutez un endpoint udp ci-dessous</div>';
+
+    card.innerHTML =
+      `<div class="pc-head"><b>${pc.name}</b><small>${pc.id}</small>${badges}` +
+      `<span class="pc-actions">` +
+      `<button class="mini" data-activate="${pc.id}">pc actif</button>` +
+      `<button class="mini" data-usb="${pc.id}">usb ici</button>` +
+      `<button class="mini danger" data-del="${pc.id}">supprimer</button>` +
+      `</span></div>` +
+      epsHtml +
+      `<div class="pc-foot">` +
+      `<input placeholder="ip:port" data-udpinput="${pc.id}">` +
+      `<button class="mini" data-udpadd="${pc.id}">+ endpoint udp</button>` +
+      `<label><input type="checkbox" data-bcast="${pc.id}" ${pc.broadcast ? 'checked' : ''}> inclure en diffusion</label>` +
+      `</div>`;
+    list.appendChild(card);
   }
+
   /* actions */
-  tb.querySelectorAll('[data-activate]').forEach(b => b.addEventListener('click', async () => {
+  list.querySelectorAll('[data-activate]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCACTIVE ' + b.dataset.activate); refreshPcs();
   }));
-  tb.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
+  list.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('supprimer le pc ' + b.dataset.del + ' ?')) return;
     await pcCmd('PCDEL ' + b.dataset.del); refreshPcs();
   }));
-  tb.querySelectorAll('[data-usb]').forEach(b => b.addEventListener('click', async () => {
+  list.querySelectorAll('[data-usb]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCUSB ' + b.dataset.usb); refreshPcs();
   }));
-  tb.querySelectorAll('[data-udpadd]').forEach(b => b.addEventListener('click', async () => {
-    const inp = tb.querySelector(`[data-udpinput="${b.dataset.udpadd}"]`);
+  list.querySelectorAll('[data-udpadd]').forEach(b => b.addEventListener('click', async () => {
+    const inp = list.querySelector(`[data-udpinput="${b.dataset.udpadd}"]`);
     if (!inp.value) return;
     await pcCmd('PCUDPADD ' + b.dataset.udpadd + '|' + inp.value); refreshPcs();
   }));
-  tb.querySelectorAll('[data-prio]').forEach(b => b.addEventListener('click', async () => {
+  list.querySelectorAll('[data-prio]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCSUBPRIO ' + b.dataset.prio); refreshPcs();
   }));
-  tb.querySelectorAll('[data-unprio]').forEach(b => b.addEventListener('click', async () => {
+  list.querySelectorAll('[data-unprio]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCSUBPRIO ' + b.dataset.unprio); refreshPcs();
   }));
-  tb.querySelectorAll('[data-eptoggle]').forEach(b => b.addEventListener('click', async () => {
+  list.querySelectorAll('[data-eptoggle]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCENABLE ' + b.dataset.eptoggle); refreshPcs();
   }));
-  tb.querySelectorAll('[data-bcast]').forEach(b => b.addEventListener('change', async () => {
+  list.querySelectorAll('[data-bcast]').forEach(b => b.addEventListener('change', async () => {
     await pcCmd('PCBROADCAST ' + b.dataset.bcast + ' ' + (b.checked ? '1' : '0')); refreshPcs();
   }));
 
-  /* état bluetooth dérivé des endpoints bt-zero */
+  /* état bluetooth dérivé des endpoints bt-zero du pclist */
   const btEps = [];
   for (const pc of d.pcs)
     for (const e of pc.eps)
       if (e.type === 'bt-zero') btEps.push({ pc: pc.id, ...e });
   const epEl = document.getElementById('bt-endpoint');
   const hostEl = document.getElementById('bt-host');
-  const svcEl = document.getElementById('bt-service');
+  const svcPill = document.getElementById('bt-service');
   if (epEl) {
+    const live = btEps.find(e => e.state === 'active' || e.state === 'proven');
     if (!btEps.length) {
-      epEl.textContent = 'aucun configuré (PCBTADD via console ou ajoutez un endpoint bt)';
+      epEl.textContent = 'aucun';
       hostEl.textContent = 'non';
-      svcEl.textContent = 'en attente';
+      if (svcPill) { svcPill.textContent = 'aucun endpoint'; svcPill.className = 'pill pill-dim'; }
     } else {
       epEl.textContent = btEps.map(e => `${e.target} [${e.state}]`).join(', ');
-      const live = btEps.find(e => e.state === 'active' || e.state === 'proven');
-      hostEl.textContent = live ? `oui — ${live.target} (${live.state})` : 'non';
-      svcEl.textContent = 'actif';
+      hostEl.textContent = live ? `oui — ${live.target}` : 'non';
+      if (svcPill) { svcPill.textContent = live ? 'connecté' : 'en écoute'; svcPill.className = 'pill ' + (live ? 'pill-active' : 'pill-available'); }
     }
   }
 }
+
 
 document.getElementById('pcs-add').addEventListener('click', async () => {
   const id = document.getElementById('pcs-new-id').value.trim();

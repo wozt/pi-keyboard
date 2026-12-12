@@ -49,3 +49,40 @@ code { background: #232938; padding: 1px 5px; border-radius: 4px; }
 button.mini { font-size:11px; padding:1px 6px; margin:1px 2px; }
 button.mini.danger { color:#c66; }
 .mini-label { font-size:11px; }
+
+/* ---------- système d'états unifié (0004-C) ----------
+ * actif     : vert   — transport qui route actuellement
+ * proven    : cyan   — connecté avec preuve de réception
+ * available : bleu   — configuré, disponible
+ * degraded  : orange — joignabilité douteuse
+ * error/off : rouge  — en échec
+ * dim       : gris   — désactivé / non implémenté */
+.pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: .2px; vertical-align: middle; }
+.pill-ok, .pill-active { background: #173a28; color: #4ecb8d; }
+.pill-proven { background: #11383c; color: #4ecbc4; }
+.pill-available { background: #1c2a42; color: #6ea8fe; }
+.pill-degraded { background: #3a2c14; color: #e0a64e; }
+.pill-bad, .pill-error { background: #3a1d1d; color: #e06c6c; }
+.pill-dim { background: #232938; color: #7d8aa0; }
+
+/* cartes pc et panneaux de transport */
+.pc-card { background: #1a1f2b; border: 1px solid #262c3a; border-radius: 10px; padding: 14px 16px; margin: 12px 0; }
+.pc-card.current { border-color: #2e5a3f; }
+.pc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.pc-head b { font-size: 15px; color: #e8edf5; }
+.pc-head small { color: #7d8aa0; }
+.pc-actions { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
+.tp-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 6px; background: #151a24; margin: 5px 0; flex-wrap: wrap; }
+.tp-type { min-width: 78px; font-weight: 600; font-size: 13px; color: #aebdd4; }
+.tp-target { color: #8f9bb0; font-size: 13px; font-family: ui-monospace, monospace; flex: 1; min-width: 140px; }
+.tp-ctrl { display: flex; gap: 4px; align-items: center; }
+.tp-ctrl button { font-size: 11px; padding: 2px 8px; margin: 0; }
+.pc-foot { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.pc-foot input { width: 150px; }
+.pc-foot label { font-size: 12px; color: #8f9bb0; display: flex; gap: 5px; align-items: center; }
+
+.status-line { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+.status-line .lbl { color: #7d8aa0; font-size: 13px; min-width: 150px; }
+.panel { background: #1a1f2b; border: 1px solid #262c3a; border-radius: 10px; padding: 14px 16px; margin: 12px 0; }
+button.mini { font-size: 11px; padding: 2px 8px; margin: 0; }
+button.mini.danger { color: #e06c6c; border-color: #5a2a2a; }
