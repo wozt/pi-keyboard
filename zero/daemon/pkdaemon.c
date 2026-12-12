@@ -58,6 +58,11 @@
 #define PKR_MAGIC3 '1'
 #define PKD_KBD_REPORT_LEN 17  /* 1 modifier byte + 16 byte bitmap */
 
+#define PKR_MAGIC0_V2 'P'
+#define PKR_MAGIC1_V2 'K'
+#define PKR_MAGIC2_V2 '0'
+#define PKR_MAGIC3_V2 '2'
+
 #define PKR_TYPE_KEYBOARD 1
 #define PKR_TYPE_CONSUMER 2
 #define PKR_TYPE_RELEASE_ALL 3
@@ -293,24 +298,47 @@ static void udp_send_report(uint8_t type, const uint8_t *payload, size_t len) {
     }
 }
 
+/* identité de session udp v2: emetteur persistant (hash machine-id) +
+ * génération (heure de démarrage du daemon) — les redémarrages sont
+ * reconnus explicitement côté récepteur, les paquets d'une génération
+ * révolue sont ignorés. */
+static uint32_t udp_emitter_id;
+static uint32_t udp_generation;
+
+static void udp_session_init(void) {
+    udp_generation = (uint32_t)time(NULL);
+    udp_emitter_id = 0x9e3779b9u;
+    FILE *f = fopen("/etc/machine-id", "r");
+    if (f) {
+        char buf[64] = {0};
+        if (fgets(buf, sizeof(buf), f)) {
+            for (const char *p = buf; *p && *p != '\n'; p++)
+                udp_emitter_id = udp_emitter_id * 33u ^ (uint8_t)*p;
+        }
+        fclose(f);
+    }
+}
+
 /* envoi udp vers un slot unique — couche d'execution, sans decision */
 static void udp_send_one(int slot, uint8_t type, const uint8_t *payload, size_t len) {
     if (slot < 0 || slot >= udp_target_count) return;
     struct udp_target *t = &udp_targets[slot];
     if (!t->valid) return;
-    uint8_t pkt[32];
-    pkt[0] = PKR_MAGIC0;
-    pkt[1] = PKR_MAGIC1;
-    pkt[2] = PKR_MAGIC2;
-    pkt[3] = PKR_MAGIC3;
+    uint8_t pkt[40];
+    pkt[0] = PKR_MAGIC0_V2;
+    pkt[1] = PKR_MAGIC1_V2;
+    pkt[2] = PKR_MAGIC2_V2;
+    pkt[3] = PKR_MAGIC3_V2;
     pkt[4] = type;
     pkt[5] = (uint8_t)(radio_seq & 0xff);
     pkt[6] = (uint8_t)(radio_seq >> 8);
     radio_seq++;
     if (!radio_seq) radio_seq = 1;
-    if (len > sizeof(pkt) - 7) len = sizeof(pkt) - 7;
-    memcpy(pkt + 7, payload, len);
-    ssize_t n = sendto(t->fd, pkt, 7 + len, MSG_DONTWAIT,
+    pk_put_u32le(pkt + 7, udp_emitter_id);
+    pk_put_u32le(pkt + 11, udp_generation);
+    if (len > sizeof(pkt) - 15) len = sizeof(pkt) - 15;
+    memcpy(pkt + 15, payload, len);
+    ssize_t n = sendto(t->fd, pkt, 15 + len, MSG_DONTWAIT,
                        (struct sockaddr *)&t->addr, t->addrlen);
     if (n < 0) t->tx_errors++;
     else t->tx_packets++;
@@ -1061,7 +1089,7 @@ static int udp_target_add(const char *hostport) {
  * wired = usb seul, wireless = udp seul, both = les deux. */
 static void router_sync_mode(void) {
     router.usb_enabled = (mode == MODE_WIRED || mode == MODE_BOTH) ? 1 : 0;
-    router.udp_enabled = (mode == MODE_WIRELESS || mode == MODE_BOTH) ? 1 : 0;
+    router.udp_enabled = ((mode == MODE_WIRELESS || mode == MODE_BOTH) && udp_enabled) ? 1 : 0;
 }
 
 /* pc par défaut de la migration legacy: usb propriétaire, actif. */
@@ -1496,6 +1524,7 @@ int main(int argc, char **argv) {
     bool realtime = false;
     started_us = now_us();
 
+    udp_session_init();
     pkrt_init(&router);
     for (int i = 0; i < PKRT_MAX_PCS; i++) {
         pc_last_transport[i] = -99;
