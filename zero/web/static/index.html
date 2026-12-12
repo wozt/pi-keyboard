@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi-keyboard</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>pi-keyboard</h1>
+  <span id="conn" class="pill pill-bad">connexion…</span>
+</header>
+<nav>
+  <button class="tab active" data-tab="dash">Tableau de bord</button>
+  <button class="tab" data-tab="modes">Modes</button>
+  <button class="tab" data-tab="shortcuts">Raccourcis</button>
+  <button class="tab" data-tab="devices">Périphériques</button>
+  <button class="tab" data-tab="network">Réseau</button>
+  <button class="tab" data-tab="admin">Maintenance</button>
+</nav>
+<main>
+  <section id="tab-dash" class="pane active">
+    <div class="grid" id="dash-cards"></div>
+    <h2>Périphériques capturés</h2>
+    <table id="dash-inputs"><tbody></tbody></table>
+    <h2>Latences capturées (capture Zero)</h2>
+    <table id="dash-lat"><tbody></tbody></table>
+  </section>
+
+  <section id="tab-modes" class="pane">
+    <p>Le mode détermine où les événements sont envoyés. La bascule est immédiate et libère les touches sur les sorties désactivées.</p>
+    <div class="modes">
+      <button class="mode-btn" data-mode="wired"><b>Filaire</b><span>USB uniquement (Pico → PC)</span></button>
+      <button class="mode-btn" data-mode="wireless"><b>Sans fil</b><span>Transports réseau actifs</span></button>
+      <button class="mode-btn" data-mode="both"><b>Simultané</b><span>USB + sans fil</span></button>
+    </div>
+    <p>Mode actif : <b id="cur-mode">?</b></p>
+    <p class="hint">Raccourcis clavier : <b>Pause/Attn + 1</b> filaire, <b>+ 2</b> sans fil, <b>+ 3</b> simultané, <b>+ 0</b> cycle.</p>
+  </section>
+
+  <section id="tab-shortcuts" class="pane">
+    <div class="info-box">La touche <b>Pause/Attn</b> est notre touche Fn virtuelle : elle n'est jamais transmise aux destinataires, elle sert exclusivement de modificateur système.</div>
+    <table class="sc-table">
+      <thead><tr><th>Action</th><th>Combinaison</th></tr></thead>
+      <tbody>
+        <tr><td>Mode filaire</td><td><input id="sc-wired" size="18"></td></tr>
+        <tr><td>Mode sans fil</td><td><input id="sc-wireless" size="18"></td></tr>
+        <tr><td>Mode simultané</td><td><input id="sc-both" size="18"></td></tr>
+        <tr><td>Cycle des modes</td><td><input id="sc-cycle" size="18"></td></tr>
+        <tr><td>Raccourcis activés</td><td><select id="sc-enabled"><option value="1">oui</option><option value="0">non</option></select></td></tr>
+      </tbody>
+    </table>
+    <p class="hint">Syntaxe : <code>pause+1</code>, <code>pause+a</code>, modificateurs ctrl/shift/alt/meta combinables (<code>pause+shift+f1</code>). Les chiffres acceptent rangée du haut et pavé numérique.</p>
+    <button id="sc-save" class="action">Enregistrer</button>
+    <button id="sc-defaults">Valeurs par défaut</button>
+    <span id="sc-result"></span>
+  </section>
+
+  <section id="tab-devices" class="pane">
+    <h2>Périphériques capturés par le daemon</h2>
+    <table id="dev-table"><thead><tr><th>Slot</th><th>Nom</th><th>Type</th><th>Événements</th><th>REL</th></tr></thead><tbody></tbody></table>
+    <h2>Filtre de capture</h2>
+    <p class="hint">Le filtre "match" limite la capture aux périphériques dont le nom contient la chaîne. Vide = tous les claviers/souris détectés.</p>
+    <input id="dev-match" size="24" placeholder="(vide = auto)">
+    <button id="dev-save" class="action">Enregistrer</button>
+    <span id="dev-result"></span>
+  </section>
+
+  <section id="tab-network" class="pane">
+    <h2>Transport UDP</h2>
+    <table class="sc-table"><tbody>
+      <tr><td>UDP activé</td><td><select id="net-udp"><option value="1">oui</option><option value="0">non</option></select></td></tr>
+      <tr><td>Cible (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.2.100:7210"></td></tr>
+    </tbody></table>
+    <button id="net-save" class="action">Enregistrer</button>
+    <span id="net-result"></span>
+    <h2>Statistiques UDP</h2>
+    <table id="net-stats"><tbody></tbody></table>
+    <h2>Wi-Fi Pico / Bluetooth</h2>
+    <p class="info-box">Transports en cours de développement — indisponibles pour l'instant.</p>
+  </section>
+
+  <section id="tab-admin" class="pane">
+    <h2>Authentification</h2>
+    <p><input id="adm-token" type="password" size="24" placeholder="token admin">
+    <button id="adm-save-token">Mémoriser</button></p>
+    <h2>Daemon</h2>
+    <p><button id="adm-restart" class="action danger">Redémarrer le daemon</button> <span id="adm-restart-result"></span></p>
+    <h2>Mise à jour firmware Pico</h2>
+    <p><input type="file" id="fw-file"> <button id="fw-upload" class="action">Flasher</button></p>
+    <pre id="fw-progress"></pre>
+    <h2>Journaux</h2>
+    <pre id="adm-logs" class="logs">(chargement…)</pre>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

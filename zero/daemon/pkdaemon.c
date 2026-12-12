@@ -77,6 +77,7 @@ struct udp_target {
     bool valid;
     uint64_t tx_packets;
     uint64_t tx_errors;
+    char hostport[128];
 };
 
 static struct input_dev inputs[PKD_MAX_INPUTS];
@@ -96,7 +97,7 @@ static bool shortcut_enabled = true;
 static char sc_wired[64] = "pause+1";
 static char sc_wireless[64] = "pause+2";
 static char sc_both[64] = "pause+3";
-static char sc_cycle[64] = "";
+static char sc_cycle[64] = "pause+0";
 
 /* UART TX ring buffer, static memory only */
 static uint8_t txbuf[PKD_UART_TXBUF];
@@ -372,6 +373,7 @@ static void release_all(void) {
 
 /* parse "ctrl+alt+shift+1" into modmask + hid key */
 static bool pause_held;
+static uint64_t pause_last_event_us;
 
 #define PKD_MOD_PAUSE 0x100u
 
@@ -520,6 +522,9 @@ static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t m
     else if (c_cycle.valid && combo_matches(&c_cycle, hid)) action = "mode-cycle";
     if (!action) return false;
 
+    /* a fired pause combo proves Pause is still physically held, even on
+     * keyboards that emit neither repeats nor release: refresh the timeout */
+    if (pause_held) pause_last_event_us = now_us();
     /* combo fired: suppress this key and the currently held modifiers */
     swallow_add(hid, 0);
     uint8_t mods = mod_state;
@@ -587,6 +592,7 @@ static void handle_key_event(uint16_t code, int32_t value) {
      * intercepted, never forwarded to any recipient */
     if (code == KEY_PAUSE) {
         pause_held = value != 0;
+        pause_last_event_us = now_us();
         return;
     }
     uint8_t hid = pk_linux_to_hid(code);
@@ -938,6 +944,7 @@ static int udp_target_add(const char *hostport) {
     t->fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (t->fd < 0) return -1;
     t->valid = true;
+    snprintf(t->hostport, sizeof(t->hostport), "%s", hostport);
     udp_target_count++;
     return 0;
 }
@@ -973,6 +980,7 @@ static void config_apply(const char *key, const char *val) {
 static void config_save(void) {
     /* write through the control socket only; preserve simplicity with a
        fixed layout */
+    mkdir("/etc/pi-keyboard", 0755);
     char tmp[300];
     snprintf(tmp, sizeof(tmp), "%s.tmp", config_path);
     FILE *f = fopen(tmp, "w");
@@ -985,6 +993,9 @@ static void config_save(void) {
     }
     fprintf(f, "mode=%s\n", mode_name(mode));
     fprintf(f, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
+    for (int i = 0; i < udp_target_count; i++)
+        if (udp_targets[i].valid)
+            fprintf(f, "udp_target=%s\n", udp_targets[i].hostport);
     fprintf(f, "match=%s\n", match_cfg);
     fprintf(f, "uart=%s\n", uart_path_cfg);
     fprintf(f, "baud=%u\n", baud_cfg);
@@ -1113,10 +1124,13 @@ static void control_handle_command(int fd, char *line) {
         config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "GETCONF", 7)) {
-        char buf[768];
+        char buf[1536];
         int n = 0;
         n += snprintf(buf + n, sizeof(buf) - n, "mode=%s\n", mode_name(mode));
         n += snprintf(buf + n, sizeof(buf) - n, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
+        for (int i = 0; i < udp_target_count; i++)
+            if (udp_targets[i].valid)
+                n += snprintf(buf + n, sizeof(buf) - n, "udp_target=%s\n", udp_targets[i].hostport);
         n += snprintf(buf + n, sizeof(buf) - n, "match=%s\n", match_cfg);
         n += snprintf(buf + n, sizeof(buf) - n, "baud=%u\n", baud_cfg);
         n += snprintf(buf + n, sizeof(buf) - n, "shortcut_wired=%s\n", sc_wired);
@@ -1371,6 +1385,12 @@ int main(int argc, char **argv) {
             if (dead) input_forget(epoll_fd, idx);
         }
         heartbeat_pump();
+        /* keyboards that never emit the Pause release event would otherwise
+         * leave the modifier latched forever: expire it after 2s of silence.
+         * Repeat events keep it alive while genuinely held on sane hardware. */
+        if (pause_held && now_us() - pause_last_event_us > 2000000ull) {
+            pause_held = false;
+        }
         flush_reports();
         txbuf_drain();
     }

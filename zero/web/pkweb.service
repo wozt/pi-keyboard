@@ -1,0 +1,13 @@
+[Unit]
+Description=pi-keyboard web interface
+After=network.target pkdaemon.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /home/wozt/pi-keyboard/zero/web/pkweb.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
