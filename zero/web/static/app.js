@@ -12,7 +12,7 @@ function showScreen(id) {
 
 function enterApp() {
   showScreen('screen-app');
-  refresh(); refreshConfig(); refreshLogs();
+  refresh(); refreshConfig(); refreshLogs(); refreshPcs();
 }
 
 async function boot() {
@@ -300,3 +300,117 @@ setInterval(() => {
 setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none') refreshLogs();
 }, 8000);
+
+/* ---------- PC & routage multi-transports ---------- */
+
+async function pcCmd(cmd) {
+  const r = await api('/api/pc-cmd', { json: { cmd } });
+  const res = document.getElementById('pcs-result');
+  if (res) res.textContent = (r.reply || '').split('\n')[0];
+  return r;
+}
+
+function parsePcs(raw) {
+  const out = { pcs: [], routemode: '', activepc: '', usbHealthy: '' };
+  const lines = raw.split('\n');
+  let cur = null;
+  for (const ln of lines) {
+    if (ln.startsWith('routemode=')) out.routemode = ln.slice(10);
+    else if (ln.startsWith('activepc=')) out.activepc = ln.slice(9);
+    else if (ln.startsWith('usb_healthy=')) out.usbHealthy = ln.slice(12);
+    else if (ln.startsWith('pc=')) {
+      const kv = {};
+      ln.slice(3).split('|').forEach(p => {
+        const i = p.indexOf('=');
+        if (i > 0) kv[p.slice(0, i)] = p.slice(i + 1);
+      });
+      cur = { id: kv.pc, name: kv.name, usb: kv.usb === '1', broadcast: kv.broadcast === '1', cur: parseInt(kv.cur || '-1'), eps: [] };
+      out.pcs.push(cur);
+    } else if (cur && ln.trim().startsWith('ep')) {
+      const m = ln.trim().match(/^ep(\d+)=([\w-]+):([^|]*)\|enabled=(\d)\|subprio=(\d+)\|state=(\w+)/);
+      if (m) cur.eps.push({ idx: +m[1], type: m[2], target: m[3], enabled: m[4] === '1', subprio: +m[5], state: m[6] });
+    }
+  }
+  return out;
+}
+
+async function refreshPcs() {
+  const r = await api('/api/pcs');
+  const tb = document.querySelector('#pcs-table tbody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!r.raw) {
+    document.getElementById('pcs-routemode').textContent = 'daemon hors ligne';
+    return;
+  }
+  const d = parsePcs(r.raw);
+  document.getElementById('pcs-routemode').textContent = d.routemode === 'broadcast' ? 'diffusion' : 'pc unique';
+  document.getElementById('pcs-active').textContent = d.activepc || '(aucun)';
+  for (const pc of d.pcs) {
+    const tr = document.createElement('tr');
+    const eps = pc.eps.map(e =>
+      `<div>${e.type} → ${e.target} <span class="pill pill-${e.state === 'active' ? 'ok' : e.state === 'proven' ? 'ok' : e.state === 'error' || e.state === 'degraded' ? 'bad' : 'dim'}">${e.state}</span>` +
+      ` <button class="mini" data-prio="${pc.id}|${e.idx}|${e.subprio + 8}">−prio</button>` +
+      ` <button class="mini" data-unprio="${pc.id}|${e.idx}|${Math.max(0, e.subprio - 8)}">+prio</button>` +
+      ` <button class="mini" data-eptoggle="${pc.id}|${e.idx}|${e.enabled ? 0 : 1}">${e.enabled ? 'désactiver' : 'activer'}</button></div>`
+    ).join('');
+    const usbTag = pc.usb ? ' <span class="pill pill-ok">usb</span>' : '';
+    const curTag = pc.cur !== -1 ? ' <span class="pill pill-ok">actif</span>' : '';
+    tr.innerHTML = `<td><b>${pc.name}</b><br><small>${pc.id}</small>${usbTag}${curTag}<br>` +
+      `<label class="mini-label"><input type="checkbox" data-bcast="${pc.id}" ${pc.broadcast ? 'checked' : ''}> diffusion</label></td>` +
+      `<td>${eps || '<small>aucun transport configuré</small>'}</td>` +
+      `<td>` +
+      `<input size="12" placeholder="ip:port" data-udpinput="${pc.id}">` +
+      `<button class="mini" data-udpadd="${pc.id}">+udp</button><br>` +
+      `<button class="mini" data-activate="${pc.id}">pc actif</button> ` +
+      `<button class="mini" data-usb="${pc.id}">usb ici</button> ` +
+      `<button class="mini danger" data-del="${pc.id}">suppr.</button>` +
+      `</td>`;
+    tb.appendChild(tr);
+  }
+  /* actions */
+  tb.querySelectorAll('[data-activate]').forEach(b => b.addEventListener('click', async () => {
+    await pcCmd('PCACTIVE ' + b.dataset.activate); refreshPcs();
+  }));
+  tb.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('supprimer le pc ' + b.dataset.del + ' ?')) return;
+    await pcCmd('PCDEL ' + b.dataset.del); refreshPcs();
+  }));
+  tb.querySelectorAll('[data-usb]').forEach(b => b.addEventListener('click', async () => {
+    await pcCmd('PCUSB ' + b.dataset.usb); refreshPcs();
+  }));
+  tb.querySelectorAll('[data-udpadd]').forEach(b => b.addEventListener('click', async () => {
+    const inp = tb.querySelector(`[data-udpinput="${b.dataset.udpadd}"]`);
+    if (!inp.value) return;
+    await pcCmd('PCUDPADD ' + b.dataset.udpadd + '|' + inp.value); refreshPcs();
+  }));
+  tb.querySelectorAll('[data-prio]').forEach(b => b.addEventListener('click', async () => {
+    await pcCmd('PCSUBPRIO ' + b.dataset.prio); refreshPcs();
+  }));
+  tb.querySelectorAll('[data-unprio]').forEach(b => b.addEventListener('click', async () => {
+    await pcCmd('PCSUBPRIO ' + b.dataset.unprio); refreshPcs();
+  }));
+  tb.querySelectorAll('[data-eptoggle]').forEach(b => b.addEventListener('click', async () => {
+    await pcCmd('PCENABLE ' + b.dataset.eptoggle); refreshPcs();
+  }));
+  tb.querySelectorAll('[data-bcast]').forEach(b => b.addEventListener('change', async () => {
+    await pcCmd('PCBROADCAST ' + b.dataset.bcast + ' ' + (b.checked ? '1' : '0')); refreshPcs();
+  }));
+}
+
+document.getElementById('pcs-add').addEventListener('click', async () => {
+  const id = document.getElementById('pcs-new-id').value.trim();
+  const name = document.getElementById('pcs-new-name').value.trim();
+  if (!id) return;
+  await pcCmd('PCADD ' + id + '|' + (name || id));
+  document.getElementById('pcs-new-id').value = '';
+  document.getElementById('pcs-new-name').value = '';
+  refreshPcs();
+});
+document.getElementById('rm-single').addEventListener('click', async () => {
+  await pcCmd('ROUTEMODE single'); refreshPcs();
+});
+document.getElementById('rm-broadcast').addEventListener('click', async () => {
+  await pcCmd('ROUTEMODE broadcast'); refreshPcs();
+});
+document.querySelector('[data-tab="pcs"]').addEventListener('click', refreshPcs);

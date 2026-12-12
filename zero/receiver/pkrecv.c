@@ -6,6 +6,14 @@
  *     pkrecv [--port 7210]
  * Requires access to /dev/uinput (root or uinput group).
  *
+ * packet acceptance policy lives in pkrecv_core.c — relative mouse
+ * movements are NOT idempotent and duplicates are never replayed;
+ * stale keyboard states are never re-applied over newer ones.
+ *
+ * sends lightweight acknowledgements (PKA2, at most 1/s per emitter,
+ * only while traffic actually flows) so the daemon can tell a proven
+ * reception path from a best-effort one. no permanent probe traffic.
+ *
  * Privacy: never logs key values, counters only.
  */
 #define _GNU_SOURCE
@@ -23,10 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PKR_TYPE_KEYBOARD 1
-#define PKR_TYPE_CONSUMER 2
-#define PKR_TYPE_RELEASE_ALL 3
-#define PKR_TYPE_MOUSE 4
+#include "pkrecv_core.h"
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -75,10 +80,8 @@ static uint8_t cur_bitmap[16]; /* NKRO bitmap, same layout as the wire */
 static uint16_t cur_consumer;
 static uint64_t last_packet_us;
 static uint64_t last_stats_us;
-static uint16_t last_seq;
-static uint64_t stat_packets, stat_bad, stat_gaps, stat_reorder, stat_releases;
-static uint64_t stat_stale, stat_generations;
-static uint32_t last_emitter, last_generation;
+static uint64_t stat_releases;
+static struct pkrecv_core core;
 
 static const uint8_t mod_linux[8] = {
     KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTMETA,
@@ -132,7 +135,9 @@ static const uint16_t mouse_btn_linux[5] = {
     BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA
 };
 
-/* wire format: buttons, dx, dy, wheel - deltas are relative */
+/* wire format: buttons, dx, dy, wheel - deltas are relative.
+ * only ever called for packets the core accepted as strictly newer,
+ * so a movement is never applied twice and never replayed stale. */
 static void apply_mouse(int ufd, const uint8_t *p) {
     uint8_t buttons = p[0];
     int8_t dx = (int8_t)p[1], dy = (int8_t)p[2], wheel = (int8_t)p[3];
@@ -165,6 +170,31 @@ static void release_all_local(int ufd) {
     }
 }
 
+/* 'PKA2' + emitter + generation + last applied seq — 1/s max, seulement
+ * quand du trafic circule réellement. pas de probe en arrière-plan. */
+#define PKR_ACK_RATE_US 1000000ull
+static uint64_t last_ack_us;
+
+static void send_ack(int sfd, const struct sockaddr_in *src,
+                     uint32_t emitter, uint32_t generation, uint16_t seq) {
+    uint64_t now = now_us();
+    if (now - last_ack_us < PKR_ACK_RATE_US) return;
+    last_ack_us = now;
+    uint8_t pkt[15];
+    pkt[0] = 'P'; pkt[1] = 'K'; pkt[2] = 'A'; pkt[3] = '2';
+    pkt[4] = (uint8_t)(emitter & 0xff);
+    pkt[5] = (uint8_t)((emitter >> 8) & 0xff);
+    pkt[6] = (uint8_t)((emitter >> 16) & 0xff);
+    pkt[7] = (uint8_t)((emitter >> 24) & 0xff);
+    pkt[8] = (uint8_t)(generation & 0xff);
+    pkt[9] = (uint8_t)((generation >> 8) & 0xff);
+    pkt[10] = (uint8_t)((generation >> 16) & 0xff);
+    pkt[11] = (uint8_t)((generation >> 24) & 0xff);
+    pkt[12] = (uint8_t)(seq & 0xff);
+    pkt[13] = (uint8_t)(seq >> 8);
+    sendto(sfd, pkt, 14, MSG_DONTWAIT, (const struct sockaddr *)src, sizeof(*src));
+}
+
 int main(int argc, char **argv) {
     int port = 7210;
     for (int i = 1; i < argc; i++) {
@@ -179,13 +209,16 @@ int main(int argc, char **argv) {
     sin.sin_addr.s_addr = INADDR_ANY;
     if (bind(sfd, (struct sockaddr *)&sin, sizeof(sin)) < 0) { perror("bind"); return 1; }
     fprintf(stderr, "pkrecv listening udp/%d\n", port);
+    pkrecv_core_init(&core);
     last_packet_us = now_us();
     last_stats_us = last_packet_us;
     for (;;) {
         uint8_t buf[64];
         struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
         setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ssize_t n = recv(sfd, buf, sizeof(buf), 0);
+        struct sockaddr_in src = {0};
+        socklen_t srclen = sizeof(src);
+        ssize_t n = recvfrom(sfd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
         uint64_t now = now_us();
         if (n < 0) {
             /* idle watchdog: release keys after 1000 ms of silence */
@@ -204,15 +237,17 @@ int main(int argc, char **argv) {
                 mkdir(dir, 0755);
                 FILE *sf = fopen("/run/pi-keyboard-recv/status.tmp", "w");
                 if (sf) {
-                    fprintf(sf, "packets=%llu\nbad=%llu\ngaps=%llu\nreordered=%llu\n"
-                                "watchdog_releases=%llu\nstale=%llu\ngenerations=%llu\n"
+                    fprintf(sf, "packets=%llu\nbad=%llu\ngaps=%llu\nreordered=%llu\nduplicates=%llu\n"
+                                "watchdog_releases=%llu\nstale=%llu\nsessions=%llu\nemitters=%d\n"
                                 "last_packet_age_ms=%llu\nemitter=%08x\ngeneration=%u\n",
-                            (unsigned long long)stat_packets, (unsigned long long)stat_bad,
-                            (unsigned long long)stat_gaps, (unsigned long long)stat_reorder,
-                            (unsigned long long)stat_releases, (unsigned long long)stat_stale,
-                            (unsigned long long)stat_generations,
+                            (unsigned long long)core.packets, (unsigned long long)core.bad,
+                            (unsigned long long)core.gaps, (unsigned long long)core.reordered,
+                            (unsigned long long)core.duplicates,
+                            (unsigned long long)stat_releases, (unsigned long long)core.stale,
+                            (unsigned long long)core.sessions,
+                            core.em_count,
                             last_packet_us ? (now - last_packet_us) / 1000ull : 0ull,
-                            last_emitter, last_generation);
+                            core.last_emitter, core.last_generation);
                     fclose(sf);
                     rename("/run/pi-keyboard-recv/status.tmp", "/run/pi-keyboard-recv/status");
                 }
@@ -220,60 +255,37 @@ int main(int argc, char **argv) {
             /* periodic diagnostics, counters only */
             if (now - last_stats_us > 60000000ull) {
                 last_stats_us = now;
-                fprintf(stderr, "pkrecv stats: packets=%llu bad=%llu gaps=%llu reordered=%llu watchdog_releases=%llu stale=%llu generations=%llu\n",
-                        (unsigned long long)stat_packets, (unsigned long long)stat_bad,
-                        (unsigned long long)stat_gaps, (unsigned long long)stat_reorder,
-                        (unsigned long long)stat_releases, (unsigned long long)stat_stale,
-                        (unsigned long long)stat_generations);
+                fprintf(stderr, "pkrecv stats: packets=%llu bad=%llu gaps=%llu reordered=%llu dup=%llu watchdog_releases=%llu stale=%llu sessions=%llu\n",
+                        (unsigned long long)core.packets, (unsigned long long)core.bad,
+                        (unsigned long long)core.gaps, (unsigned long long)core.reordered,
+                        (unsigned long long)core.duplicates,
+                        (unsigned long long)stat_releases, (unsigned long long)core.stale,
+                        (unsigned long long)core.sessions);
             }
             continue;
         }
-        /* protocole v1 'PK01': header 7 octets.
-         * protocole v2 'PK02': header 15 octets, +emetteur +generation.
-         * les paquets d'une génération révolue (avant redémarrage de
-         * l'émetteur) sont ignorés — jamais appliqués en aveugle. */
-        uint32_t magic = (uint32_t)(buf[0] | (buf[1] << 8) | (buf[2] << 16) | ((uint32_t)buf[3] << 24));
-        size_t hdr;
+        uint8_t type = 0;
+        const uint8_t *payload = NULL;
+        size_t payload_len = 0;
         uint32_t emitter = 0, generation = 0;
-        if (magic == 0x31304b50u) hdr = 7;         /* 'PK01' LE */
-        else if (magic == 0x32304b50u) hdr = 15;   /* 'PK02' LE */
-        else { stat_bad++; continue; }
-        if ((size_t)n < hdr) { stat_bad++; continue; }
-        uint8_t type = buf[4];
-        uint16_t seq = (uint16_t)(buf[5] | (buf[6] << 8));
-        if (hdr == 15) {
-            if ((size_t)n < hdr + 1) { stat_bad++; continue; }
-            emitter = (uint32_t)(buf[7] | (buf[8] << 8) | (buf[9] << 16) | ((uint32_t)buf[10] << 24));
-            generation = (uint32_t)(buf[11] | (buf[12] << 8) | (buf[13] << 16) | ((uint32_t)buf[14] << 24));
-            if (emitter == last_emitter && generation < last_generation) {
-                stat_stale++;
-                continue;
-            }
-            if (emitter != last_emitter || generation != last_generation) {
-                /* nouvel emetteur ou redémarrage explicite: reset seq */
-                last_emitter = emitter;
-                last_generation = generation;
-                last_seq = 0;
-                stat_generations++;
-            }
-        }
-        stat_packets++;
+        uint16_t seq = 0;
+        int verdict = pkrecv_process(&core, buf, (size_t)n, &type, &payload, &payload_len,
+                                     &emitter, &generation, &seq);
+        if (verdict == PKRECV_DROP_BAD || verdict == PKRECV_DROP_STALE ||
+            verdict == PKRECV_DROP_DUP)
+            continue;
         last_packet_us = now;
-        if (last_seq) {
-            int16_t delta = (int16_t)(seq - last_seq);
-            /* reordered/duplicate packets are counted but still applied:
-               keyboard and mouse reports carry full state, so applying
-               them is idempotent and self-correcting, while dropping them
-               breaks the link entirely when sequences desynchronise
-               (observed in production: 100% false-positive reorder drops) */
-            if (delta <= 0) stat_reorder++;
-            if (delta > 1) stat_gaps++;
+        if (verdict == PKRECV_NEW_SESSION) {
+            /* redémarrage reconnu: l'état HID précédent n'est plus digne
+             * de confiance — tout relâcher avant d'appliquer la nouvelle
+             * session, sinon les touches restent collées */
+            release_all_local(ufd);
         }
-        last_seq = seq;
-        if (type == PKR_TYPE_KEYBOARD && (size_t)n >= hdr + 17) {
-            apply_keyboard(ufd, buf[hdr], buf + hdr + 1);
-        } else if (type == PKR_TYPE_CONSUMER && (size_t)n >= hdr + 2) {
-            uint16_t usage = (uint16_t)(buf[hdr] | (buf[hdr + 1] << 8));
+        if (emitter) send_ack(sfd, &src, emitter, generation, seq);
+        if (type == PKR_TYPE_KEYBOARD && payload_len >= 17) {
+            apply_keyboard(ufd, payload[0], payload + 1);
+        } else if (type == PKR_TYPE_CONSUMER && payload_len >= 2) {
+            uint16_t usage = (uint16_t)(payload[0] | (payload[1] << 8));
             if (cur_consumer) {
                 uint16_t lc = consumer_to_linux(cur_consumer);
                 if (lc) emit(ufd, EV_KEY, lc, 0);
@@ -284,8 +296,8 @@ int main(int argc, char **argv) {
                 if (lc) emit(ufd, EV_KEY, lc, 1);
             }
             emit(ufd, EV_SYN, SYN_REPORT, 0);
-        } else if (type == PKR_TYPE_MOUSE && (size_t)n >= hdr + 4) {
-            apply_mouse(ufd, buf + hdr);
+        } else if (type == PKR_TYPE_MOUSE && payload_len >= 4) {
+            apply_mouse(ufd, payload);
         } else if (type == PKR_TYPE_RELEASE_ALL) {
             release_all_local(ufd);
         }

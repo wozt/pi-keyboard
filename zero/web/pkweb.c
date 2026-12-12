@@ -566,6 +566,56 @@ static void route_api(request_t *r) {
         return;
     }
 
+
+    if (!strcmp(path, "/api/pcs")) {
+        /* liste brute du moteur de routage, passée au frontend qui sait
+         * la parser (format lignes key=value du daemon) */
+        char kv[8192];
+        if (daemon_cmd("PCLIST", kv, sizeof(kv)) < 0) {
+            send_json(r->fd, 200, "{\"_daemon\":\"offline\"}");
+            return;
+        }
+        char esc[16400];
+        json_escape(esc, sizeof(esc), kv, strlen(kv));
+        char *resp = malloc(strlen(esc) + 64);
+        snprintf(resp, strlen(esc) + 64, "{\"_daemon\":\"ok\",\"raw\":\"%s\"}", esc);
+        send_json(r->fd, 200, resp);
+        free(resp);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/pc-cmd")) {
+        /* passthrough contrôlé des commandes du moteur multi-PC —
+         * whitelist explicite, rien d'autre ne passe */
+        static const char *const allowed[] = {
+            "PCADD ", "PCDEL ", "PCRENAME ", "PCACTIVE ", "ROUTEMODE ",
+            "PCUDPADD ", "PCUSB ", "PCBROADCAST ", "PCSUBPRIO ", "PCENABLE ",
+            NULL
+        };
+        char cmd[200] = {0};
+        json_get_string(r->body, "cmd", cmd, sizeof(cmd));
+        bool ok = false;
+        for (int i = 0; allowed[i]; i++)
+            if (!strncmp(cmd, allowed[i], strlen(allowed[i]))) ok = true;
+        for (const char *c = cmd; *c; c++)
+            if ((unsigned char)*c < 32) ok = false;
+        if (!ok) {
+            send_json(r->fd, 400, "{\"error\":\"rejected\"}");
+            return;
+        }
+        char reply[2048];
+        if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) {
+            send_json(r->fd, 200, "{\"reply\":\"daemon offline\"}");
+            return;
+        }
+        char esc[4200];
+        json_escape(esc, sizeof(esc), reply, strlen(reply));
+        char resp[4400];
+        snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc);
+        send_json(r->fd, 200, resp);
+        return;
+    }
+
     if (!strcmp(path, "/api/logs")) {
         static char logbuf[32768];
         char *argv[] = { "journalctl", "-u", "pkdaemon", "-n", "80", "--no-pager", "-o", "short", NULL };

@@ -67,6 +67,7 @@
 #define PKR_TYPE_CONSUMER 2
 #define PKR_TYPE_RELEASE_ALL 3
 #define PKR_TYPE_MOUSE 4
+#define PKR_TYPE_PROBE 5
 
 enum pk_mode { MODE_WIRED = 0, MODE_WIRELESS = 1, MODE_BOTH = 2 };
 
@@ -86,6 +87,14 @@ struct udp_target {
     uint64_t tx_packets;
     uint64_t tx_errors;
     char hostport[128];
+    /* preuves de reception: accusés PKA2 du destinataire (pkrecv v3+).
+     * aucun trafic de probe permanent — on ne sonde qu'un endpoint
+     * dégradé, à rythme lent, pour lui laisser une voie de retour. */
+    bool ack_ever;
+    uint64_t last_ack_us;
+    uint64_t last_probe_us;
+    uint64_t ack_count;
+    uint64_t last_tx_us;    /* emission de trafic utile — sondes exclues */
 };
 
 static struct input_dev inputs[PKD_MAX_INPUTS];
@@ -119,7 +128,7 @@ static struct pkrouter router;
 static int ep_udp_slot[PKRT_MAX_PCS][PKRT_MAX_EPS];
 static int pc_last_transport[PKRT_MAX_PCS];
 static int udp_target_count;
-static uint16_t radio_seq = 1;
+static uint16_t radio_seq_by_type[8] = {0};
 
 /* keyboard state: NKRO bitmap, bit i of byte b = HID usage b*8+i
  * (usages 0x00-0x7f). Same model as real NKRO mechanical keyboards. */
@@ -272,32 +281,6 @@ static void send_frame(uint8_t type, const uint8_t *payload, uint16_t len) {
     if (n) txbuf_queue(encoded, n);
 }
 
-/* ---------- wireless UDP ---------- */
-
-static void udp_send_report(uint8_t type, const uint8_t *payload, size_t len) {
-    if (!udp_enabled) return;
-    uint8_t pkt[32];
-    pkt[0] = PKR_MAGIC0;
-    pkt[1] = PKR_MAGIC1;
-    pkt[2] = PKR_MAGIC2;
-    pkt[3] = PKR_MAGIC3;
-    pkt[4] = type;
-    pkt[5] = (uint8_t)(radio_seq & 0xff);
-    pkt[6] = (uint8_t)(radio_seq >> 8);
-    radio_seq++;
-    if (!radio_seq) radio_seq = 1;
-    memcpy(pkt + 7, payload, len);
-    size_t total = 7 + len;
-    for (int i = 0; i < udp_target_count; i++) {
-        struct udp_target *t = &udp_targets[i];
-        if (!t->valid) continue;
-        ssize_t n = sendto(t->fd, pkt, total, MSG_DONTWAIT,
-                           (struct sockaddr *)&t->addr, t->addrlen);
-        if (n < 0) t->tx_errors++;
-        else t->tx_packets++;
-    }
-}
-
 /* identité de session udp v2: emetteur persistant (hash machine-id) +
  * génération (heure de démarrage du daemon) — les redémarrages sont
  * reconnus explicitement côté récepteur, les paquets d'une génération
@@ -306,7 +289,6 @@ static uint32_t udp_emitter_id;
 static uint32_t udp_generation;
 
 static void udp_session_init(void) {
-    udp_generation = (uint32_t)time(NULL);
     udp_emitter_id = 0x9e3779b9u;
     FILE *f = fopen("/etc/machine-id", "r");
     if (f) {
@@ -317,6 +299,27 @@ static void udp_session_init(void) {
         }
         fclose(f);
     }
+    /* génération strictement croissante, persistée : time(NULL) seul
+     * produit la même valeur lors de redémarrages rapprochés, et le
+     * récepteur ne pourrait pas distinguer la nouvelle session de
+     * l'ancienne. un compteur incrémenté à chaque démarrage garantit
+     * la monotonie quel que soit l'horloge. */
+    const char *genpath = "/var/lib/pi-keyboard/generation";
+    uint32_t gen = 0;
+    f = fopen(genpath, "r");
+    if (f) {
+        if (fscanf(f, "%u", &gen) != 1) gen = 0;
+        fclose(f);
+    }
+    if (!gen) gen = (uint32_t)time(NULL);
+    gen++;
+    mkdir("/var/lib/pi-keyboard", 0755);
+    f = fopen(genpath, "w");
+    if (f) {
+        fprintf(f, "%u\n", gen);
+        fclose(f);
+    }
+    udp_generation = gen;
 }
 
 /* envoi udp vers un slot unique — couche d'execution, sans decision */
@@ -330,10 +333,11 @@ static void udp_send_one(int slot, uint8_t type, const uint8_t *payload, size_t 
     pkt[2] = PKR_MAGIC2_V2;
     pkt[3] = PKR_MAGIC3_V2;
     pkt[4] = type;
-    pkt[5] = (uint8_t)(radio_seq & 0xff);
-    pkt[6] = (uint8_t)(radio_seq >> 8);
-    radio_seq++;
-    if (!radio_seq) radio_seq = 1;
+    uint8_t tslot = type < 8 ? type : 0;
+    uint16_t seq = ++radio_seq_by_type[tslot];
+    if (!seq) seq = ++radio_seq_by_type[tslot];
+    pkt[5] = (uint8_t)(seq & 0xff);
+    pkt[6] = (uint8_t)(seq >> 8);
     pk_put_u32le(pkt + 7, udp_emitter_id);
     pk_put_u32le(pkt + 11, udp_generation);
     if (len > sizeof(pkt) - 15) len = sizeof(pkt) - 15;
@@ -341,7 +345,85 @@ static void udp_send_one(int slot, uint8_t type, const uint8_t *payload, size_t 
     ssize_t n = sendto(t->fd, pkt, 15 + len, MSG_DONTWAIT,
                        (struct sockaddr *)&t->addr, t->addrlen);
     if (n < 0) t->tx_errors++;
-    else t->tx_packets++;
+    else {
+        t->tx_packets++;
+        if (type != PKR_TYPE_PROBE) t->last_tx_us = now_us();
+    }
+}
+
+static uint64_t route_now_ms(void);
+
+/* réception des accusés PKA2 sur le socket d'émission du slot —
+ * le récepteur répond à l'adresse source des paquets, donc les accusés
+ * arrivent sur le même socket non connecté. */
+static void udp_recv_ack(int slot) {
+    if (slot < 0 || slot >= udp_target_count) return;
+    struct udp_target *t = &udp_targets[slot];
+    if (!t->valid) return;
+    for (;;) {
+        uint8_t buf[32];
+        ssize_t n = recv(t->fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n < 0) break;
+        if (n < 14) continue;
+        if (buf[0] != 'P' || buf[1] != 'K' || buf[2] != 'A' || buf[3] != '2') continue;
+        uint32_t em = (uint32_t)(buf[4] | (buf[5] << 8) | (buf[6] << 16) | ((uint32_t)buf[7] << 24));
+        uint32_t gen = (uint32_t)(buf[8] | (buf[9] << 8) | (buf[10] << 16) | ((uint32_t)buf[11] << 24));
+        /* ignorer les accusés d'une ancienne génération ou d'un autre
+         * émetteur — ils ne prouvent rien sur la session courante */
+        if (em != udp_emitter_id || gen != udp_generation) continue;
+        t->ack_ever = true;
+        t->last_ack_us = now_us();
+        t->ack_count++;
+    }
+}
+
+/* évaluation événementielle de la santé des endpoints udp, appelée à
+ * chaque itération de la boucle principale (pas de thread, pas de
+ * timer dédié). alimente la preuve et la santé du routeur.
+ *
+ * sémantique :
+ * - jamais d'accusé -> best-effort sain (compatibilité récepteurs v1/v2
+ *   qui n'émettent pas d'accusés)
+ * - accusés récents -> PROOF_ACKED, sain
+ * - accusés interrompus depuis 4s -> PROOF_LOST, malsain : failover.
+ *   une sonde PKR_TYPE_PROBE part alors toutes les 3s — paquet idempotent
+ *   sans effet sur l'état HID — pour offrir une voie de retour quand le
+ *   destinataire redevient joignable. aucune sonde sur un endpoint sain. */
+static void udp_health_evaluate(void) {
+    uint64_t now = now_us();
+    for (int pi = 0; pi < router.pc_count; pi++) {
+        struct pkrt_pc *pc = &router.pc[pi];
+        for (int e = 0; e < pc->ep_count; e++) {
+            if (pc->ep[e].type != PKRT_UDP_ZERO && pc->ep[e].type != PKRT_UDP_PICO) continue;
+            int slot = ep_udp_slot[pi][e];
+            if (slot < 0 || slot >= udp_target_count || !udp_targets[slot].valid) continue;
+            struct udp_target *t = &udp_targets[slot];
+            if (!t->ack_ever) {
+                /* jamais d'accusé: best-effort sain (compat v1/v2) */
+                pkrt_set_ep_proof(pc, e, PKRT_PROOF_NONE);
+                pkrt_set_ep_health(pc, e, true, route_now_ms());
+            } else if (now - t->last_ack_us < 4000000ull) {
+                pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
+                pkrt_set_ep_health(pc, e, true, route_now_ms());
+            } else if (t->last_tx_us && now - t->last_tx_us < 4000000ull) {
+                /* trafic réellement émis récemment ET accusés interrompus:
+                 * vraie panne — failover. sans émission récente l'absence
+                 * d'accusés signifie juste que l'endpoint est inactif. */
+                pkrt_set_ep_proof(pc, e, PKRT_PROOF_LOST);
+                pkrt_set_ep_health(pc, e, false, route_now_ms());
+            } else if (pc->ep_proof[e] == PKRT_PROOF_LOST) {
+                /* endpoint dégradé: sonde idempotente lente pour offrir
+                 * une voie de retour. les endpoints sains ne sont jamais
+                 * sondés — pas de trafic de diagnostic permanent. la sonde
+                 * émet, donc elle ré-évalue la panne au prochain passage. */
+                pkrt_set_ep_health(pc, e, false, route_now_ms());
+                if (now - t->last_probe_us > 3000000ull) {
+                    t->last_probe_us = now;
+                    udp_send_one(slot, PKR_TYPE_PROBE, NULL, 0);
+                }
+            }
+        }
+    }
 }
 
 static uint64_t route_now_ms(void) {
@@ -350,20 +432,93 @@ static uint64_t route_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
+/* ---------- abstraction des backends de transport ----------
+ *
+ * chaque type de transport a un backend enregistré ici. le routeur
+ * décide QUEL endpoint utiliser, le backend sait COMMENT émettre.
+ * les types sans implémentation (bluetooth, usbip tant que le backend
+ * n'existe pas) sont explicitement indisponibles : jamais marqués sains,
+ * jamais routés — on ne les fait pas passer pour de l'udp. */
+struct pk_backend {
+    int type;             /* enum pkrt_type, -2 pour l'usb physique */
+    const char *name;
+    bool implemented;
+    /* émission d'un rapport. pour l'usb: trame uart uart_msg. pour udp:
+     * datagramme udp_type vers le slot de l'endpoint. retourne 0 ok. */
+    int (*emit)(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
+                const uint8_t *payload, size_t len);
+};
+
+static int backend_usb_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
+                            const uint8_t *payload, size_t len) {
+    (void)pc_index; (void)ep; (void)udp_type;
+    send_frame(uart_msg, payload, (uint16_t)len);
+    return 0;
+}
+
+static int backend_udp_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
+                            const uint8_t *payload, size_t len) {
+    (void)uart_msg;
+    udp_send_one(ep_udp_slot[pc_index][ep], udp_type, payload, len);
+    return 0;
+}
+
+static const struct pk_backend pk_backends[] = {
+    { -2,             "usb",      true,  backend_usb_emit },
+    { PKRT_UDP_ZERO,  "udp-zero", true,  backend_udp_emit },
+    { PKRT_UDP_PICO,  "udp-pico", false, NULL },  /* 0004-D */
+    { PKRT_USBIP,     "usbip",    false, NULL },  /* 0004-F */
+    { PKRT_BT_ZERO,   "bt-zero",  false, NULL },  /* 0004-C */
+    { PKRT_BT_PICO,   "bt-pico",  false, NULL },  /* 0004-E */
+};
+
+static const struct pk_backend *backend_for(int transport_type) {
+    for (size_t i = 0; i < sizeof(pk_backends) / sizeof(pk_backends[0]); i++)
+        if (pk_backends[i].type == transport_type) return &pk_backends[i];
+    return NULL;
+}
+
+/* émission sur un endpoint précis via son backend. transport: -2 usb,
+ * sinon index endpoint dans le pc. les types non implémentés sont
+ * silencieusement ignorés — ils ne doivent de toute façon jamais être
+ * sélectionnés par le routeur puisque jamais sains. */
+static int backend_emit(int pc_index, int transport, uint8_t uart_msg, uint8_t udp_type,
+                        const uint8_t *payload, size_t len) {
+    int type = -2;
+    if (transport >= 0) {
+        struct pkrt_pc *pc = &router.pc[pc_index];
+        if (transport >= pc->ep_count) return -1;
+        type = pc->ep[transport].type;
+    }
+    const struct pk_backend *be = backend_for(type);
+    if (!be || !be->implemented || !be->emit) return -1;
+    return be->emit(pc_index, transport, uart_msg, udp_type, payload, len);
+}
+
+/* les types sans backend implémenté ne peuvent pas être sains —
+ * alimente le routeur en conséquence à chaque évaluation */
+static void backend_health_enforce(void) {
+    for (int pi = 0; pi < router.pc_count; pi++) {
+        struct pkrt_pc *pc = &router.pc[pi];
+        for (int e = 0; e < pc->ep_count; e++) {
+            const struct pk_backend *be = backend_for(pc->ep[e].type);
+            if (!be || !be->implemented)
+                pkrt_set_ep_health(pc, e, false, route_now_ms());
+        }
+    }
+}
+
 /* etat neutre pour les transitions de transport/PC (toujours zero) */
 static void emit_neutral_to(int pc_index, int transport) {
     static const uint8_t kbd_zero[PKD_KBD_REPORT_LEN] = {0};
     static const uint8_t mouse_zero[4] = {0};
     static const uint8_t consumer_zero[2] = {0};
-    if (transport == -2) {
-        send_frame(PK_MSG_HID_REPORT, kbd_zero, sizeof(kbd_zero));
-        send_frame(PK_MSG_HID_MOUSE, mouse_zero, sizeof(mouse_zero));
-        send_frame(PK_MSG_HID_CONSUMER, consumer_zero, sizeof(consumer_zero));
-    } else if (transport >= 0) {
-        int slot = ep_udp_slot[pc_index][transport];
-        udp_send_one(slot, PKR_TYPE_KEYBOARD, kbd_zero, sizeof(kbd_zero));
-        udp_send_one(slot, PKR_TYPE_MOUSE, mouse_zero, sizeof(mouse_zero));
-    }
+    backend_emit(pc_index, transport, PK_MSG_HID_REPORT, PKR_TYPE_KEYBOARD,
+                 kbd_zero, sizeof(kbd_zero));
+    backend_emit(pc_index, transport, PK_MSG_HID_MOUSE, PKR_TYPE_MOUSE,
+                 mouse_zero, sizeof(mouse_zero));
+    backend_emit(pc_index, transport, PK_MSG_HID_CONSUMER, PKR_TYPE_CONSUMER,
+                 consumer_zero, sizeof(consumer_zero));
 }
 
 /* emission routee: le seul chemin de sortie des rapports HID.
@@ -385,8 +540,7 @@ static void emit_routed(uint8_t uart_msg, uint8_t udp_type,
     for (int i = 0; i < n; i++) {
         int pi = targets[i].pc_index;
         int tr = targets[i].transport;
-        if (tr == -2) send_frame(uart_msg, payload, len);
-        else if (tr >= 0) udp_send_one(ep_udp_slot[pi][tr], udp_type, payload, len);
+        backend_emit(pi, tr, uart_msg, udp_type, payload, len);
         pc_last_transport[pi] = tr;
     }
     /* PC devenu non routé (désactivé, changement de PC actif): neutraliser
@@ -1081,7 +1235,14 @@ static int udp_target_add(const char *hostport) {
     if (t->fd < 0) return -1;
     t->valid = true;
     snprintf(t->hostport, sizeof(t->hostport), "%s", hostport);
+    int slot = udp_target_count;
     udp_target_count++;
+    /* les accusés du récepteur arrivent sur ce socket — le surveiller
+     * dans epoll si la boucle existe déjà (ajout à chaud via l'API) */
+    if (epoll_fd >= 0) {
+        struct epoll_event ev = { .events = EPOLLIN, .data.u32 = (uint32_t)(0x600 + slot) };
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, t->fd, &ev);
+    }
     return 0;
 }
 
@@ -1145,14 +1306,23 @@ static void config_apply(const char *key, const char *val) {
         if (sep) { *sep = 0; name = sep + 1; }
         pkrt_pc_add(&router, buf, name);
     } else if (!strcmp(key, "pcudp")) {
-        /* pcudp=<id>|<host:port> */
+        /* pcudp=<id>|<host:port>[|<subprio>] */
         char buf[128];
         snprintf(buf, sizeof(buf), "%s", val);
         char *sep = strchr(buf, '|');
         if (sep) {
             *sep = 0;
             struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
-            if (pc) router_attach_udp(pc, sep + 1);
+            if (pc) {
+                char *s2 = strchr(sep + 1, '|');
+                int subprio = -1;
+                if (s2) { *s2 = 0; subprio = atoi(s2 + 1); }
+                router_attach_udp(pc, sep + 1);
+                if (subprio >= 0) {
+                    int ep = pkrt_ep_add(pc, PKRT_UDP_ZERO, sep + 1);
+                    if (ep >= 0) pc->ep[ep].sub_prio = (uint8_t)subprio;
+                }
+            }
         }
     } else if (!strcmp(key, "pcusb")) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, val);
@@ -1228,7 +1398,7 @@ static void config_save(void) {
         fprintf(f, "pcbroadcast=%s|%d\n", pc->id, pc->broadcast ? 1 : 0);
         for (int e = 0; e < pc->ep_count; e++)
             if (pc->ep[e].enabled)
-                fprintf(f, "pcudp=%s|%s\n", pc->id, pc->ep[e].target);
+                fprintf(f, "pcudp=%s|%s|%d\n", pc->id, pc->ep[e].target, pc->ep[e].sub_prio);
     }
     fprintf(f, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
     fclose(f);
@@ -1352,19 +1522,96 @@ static void control_handle_command(int fd, char *line) {
         config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCLIST", 6)) {
-        static char buf[2048];
+        static char buf[3072];
+        static const char *const type_names[] = {
+            "usb", "udp-zero", "udp-pico", "usbip", "bt-zero", "bt-pico"
+        };
+        static const char *const state_names[] = {
+            "disabled", "available", "proven", "active", "fallback", "degraded", "error"
+        };
         int n = 0;
-        n += snprintf(buf + n, sizeof(buf) - n, "routemode=%s\nactivepc=%s\n",
-                      router.mode == PKRT_BROADCAST ? "broadcast" : "single", router.active_pc);
+        n += snprintf(buf + n, sizeof(buf) - n, "routemode=%s\nactivepc=%s\nusb_healthy=%d\n",
+                      router.mode == PKRT_BROADCAST ? "broadcast" : "single", router.active_pc,
+                      wired_healthy ? 1 : 0);
         for (int i = 0; i < router.pc_count; i++) {
             struct pkrt_pc *pc = &router.pc[i];
             n += snprintf(buf + n, sizeof(buf) - n, "pc=%s|name=%s|usb=%d|broadcast=%d|cur=%d\n",
                           pc->id, pc->name, pc->usb_owner, pc->broadcast, pc->cur);
-            for (int e = 0; e < pc->ep_count; e++)
-                n += snprintf(buf + n, sizeof(buf) - n, "  ep%d=udp:%s|enabled=%d\n",
-                              e, pc->ep[e].target, pc->ep[e].enabled);
+            for (int e = 0; e < pc->ep_count; e++) {
+                int st = pkrt_transport_state(&router, pc, e);
+                int type = pc->ep[e].type;
+                const char *tn = (type >= 0 && type < PKRT_TYPE_COUNT) ? type_names[type] : "?";
+                const char *sn = (st >= 0 && st <= 6) ? state_names[st] : "?";
+                n += snprintf(buf + n, sizeof(buf) - n,
+                              "  ep%d=%s:%s|enabled=%d|subprio=%d|state=%s\n",
+                              e, tn, pc->ep[e].target, pc->ep[e].enabled,
+                              pc->ep[e].sub_prio, sn);
+            }
         }
         control_reply(fd, buf);
+    } else if (!strncmp(line, "PCDEL ", 6)) {
+        /* neutraliser avant suppression si ce pc recevait du trafic */
+        struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        int pi = (int)(pc - router.pc);
+        if (pc_last_transport[pi] != -99 && pc_last_transport[pi] != -1)
+            emit_neutral_to(pi, pc_last_transport[pi]);
+        int removed = pkrt_pc_del(&router, line + 6);
+        /* translater les tables indexées par pc: slots udp et dernier
+         * transport — mêmes décalages que dans le routeur */
+        for (int i = removed; i < router.pc_count; i++) {
+            memcpy(ep_udp_slot[i], ep_udp_slot[i + 1], sizeof(ep_udp_slot[0]));
+            pc_last_transport[i] = pc_last_transport[i + 1];
+        }
+        memset(ep_udp_slot[router.pc_count], 0xff, sizeof(ep_udp_slot[0]));
+        pc_last_transport[router.pc_count] = -99;
+        release_all();
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCRENAME ", 9)) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", line + 9);
+        char *sep = strchr(buf, '|');
+        if (!sep) { control_reply(fd, "ERR syntax\n"); return; }
+        *sep = 0;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        snprintf(pc->name, sizeof(pc->name), "%s", sep + 1);
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCSUBPRIO ", 10)) {
+        /* PCSUBPRIO <id>|<ep>|<prio> — ordre de preference dans la categorie */
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", line + 10);
+        char *s1 = strchr(buf, '|');
+        char *s2 = s1 ? strchr(s1 + 1, '|') : NULL;
+        if (!s2) { control_reply(fd, "ERR syntax\n"); return; }
+        *s1 = 0; *s2 = 0;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        int ep = atoi(s1 + 1);
+        if (!pc || ep < 0 || ep >= pc->ep_count) { control_reply(fd, "ERR unknown\n"); return; }
+        pc->ep[ep].sub_prio = (uint8_t)atoi(s2 + 1);
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCENABLE ", 9)) {
+        /* PCENABLE <id>|<ep>|0|1 — -1 comme ep = tous les endpoints */
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", line + 9);
+        char *s1 = strchr(buf, '|');
+        char *s2 = s1 ? strchr(s1 + 1, '|') : NULL;
+        if (!s2) { control_reply(fd, "ERR syntax\n"); return; }
+        *s1 = 0; *s2 = 0;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        int ep = atoi(s1 + 1), en = atoi(s2 + 1) ? 1 : 0;
+        if (ep == -1) {
+            for (int e = 0; e < pc->ep_count; e++) pc->ep[e].enabled = (uint8_t)en;
+        } else if (ep >= 0 && ep < pc->ep_count) {
+            pc->ep[ep].enabled = (uint8_t)en;
+        } else { control_reply(fd, "ERR unknown ep\n"); return; }
+        release_all();
+        config_save();
+        control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCADD ", 6)) {
         char buf[96];
         snprintf(buf, sizeof(buf), "%s", line + 6);
@@ -1473,6 +1720,45 @@ static void control_client_io(int slot) {
     epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
     close(fd);
     clients[slot] = -1;
+}
+
+
+/* ---------- découverte udp lan ----------
+ * le compagnon GTK broadcaste 'PKDISCOVER' sur udp/7213; on répond
+ * 'PKZERO|<hostname>' à l'émetteur. trafic uniquement sur sollicitation
+ * — pas d'annonce périodique. */
+static int discovery_fd = -1;
+
+static int discovery_open(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sin = {0};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(7213);
+    sin.sin_addr.s_addr = INADDR_ANY;
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) { close(fd); return -1; }
+    return fd;
+}
+
+static void discovery_pump(void) {
+    for (;;) {
+        uint8_t buf[128];
+        struct sockaddr_in src = {0};
+        socklen_t sl = sizeof(src);
+        ssize_t n = recvfrom(discovery_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT,
+                             (struct sockaddr *)&src, &sl);
+        if (n <= 0) break;
+        buf[n] = 0;
+        if (n < 10 || memcmp(buf, "PKDISCOVER", 10)) continue;
+        char host[64] = "zero";
+        gethostname(host, sizeof(host) - 1);
+        char reply[160];
+        int rl = snprintf(reply, sizeof(reply), "PKZERO|%s", host);
+        sendto(discovery_fd, reply, (size_t)rl, MSG_DONTWAIT,
+               (struct sockaddr *)&src, sl);
+    }
 }
 
 static int control_open(void) {
@@ -1631,6 +1917,22 @@ int main(int argc, char **argv) {
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, control_fd, &ev);
     }
 
+    discovery_fd = discovery_open();
+    if (discovery_fd >= 0) {
+        ev.events = EPOLLIN;
+        ev.data.u32 = 0x700;
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, discovery_fd, &ev);
+    }
+
+    /* sockets des cibles udp configurées au chargement: réception des
+     * accusés de réception (les ajouts à chaud s'enregistrent eux-mêmes) */
+    for (int i = 0; i < udp_target_count; i++) {
+        if (!udp_targets[i].valid) continue;
+        ev.events = EPOLLIN;
+        ev.data.u32 = (uint32_t)(0x600 + i);
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, udp_targets[i].fd, &ev);
+    }
+
     pk_rx_parser_init(&parser, on_frame, on_error, NULL);
     fprintf(stderr, "pkdaemon running mode=%s baud=%u inputs=%d udp_targets=%d\n",
             mode_name(mode), baud_cfg, input_count, udp_target_count);
@@ -1658,6 +1960,14 @@ int main(int argc, char **argv) {
             }
             if ((tag & 0x300) == 0x300) {
                 control_client_io((int)(tag & 0xff));
+                continue;
+            }
+            if ((tag & 0x600) == 0x600) {
+                udp_recv_ack((int)(tag & 0xff));
+                continue;
+            }
+            if (tag == 0x700) {
+                discovery_pump();
                 continue;
             }
             int idx = (int)(tag & 0xff);
@@ -1702,6 +2012,8 @@ int main(int argc, char **argv) {
             if (dead) input_forget(epoll_fd, idx);
         }
         heartbeat_pump();
+        udp_health_evaluate();
+        backend_health_enforce();
         /* keyboards that never emit the Pause release event would otherwise
          * leave the modifier latched forever: expire it after 2s of silence.
          * Repeat events keep it alive while genuinely held on sane hardware. */

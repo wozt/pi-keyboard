@@ -37,6 +37,7 @@
 <nav>
   <button class="tab active" data-tab="dash">Tableau de bord</button>
   <button class="tab" data-tab="modes">Modes</button>
+  <button class="tab" data-tab="pcs">PC &amp; Routage</button>
   <button class="tab" data-tab="shortcuts">Raccourcis</button>
   <button class="tab" data-tab="devices">Périphériques</button>
   <button class="tab" data-tab="network">Réseau</button>
@@ -60,6 +61,28 @@
     </div>
     <p>Mode actif : <b id="cur-mode">?</b></p>
     <p class="hint">Raccourcis clavier : <b>Pause/Attn + 1</b> filaire, <b>+ 2</b> sans fil, <b>+ 3</b> simultané, <b>+ 0</b> cycle.</p>
+  </section>
+
+
+  <section id="tab-pcs" class="pane">
+    <h2>Mode de routage</h2>
+    <div class="modes">
+      <button class="mode-btn" id="rm-single"><b>PC actif unique</b><span>un seul destinataire à la fois</span></button>
+      <button class="mode-btn" id="rm-broadcast"><b>Diffusion multi-PC</b><span>les PC cochés reçoivent tous</span></button>
+    </div>
+    <p>Mode : <b id="pcs-routemode">?</b> — PC actif : <b id="pcs-active">?</b></p>
+
+    <h2>PC destinataires</h2>
+    <table id="pcs-table"><thead><tr><th>PC</th><th>Transports</th><th>Actions</th></tr></thead><tbody></tbody></table>
+
+    <h2>Ajouter un PC</h2>
+    <input id="pcs-new-id" size="12" placeholder="identifiant">
+    <input id="pcs-new-name" size="18" placeholder="nom affiché">
+    <button id="pcs-add" class="action">Ajouter</button>
+    <span id="pcs-result"></span>
+
+    <h2>Bluetooth / USB-IP</h2>
+    <p class="info-box">Transports en cours de développement (étapes 0004-C à 0004-G) — les sections correspondantes apparaîtront ici lorsque les backends seront réellement implémentés.</p>
   </section>
 
   <section id="tab-shortcuts" class="pane">

@@ -44,3 +44,8 @@ code { background: #232938; padding: 1px 5px; border-radius: 4px; }
 .login-box input { width: 100%; }
 .login-box .action { margin-top: 4px; }
 .login-error { color: #e06c6c; font-size: 13px; min-height: 18px; text-align: center; }
+
+.pill-dim { background:#555; color:#ccc; }
+button.mini { font-size:11px; padding:1px 6px; margin:1px 2px; }
+button.mini.danger { color:#c66; }
+.mini-label { font-size:11px; }

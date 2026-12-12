@@ -16,7 +16,10 @@
 #define PKRT_NAME_LEN 48
 #define PKRT_TARGET_LEN 96
 
-/* catégories ordonnées par priorité globale décroissante */
+/* types de transport : la catégorie (usb/udp/usbip/bt) fixe l'ordre
+ * global USB > UDP > USB/IP > BT ; l'émetteur (zero/pico) ne donne que
+ * l'ordre par défaut à l'intérieur de la catégorie, échangeable par la
+ * sous-priorité configurable de chaque endpoint. */
 enum pkrt_type {
     PKRT_USB = 0,      /* périphérique HID du Pico, physique et singulier */
     PKRT_UDP_ZERO = 1,
@@ -27,14 +30,32 @@ enum pkrt_type {
     PKRT_TYPE_COUNT
 };
 
+/* catégories ordonnées par priorité globale décroissante */
+enum pkrt_category {
+    PKRT_CAT_USB = 0,
+    PKRT_CAT_UDP = 1,
+    PKRT_CAT_USBIP = 2,
+    PKRT_CAT_BT = 3
+};
+
 /* états affichables — jamais « connecté » sur la seule base d'une
  * écriture locale : PKRTS_AVAILABLE signifie best-effort sans retour */
 enum pkrt_state {
     PKRTS_DISABLED = 0,
     PKRTS_AVAILABLE,    /* configuré, aucune preuve de réception */
+    PKRTS_PROVEN,       /* accusés de réception reçus du destinataire */
     PKRTS_ACTIVE,       /* transport choisi pour les émissions */
     PKRTS_FALLBACK,     /* choisi par repli (meilleur transport en panne) */
+    PKRTS_DEGRADED,     /* preuves de réception interrompues */
     PKRTS_ERROR
+};
+
+/* santé détaillée alimentée par le daemon — le binaire healthy/unhealthy
+ * ne suffit pas à distinguer « jamais prouvé » de « preuves interrompues » */
+enum pkrt_proof {
+    PKRT_PROOF_NONE = 0,   /* jamais d'accusé (récepteur v1 ou absent) */
+    PKRT_PROOF_ACKED,      /* accusés récents */
+    PKRT_PROOF_LOST        /* accusés reçus puis interrompus */
 };
 
 struct pkrt_endpoint {
@@ -55,6 +76,7 @@ struct pkrt_pc {
     /* runtime — santé observée, alimentée par le daemon */
     uint8_t ep_healthy[PKRT_MAX_EPS];
     uint64_t ep_healthy_since[PKRT_MAX_EPS];   /* ms monotonique */
+    uint8_t ep_proof[PKRT_MAX_EPS];            /* enum pkrt_proof */
     /* décision courante : -1 aucune, -2 usb, sinon index endpoint */
     int cur;
     uint64_t cur_since;
@@ -86,9 +108,15 @@ struct pkrt_target {
 void pkrt_init(struct pkrouter *r);
 struct pkrt_pc *pkrt_pc_add(struct pkrouter *r, const char *id, const char *name);
 struct pkrt_pc *pkrt_pc_find(struct pkrouter *r, const char *id);
+/* suppression : l'index des pc suivants diminue de 1 — l'appelant doit
+ * translater ses propres structures indexées par pc (ex: slots udp) */
+int pkrt_pc_del(struct pkrouter *r, const char *id);
 int pkrt_ep_add(struct pkrt_pc *pc, int type, const char *target);
 void pkrt_set_usb_health(struct pkrouter *r, bool healthy, uint64_t now_ms);
 void pkrt_set_ep_health(struct pkrt_pc *pc, int ep, bool healthy, uint64_t now_ms);
+void pkrt_set_ep_proof(struct pkrt_pc *pc, int ep, int proof);
+int pkrt_ep_category(int type);
+int pkrt_ep_default_subprio(int type);
 
 /* décision de routage : remplit out[] des cibles à émettre, au plus une
  * par PC. retourne le nombre de cibles. effet de bord : met à jour la
