@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0004c3">
+<link rel="stylesheet" href="/style.css?v=0004c4">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -44,7 +44,7 @@
   <button class="tab" data-tab="admin">Maintenance</button>
 </nav>
 <main>
-  <section id="tab-dash" class="pane active">
+  <section id="tab-dash" class="cadre"><h2 class="cadre-titre">Tableau de bord</h2>
     <div class="grid" id="dash-cards"></div>
     <h2>Périphériques capturés</h2>
     <table id="dash-inputs"><tbody></tbody></table>
@@ -52,7 +52,7 @@
     <table id="dash-lat"><tbody></tbody></table>
   </section>
 
-  <section id="tab-modes" class="pane">
+  <section id="tab-modes" class="cadre"><h2 class="cadre-titre">Modes de sortie</h2>
     <p>Le mode détermine où les événements sont envoyés. La bascule est immédiate et libère les touches sur les sorties désactivées.</p>
     <div class="modes">
       <button class="mode-btn" data-mode="wired"><b>Filaire</b><span>USB uniquement (Pico → PC)</span></button>
@@ -60,11 +60,13 @@
       <button class="mode-btn" data-mode="both"><b>Simultané</b><span>USB + sans fil</span></button>
     </div>
     <p>Mode actif : <b id="cur-mode">?</b></p>
+    <h2>Transports</h2>
+    <div class="tp-cards" id="tp-cards"></div>
     <p class="hint">Raccourcis clavier : <b>Pause/Attn + 1</b> filaire, <b>+ 2</b> sans fil, <b>+ 3</b> simultané, <b>+ 0</b> cycle.</p>
   </section>
 
 
-  <section id="tab-pcs" class="pane">
+  <section id="tab-pcs" class="cadre"><h2 class="cadre-titre">PC &amp; routage multi-transports</h2>
     <h2>Mode de routage</h2>
     <div class="modes">
       <button class="mode-btn" id="rm-single"><b>PC actif unique</b><span>un seul destinataire à la fois</span></button>
@@ -100,7 +102,7 @@
     <p class="info-box"><b>Non implémenté.</b> L'export USB/IP (Zero puis Pico si réalisable) est prévu dans les étapes 0004-F/G — aucune fonction n'est disponible pour l'instant.</p>
   </section>
 
-  <section id="tab-shortcuts" class="pane">
+  <section id="tab-shortcuts" class="cadre"><h2 class="cadre-titre">Raccourcis clavier</h2>
     <div class="info-box">La touche <b>Pause/Attn</b> est notre touche Fn virtuelle : elle n'est jamais transmise aux destinataires, elle sert exclusivement de modificateur système.</div>
     <table class="sc-table">
       <thead><tr><th>Action</th><th>Combinaison</th></tr></thead>
@@ -118,7 +120,7 @@
     <span id="sc-result"></span>
   </section>
 
-  <section id="tab-devices" class="pane">
+  <section id="tab-devices" class="cadre"><h2 class="cadre-titre">Périphériques</h2>
     <h2>Périphériques capturés par le daemon</h2>
     <table id="dev-table"><thead><tr><th>Slot</th><th>Nom</th><th>Type</th><th>Événements</th><th>REL</th></tr></thead><tbody></tbody></table>
     <h2>Filtre de capture</h2>
@@ -128,7 +130,7 @@
     <span id="dev-result"></span>
   </section>
 
-  <section id="tab-network" class="pane">
+  <section id="tab-network" class="cadre"><h2 class="cadre-titre">Réseau</h2>
     <h2>Transport UDP</h2>
     <table class="sc-table"><tbody>
       <tr><td>UDP activé</td><td><select id="net-udp"><option value="1">oui</option><option value="0">non</option></select></td></tr>
@@ -142,7 +144,7 @@
     <p class="info-box">Transports en cours de développement — indisponibles pour l'instant.</p>
   </section>
 
-  <section id="tab-admin" class="pane">
+  <section id="tab-admin" class="cadre"><h2 class="cadre-titre">Maintenance</h2>
     <h2>Session</h2>
     <p><button id="adm-logout" class="action danger">Déconnexion</button></p>
     <h2>Changer le mot de passe</h2>
@@ -163,6 +165,6 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0004c3"></script>
+<script src="/app.js?v=0004c4"></script>
 </body>
 </html>

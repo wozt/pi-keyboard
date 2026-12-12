@@ -109,10 +109,8 @@ async function api(path, opts = {}) {
 // tabs
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-    document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
-    btn.classList.add('active');
-    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    const s = document.getElementById('tab-' + btn.dataset.tab);
+    if (s) s.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 });
 
@@ -487,3 +485,51 @@ if (btPairBtn) btPairBtn.addEventListener('click', async () => {
     w.textContent = `fenêtre ouverte — ${left}s restantes`;
   }, 1000);
 });
+
+
+/* ---------- transports réels dans la section modes ----------
+ * usb filaire / udp zero / bluetooth zero avec leurs états effectifs,
+ * udp pico / usbip / bt pico honnêtement marqués non implémentés */
+function renderTransportCards(d) {
+  const box = document.getElementById('tp-cards');
+  if (!box) return;
+  const cards = [];
+  const usbOk = d.usbHealthy === '1';
+  const usbActive = d.pcs.some(pc => pc.cur === -2);
+  cards.push({
+    name: 'USB filaire (Pico)', state: usbActive ? 'active' : usbOk ? 'available' : 'error',
+    detail: usbOk ? 'liaison uart opérationnelle' : 'liaison uart en défaut', cur: usbActive,
+  });
+  const udp = [], bt = [];
+  for (const pc of d.pcs) for (const e of pc.eps) {
+    const isCur = pc.cur === e.idx;
+    if (e.type === 'udp-zero') udp.push({ ...e, isCur, pc: pc.id });
+    if (e.type === 'bt-zero') bt.push({ ...e, isCur, pc: pc.id });
+  }
+  const bestUdp = udp.find(e => e.isCur) || udp[0];
+  cards.push(bestUdp ? {
+    name: 'UDP Zero', state: bestUdp.isCur ? 'active' : !bestUdp.enabled ? 'disabled' : bestUdp.state,
+    detail: bestUdp.target + (udp.length > 1 ? ` (+${udp.length - 1})` : ''), cur: bestUdp.isCur,
+  } : { name: 'UDP Zero', state: 'disabled', detail: 'aucun endpoint configuré' });
+  const bestBt = bt.find(e => e.isCur) || bt[0];
+  cards.push(bestBt ? {
+    name: 'Bluetooth Zero', state: bestBt.isCur ? 'active' : !bestBt.enabled ? 'disabled' : bestBt.state,
+    detail: bestBt.target, cur: bestBt.isCur,
+  } : { name: 'Bluetooth Zero', state: 'disabled', detail: 'aucun endpoint — voir section bluetooth' });
+  for (const ni of ['UDP Pico', 'USB/IP', 'Bluetooth Pico'])
+    cards.push({ name: ni, state: 'disabled', detail: 'non implémenté', ni: true });
+  const lbl = { active: 'actif', proven: 'prouvé', available: 'disponible', degraded: 'dégradé', error: 'erreur', disabled: 'non implémenté' };
+  box.innerHTML = cards.map(c =>
+    `<div class="tp-card${c.cur ? ' active-tp' : ''}"><h3>${c.name}` +
+    `<span class="pill pill-${c.state === 'active' ? 'active' : c.state === 'proven' ? 'proven' : c.state === 'available' ? 'available' : c.state === 'degraded' ? 'degraded' : c.state === 'error' ? 'error' : 'dim'}">${c.ni ? 'non implémenté' : (lbl[c.state] || c.state)}</span></h3>` +
+    `<div class="detail">${c.detail}</div></div>`).join('');
+}
+
+async function refreshTransports() {
+  const r = await api('/api/pcs');
+  if (!r.raw) return;
+  renderTransportCards(parsePcs(r.raw));
+}
+setInterval(refreshTransports, 5000);
+document.querySelector('[data-tab="modes"]').addEventListener('click', refreshTransports);
+refreshTransports();
