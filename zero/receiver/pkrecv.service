@@ -1,0 +1,12 @@
+[Unit]
+Description=pi-keyboard wireless receiver (uinput)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pkrecv --port 7210
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
