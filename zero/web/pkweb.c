@@ -1,0 +1,809 @@
+/*
+ * pkweb - pi-keyboard web interface backend (C port of pkweb.py)
+ *
+ * Lightweight thread-per-connection HTTP server. Serves the static UI
+ * and a JSON API backed by pkdaemon's unix control socket. Firmware
+ * updates run through the native pkflash binary as a detached child
+ * process whose output file is polled for progress.
+ *
+ * Security model: LAN-only HTTP, bearer password auth on every /api
+ * route except /api/login. Password stored as sha256 hex in
+ * /etc/pi-keyboard/web-password ("changeme" when absent).
+ *
+ * Privacy: this service never sees key contents, only daemon counters.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "sha256.h"
+
+#define DEFAULT_PORT 8080
+#define MAX_HEADER 16384
+#define MAX_BODY (2 * 1024 * 1024)
+#define PASSWORD_FILE "/etc/pi-keyboard/web-password"
+#define DEFAULT_PASSWORD "changeme"
+#define UPDATE_IMAGE "/tmp/pk_firmware_upload.bin"
+#define UPDATE_LOG "/tmp/pkflash-output.txt"
+
+static const char *static_dir = "/usr/local/share/pi-keyboard/web";
+static const char *pkflash_bin = "/usr/local/bin/pkweb-firmware-update";
+static const char *daemon_socks[] = {
+    "/run/pi-keyboard/control.sock",
+    "/tmp/pi-keyboard-control.sock",
+    NULL
+};
+
+/* ------------------------------------------------------------------ */
+/* small utilities                                                    */
+/* ------------------------------------------------------------------ */
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void sha256_hex_str(const char *input, char out[65]) {
+    pk_sha256_hex((const uint8_t *)input, strlen(input), out);
+}
+
+static void stored_hash(char out[65]) {
+    FILE *f = fopen(PASSWORD_FILE, "r");
+    if (f) {
+        if (fscanf(f, "%64s", out) == 1 && strlen(out) == 64) {
+            fclose(f);
+            return;
+        }
+        fclose(f);
+    }
+    sha256_hex_str(DEFAULT_PASSWORD, out);
+}
+
+static bool check_password(const char *pw) {
+    char given[65], expect[65];
+    sha256_hex_str(pw, given);
+    stored_hash(expect);
+    /* constant-time compare */
+    volatile int diff = 0;
+    for (int i = 0; i < 64; i++) diff |= given[i] ^ expect[i];
+    return diff == 0;
+}
+
+static bool is_default_password(void) {
+    char expect[65], def[65];
+    stored_hash(expect);
+    sha256_hex_str(DEFAULT_PASSWORD, def);
+    return memcmp(expect, def, 64) == 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* daemon control socket client                                       */
+/* ------------------------------------------------------------------ */
+
+static int daemon_cmd(const char *cmd, char *out, size_t out_cap) {
+    out[0] = 0;
+    for (int i = 0; daemon_socks[i]; i++) {
+        if (access(daemon_socks[i], F_OK) != 0) continue;
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_un addr = {0};
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", daemon_socks[i]);
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            close(fd);
+            return -1;
+        }
+        size_t cl = strlen(cmd);
+        char buf[256];
+        if (cl + 2 > sizeof(buf)) { close(fd); return -1; }
+        snprintf(buf, sizeof(buf), "%s\n", cmd);
+        if (write(fd, buf, strlen(buf)) < 0) { close(fd); return -1; }
+        size_t total = 0;
+        while (total < out_cap - 1) {
+            ssize_t r = read(fd, out + total, out_cap - 1 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+            if (total >= 2 && out[total - 2] == '.' && out[total - 1] == '\n') break;
+            if (total > 0 && out[total - 1] == '\n' && total < out_cap - 2) {
+                /* peek if more data is immediately available */
+                struct timeval zero = {0, 0};
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(fd, &rfds);
+                if (select(fd + 1, &rfds, NULL, NULL, &zero) <= 0) break;
+            }
+        }
+        out[total] = 0;
+        close(fd);
+        return (int)total;
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+/* append json-escaped string content (without quotes) */
+static size_t json_escape(char *out, size_t cap, const char *s, size_t slen) {
+    size_t n = 0;
+    for (size_t i = 0; i < slen && n + 8 < cap; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
+        else if (c == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
+        else if (c == '\r') { out[n++] = '\\'; out[n++] = 'r'; }
+        else if (c == '\t') { out[n++] = '\\'; out[n++] = 't'; }
+        else if (c >= 32 && c < 127) out[n++] = (char)c;
+        else { n += (size_t)snprintf(out + n, cap - n, "\\u%04x", c); }
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* convert daemon key=value lines into a JSON object.
+   duplicate keys collapse to the last value, mirroring the python version */
+static void kv_to_json(const char *kv, char *out, size_t cap) {
+    /* fixed table of keys, last occurrence wins */
+    char keys[64][64];
+    char vals[64][256];
+    int count = 0;
+    const char *p = kv;
+    while (*p && count < 64) {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = nl ? (size_t)(nl - p) : strlen(p);
+        if (linelen > 1) {
+            const char *eq = memchr(p, '=', linelen);
+            if (eq && eq - p < 63) {
+                size_t klen = (size_t)(eq - p);
+                size_t vlen = linelen - klen - 1;
+                if (vlen > 255) vlen = 255;
+                /* trim whitespace */
+                while (klen && (p[klen - 1] == ' ' || p[klen - 1] == '\r')) klen--;
+                while (vlen && (eq[1 + vlen - 1] == ' ' || eq[1 + vlen - 1] == '\r')) vlen--;
+                int slot = -1;
+                for (int i = 0; i < count; i++)
+                    if (strlen(keys[i]) == klen && !memcmp(keys[i], p, klen)) slot = i;
+                if (slot < 0) {
+                    slot = count++;
+                    memcpy(keys[slot], p, klen);
+                    keys[slot][klen] = 0;
+                }
+                memcpy(vals[slot], eq + 1, vlen);
+                vals[slot][vlen] = 0;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    size_t n = 0;
+    out[n++] = '{';
+    for (int i = 0; i < count && n + 400 < cap; i++) {
+        if (i) out[n++] = ',';
+        out[n++] = '"';
+        n += json_escape(out + n, cap - n, keys[i], strlen(keys[i]));
+        n += (size_t)snprintf(out + n, cap - n, "\":\"");
+        n += json_escape(out + n, cap - n, vals[i], strlen(vals[i]));
+        out[n++] = '"';
+    }
+    if (n + 2 < cap) { out[n++] = '}'; out[n] = 0; }
+}
+
+/* minimal flat-object json string extractor: {"key":"value",...}
+   writes NUL-terminated value; returns true when found */
+static bool json_get_string(const char *body, const char *key, char *out, size_t cap) {
+    char needle[80];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char *p = strstr(body, needle);
+    if (!p) return false;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < cap) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            char c = *p;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            out[n++] = c;
+            p++;
+        } else {
+            out[n++] = *p++;
+        }
+    }
+    out[n] = 0;
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* firmware update process tracking                                   */
+/* ------------------------------------------------------------------ */
+
+static pthread_mutex_t upd_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    pid_t pid;
+    bool running;
+    int progress;
+    char result[64];
+    time_t started;
+} upd = { .pid = -1 };
+
+static void update_launch(void) {
+    pthread_mutex_lock(&upd_lock);
+    upd.pid = -1;
+    upd.running = true;
+    upd.progress = 0;
+    upd.result[0] = 0;
+    upd.started = time(NULL);
+    pthread_mutex_unlock(&upd_lock);
+
+    unlink(UPDATE_LOG);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int out = open(UPDATE_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out >= 0) {
+            dup2(out, STDOUT_FILENO);
+            dup2(out, STDERR_FILENO);
+            close(out);
+        }
+        /* detach from the web server lifetime but keep reaping possible */
+        execl(pkflash_bin, "pkweb-firmware-update", UPDATE_IMAGE, (char *)NULL);
+        _exit(127);
+    }
+    pthread_mutex_lock(&upd_lock);
+    upd.pid = pid;
+    pthread_mutex_unlock(&upd_lock);
+}
+
+/* read progress/result; reaps the child when finished */
+static void update_poll(int *running, int *progress, char *result, size_t rcap) {
+    pthread_mutex_lock(&upd_lock);
+    *running = upd.running ? 1 : 0;
+    *progress = upd.progress;
+    result[0] = 0;
+    if (upd.pid > 0) {
+        int status;
+        pid_t r = waitpid(upd.pid, &status, WNOHANG);
+        if (r == upd.pid) {
+            upd.running = false;
+            upd.pid = -1;
+            *running = 0;
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+                snprintf(upd.result, sizeof(upd.result), "ok");
+            else if (WIFEXITED(status))
+                snprintf(upd.result, sizeof(upd.result), "error rc=%d", WEXITSTATUS(status));
+            else
+                snprintf(upd.result, sizeof(upd.result), "error signaled");
+        }
+    }
+    pthread_mutex_unlock(&upd_lock);
+
+    /* parse the output file for the latest "progress NN%" line */
+    FILE *f = fopen(UPDATE_LOG, "r");
+    if (f) {
+        char line[256];
+        int last = -1;
+        while (fgets(line, sizeof(line), f)) {
+            const char *p = strstr(line, "progress");
+            if (p) {
+                int pc = -1;
+                if (sscanf(p, "progress %d%%", &pc) == 1) last = pc;
+            }
+        }
+        fclose(f);
+        if (last >= 0) {
+            pthread_mutex_lock(&upd_lock);
+            upd.progress = last;
+            pthread_mutex_unlock(&upd_lock);
+            *progress = last;
+        }
+    }
+    pthread_mutex_lock(&upd_lock);
+    if (upd.result[0]) snprintf(result, rcap, "%s", upd.result);
+    pthread_mutex_unlock(&upd_lock);
+}
+
+/* ------------------------------------------------------------------ */
+/* spawn a fixed command and capture its stdout (logs, restart)       */
+/* ------------------------------------------------------------------ */
+
+static size_t run_capture(char *const argv[], char *out, size_t cap, double timeout_s) {
+    out[0] = 0;
+    int pipefd[2];
+    if (pipe(pipefd) < 0) return 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
+        close(pipefd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    size_t total = 0;
+    double end = now_s() + timeout_s;
+    while (total < cap - 1 && now_s() < end) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(pipefd[0], &rfds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+        if (select(pipefd[0] + 1, &rfds, NULL, NULL, &tv) <= 0) {
+            int st;
+            if (waitpid(pid, &st, WNOHANG) == pid) break;
+            continue;
+        }
+        ssize_t r = read(pipefd[0], out + total, cap - 1 - total);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    out[total] = 0;
+    close(pipefd[0]);
+    int st;
+    waitpid(pid, &st, 0);
+    return total;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP layer                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int fd;
+    char method[8];
+    char path[512];
+    char auth[128];
+    char *body;
+    size_t body_len;
+} request_t;
+
+static void send_response(int fd, int code, const char *ctype, const char *body, size_t blen) {
+    const char *reason =
+        code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" :
+        code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 409 ? "Conflict" :
+        "Internal Server Error";
+    char head[512];
+    int hn = snprintf(head, sizeof(head),
+        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        code, reason, ctype, blen);
+    write(fd, head, (size_t)hn);
+    if (blen) write(fd, body, blen);
+}
+
+static void send_json(int fd, int code, const char *json) {
+    send_response(fd, code, "application/json", json, strlen(json));
+}
+
+static const char *mime_for(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return "application/octet-stream";
+    if (!strcmp(dot, ".html")) return "text/html";
+    if (!strcmp(dot, ".css")) return "text/css";
+    if (!strcmp(dot, ".js")) return "application/javascript";
+    if (!strcmp(dot, ".svg")) return "image/svg+xml";
+    if (!strcmp(dot, ".png")) return "image/png";
+    if (!strcmp(dot, ".ico")) return "image/x-icon";
+    return "application/octet-stream";
+}
+
+static void serve_static(int fd, const char *path) {
+    if (!strcmp(path, "/")) path = "/index.html";
+    /* sanitize: no dotdot, no leading slash escape */
+    if (strstr(path, "..")) { send_response(fd, 403, "text/plain", "forbidden", 9); return; }
+    char full[1024];
+    snprintf(full, sizeof(full), "%s%s", static_dir, path);
+    int f = open(full, O_RDONLY);
+    if (f < 0) { send_response(fd, 404, "text/plain", "not found", 9); return; }
+    struct stat st;
+    fstat(f, &st);
+    size_t sz = (size_t)st.st_size;
+    char *buf = malloc(sz ? sz : 1);
+    if (!buf) { close(f); send_response(fd, 500, "text/plain", "oom", 3); return; }
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t r = read(f, buf + off, sz - off);
+        if (r <= 0) break;
+        off += (size_t)r;
+    }
+    close(f);
+    send_response(fd, 200, mime_for(path), buf, off);
+    free(buf);
+}
+
+static bool authorized(request_t *r) {
+    return r->auth[0] && check_password(r->auth);
+}
+
+static void route_api(request_t *r) {
+    const char *path = r->path;
+    bool is_post = !strcmp(r->method, "POST");
+
+    /* the only route open without authentication */
+    if (is_post && !strcmp(path, "/api/login")) {
+        char pw[128] = {0};
+        json_get_string(r->body, "password", pw, sizeof(pw));
+        if (check_password(pw)) {
+            char resp[96];
+            snprintf(resp, sizeof(resp), "{\"ok\":true,\"default\":%s}",
+                     is_default_password() ? "true" : "false");
+            send_json(r->fd, 200, resp);
+        } else {
+            send_json(r->fd, 401, "{\"error\":\"mot de passe incorrect\"}");
+        }
+        return;
+    }
+
+    if (!authorized(r)) {
+        send_json(r->fd, 401, "{\"error\":\"unauthorized\"}");
+        return;
+    }
+
+    if (!strcmp(path, "/api/auth-check")) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"default\":%s}",
+                 is_default_password() ? "true" : "false");
+        send_json(r->fd, 200, resp);
+        return;
+    }
+    if (!strcmp(path, "/api/auth-needed")) {
+        send_json(r->fd, 200, is_default_password()
+                  ? "{\"default_password\":true}" : "{\"default_password\":false}");
+        return;
+    }
+
+    if (!strcmp(path, "/api/status")) {
+        char kv[8192], json[16384];
+        if (daemon_cmd("STATUS", kv, sizeof(kv)) < 0) {
+            send_json(r->fd, 200, "{\"_daemon\":\"offline\"}");
+            return;
+        }
+        kv_to_json(kv, json, sizeof(json) - 64);
+        /* inject daemon-ok marker: rebuild with _daemon first */
+        char final[16640];
+        if (json[0] == '{' && json[1] == '}')
+            snprintf(final, sizeof(final), "{\"_daemon\":\"ok\"}");
+        else
+            snprintf(final, sizeof(final), "{\"_daemon\":\"ok\",%s", json + 1);
+        send_json(r->fd, 200, final);
+        return;
+    }
+
+    if (!strcmp(path, "/api/config") && !is_post) {
+        char kv[8192], json[16384];
+        if (daemon_cmd("GETCONF", kv, sizeof(kv)) < 0) {
+            send_json(r->fd, 200, "{}");
+            return;
+        }
+        kv_to_json(kv, json, sizeof(json));
+        send_json(r->fd, 200, json);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/mode")) {
+        char mode[16] = {0};
+        json_get_string(r->body, "mode", mode, sizeof(mode));
+        if (strcmp(mode, "wired") && strcmp(mode, "wireless") && strcmp(mode, "both")) {
+            send_json(r->fd, 400, "{\"error\":\"bad mode\"}");
+            return;
+        }
+        char cmd[64], reply[1024];
+        snprintf(cmd, sizeof(cmd), "SETMODE %s", mode);
+        daemon_cmd(cmd, reply, sizeof(reply));
+        char resp[1100];
+        char esc[600];
+        size_t el = json_escape(esc, sizeof(esc), reply, strlen(reply));
+        (void)el;
+        snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc);
+        send_json(r->fd, 200, resp);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/config")) {
+        /* iterate flat object keys we accept */
+        static const char *allowed[] = {
+            "udp_enabled", "udp_target", "match", "baud",
+            "shortcut_wired", "shortcut_wireless", "shortcut_both", "shortcut_cycle",
+            "shortcuts_enabled", NULL
+        };
+        char out[4096];
+        size_t n = 0;
+        out[n++] = '{';
+        bool first = true;
+        for (int i = 0; allowed[i]; i++) {
+            char val[256];
+            if (!json_get_string(r->body, allowed[i], val, sizeof(val))) continue;
+            /* validate: no control chars or quotes */
+            bool clean = true;
+            for (const char *c = val; *c; c++)
+                if ((unsigned char)*c < 32) clean = false;
+            char cmd[400], reply[512];
+            if (clean) {
+                snprintf(cmd, sizeof(cmd), "SET %s=%s", allowed[i], val);
+                daemon_cmd(cmd, reply, sizeof(reply));
+            } else {
+                snprintf(reply, sizeof(reply), "rejected");
+            }
+            /* trim reply to first line */
+            char *nl = strchr(reply, '\n');
+            if (nl) *nl = 0;
+            char esc[600];
+            json_escape(esc, sizeof(esc), reply, strlen(reply));
+            if (!first) out[n++] = ',';
+            first = false;
+            n += (size_t)snprintf(out + n, sizeof(out) - n, "\"%s\":\"%s\"", allowed[i], esc);
+            if (n + 256 >= sizeof(out)) break;
+        }
+        out[n++] = '}';
+        out[n] = 0;
+        send_json(r->fd, 200, out);
+        return;
+    }
+
+    if (!strcmp(path, "/api/logs")) {
+        static char logbuf[32768];
+        char *argv[] = { "journalctl", "-u", "pkdaemon", "-n", "80", "--no-pager", "-o", "short", NULL };
+        size_t len = run_capture(argv, logbuf, sizeof(logbuf), 4.0);
+        static char json[40000];
+        char *esc = malloc(len * 2 + 16);
+        if (!esc) { send_json(r->fd, 500, "{\"error\":\"oom\"}"); return; }
+        json_escape(esc, len * 2 + 16, logbuf, len);
+        snprintf(json, sizeof(json), "{\"log\":\"%s\"}", esc);
+        free(esc);
+        send_json(r->fd, 200, json);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/daemon/restart")) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execlp("systemctl", "systemctl", "restart", "pkdaemon", (char *)NULL);
+            _exit(127);
+        }
+        send_json(r->fd, 200, "{\"result\":\"restarting\"}");
+        return;
+    }
+
+    if (!strcmp(path, "/api/update-status")) {
+        int running = 0, progress = 0;
+        char result[64];
+        update_poll(&running, &progress, result, sizeof(result));
+        /* include trailing log output */
+        char logtail[4096] = {0};
+        FILE *f = fopen(UPDATE_LOG, "r");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            long start = sz > 3500 ? sz - 3500 : 0;
+            fseek(f, start, SEEK_SET);
+            size_t rd = fread(logtail, 1, sizeof(logtail) - 1, f);
+            logtail[rd] = 0;
+            fclose(f);
+        }
+        char esc[8192];
+        json_escape(esc, sizeof(esc), logtail, strlen(logtail));
+        char *resp = malloc(strlen(esc) + 256);
+        snprintf(resp, strlen(esc) + 256,
+                 "{\"running\":%s,\"progress\":%d,\"result\":\"%s\",\"log\":\"%s\"}",
+                 running ? "true" : "false", progress, result, esc);
+        send_json(r->fd, 200, resp);
+        free(resp);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/pico/update")) {
+        pthread_mutex_lock(&upd_lock);
+        bool busy = upd.running;
+        pthread_mutex_unlock(&upd_lock);
+        if (busy) {
+            send_json(r->fd, 409, "{\"error\":\"update already running\"}");
+            return;
+        }
+        if (r->body_len < 1000 || r->body_len > MAX_BODY) {
+            send_json(r->fd, 400, "{\"error\":\"bad firmware size\"}");
+            return;
+        }
+        FILE *f = fopen(UPDATE_IMAGE, "wb");
+        if (!f) {
+            send_json(r->fd, 500, "{\"error\":\"cannot write firmware\"}");
+            return;
+        }
+        fwrite(r->body, 1, r->body_len, f);
+        fclose(f);
+        update_launch();
+        send_json(r->fd, 200, "{\"result\":\"started\"}");
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/password")) {
+        char cur[128] = {0}, nw[128] = {0};
+        json_get_string(r->body, "current", cur, sizeof(cur));
+        json_get_string(r->body, "new", nw, sizeof(nw));
+        if (!check_password(cur)) {
+            send_json(r->fd, 403, "{\"error\":\"mot de passe actuel incorrect\"}");
+            return;
+        }
+        if (strlen(nw) < 4) {
+            send_json(r->fd, 400, "{\"error\":\"mot de passe trop court (min 4)\"}");
+            return;
+        }
+        if (!strcmp(nw, cur)) {
+            send_json(r->fd, 400, "{\"error\":\"le nouveau mot de passe doit etre different\"}");
+            return;
+        }
+        mkdir("/etc/pi-keyboard", 0755);
+        char tmp[300];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", PASSWORD_FILE);
+        char hex[65];
+        sha256_hex_str(nw, hex);
+        FILE *f = fopen(tmp, "w");
+        if (!f) { send_json(r->fd, 500, "{\"error\":\"cannot write\"}"); return; }
+        fprintf(f, "%s", hex);
+        fclose(f);
+        chmod(tmp, 0600);
+        rename(tmp, PASSWORD_FILE);
+        send_json(r->fd, 200, "{\"result\":\"OK\"}");
+        return;
+    }
+
+    send_json(r->fd, 404, "{\"error\":\"not found\"}");
+}
+
+/* ------------------------------------------------------------------ */
+/* connection handling                                                */
+/* ------------------------------------------------------------------ */
+
+static void *handle_conn(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    request_t req = { .fd = fd, .body = NULL };
+    char *buf = malloc(MAX_HEADER + 1);
+    if (!buf) { close(fd); return NULL; }
+    size_t total = 0;
+    ssize_t r;
+    /* read until end of headers */
+    while (total < MAX_HEADER) {
+        r = read(fd, buf + total, MAX_HEADER - total);
+        if (r <= 0) goto done;
+        total += (size_t)r;
+        buf[total] = 0;
+        if (strstr(buf, "\r\n\r\n")) break;
+    }
+    char *header_end = strstr(buf, "\r\n\r\n");
+    if (!header_end) goto done;
+    size_t header_len = (size_t)(header_end - buf) + 4;
+
+    /* terminate the header region so strtok_r never touches body bytes
+       (binary firmware uploads can contain \r\n sequences) */
+    *header_end = 0;
+
+    /* parse request line */
+    if (sscanf(buf, "%7s %511s", req.method, req.path) != 2) goto done;
+    /* strip query string */
+    char *q = strchr(req.path, '?');
+    if (q) *q = 0;
+
+    /* headers: authorization + content-length */
+    size_t content_length = 0;
+    char *saveptr;
+    char *line = strtok_r(buf, "\r\n", &saveptr);
+    bool first = true;
+    while (line) {
+        if (!first) {
+            if (!strncasecmp(line, "authorization: bearer ", 22)) {
+                snprintf(req.auth, sizeof(req.auth), "%s", line + 22);
+            } else if (!strncasecmp(line, "content-length:", 15)) {
+                content_length = (size_t)atol(line + 15);
+                if (content_length > MAX_BODY) content_length = MAX_BODY;
+            }
+        }
+        first = false;
+        line = strtok_r(NULL, "\r\n", &saveptr);
+    }
+
+    /* body: whatever is already in buf after the headers, then read the rest */
+    req.body = malloc(content_length + 1);
+    if (!req.body) goto done;
+    size_t have = total - header_len;
+    if (have > content_length) have = content_length;
+    memcpy(req.body, buf + header_len, have);
+    size_t blen = have;
+    while (blen < content_length) {
+        r = read(fd, req.body + blen, content_length - blen);
+        if (r <= 0) break;
+        blen += (size_t)r;
+    }
+    req.body[blen] = 0;
+    req.body_len = blen;
+
+    if (!strncmp(req.path, "/api/", 5)) {
+        route_api(&req);
+    } else if (!strcmp(req.method, "GET")) {
+        serve_static(fd, req.path);
+    } else {
+        send_response(fd, 404, "text/plain", "not found", 9);
+    }
+
+    free(req.body);
+done:
+    free(buf);
+    close(fd);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    int port = DEFAULT_PORT;
+    const char *env_port = getenv("PKWEB_PORT");
+    if (env_port) port = atoi(env_port);
+    const char *env_static = getenv("PKWEB_STATIC");
+    if (env_static) static_dir = env_static;
+    const char *env_flash = getenv("PKWEB_PKFLASH");
+    if (env_flash) pkflash_bin = env_flash;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--static") && i + 1 < argc) static_dir = argv[++i];
+        else if (!strcmp(argv[i], "--pkflash") && i + 1 < argc) pkflash_bin = argv[++i];
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN); /* children we do not explicitly reap */
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { perror("socket"); return 1; }
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        return 1;
+    }
+    if (listen(srv, 16) < 0) { perror("listen"); return 1; }
+    printf("pkweb listening on :%d (static=%s)\n", port, static_dir);
+
+    for (;;) {
+        int fd = accept(srv, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        pthread_t th;
+        if (pthread_create(&th, NULL, handle_conn, (void *)(intptr_t)fd) == 0) {
+            pthread_detach(th);
+        } else {
+            close(fd);
+        }
+    }
+    close(srv);
+    return 0;
+}

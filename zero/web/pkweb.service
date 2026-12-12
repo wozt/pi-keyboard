@@ -5,7 +5,7 @@ After=network.target pkdaemon.service
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/bin/python3 /home/wozt/pi-keyboard/zero/web/pkweb.py
+ExecStart=/usr/local/bin/pkweb
 Restart=always
 RestartSec=2
 
