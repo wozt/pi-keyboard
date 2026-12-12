@@ -92,9 +92,9 @@ static char uart_path_cfg[64] = "/dev/serial0";
 static char match_cfg[128] = "";
 static uint32_t baud_cfg = 2000000;
 static bool shortcut_enabled = true;
-static char sc_wired[64] = "ctrl+alt+1";
-static char sc_wireless[64] = "ctrl+alt+2";
-static char sc_both[64] = "ctrl+alt+3";
+static char sc_wired[64] = "pause+1";
+static char sc_wireless[64] = "pause+2";
+static char sc_both[64] = "pause+3";
 static char sc_cycle[64] = "";
 
 /* UART TX ring buffer, static memory only */
@@ -370,7 +370,11 @@ static void release_all(void) {
 /* ---------- shortcuts ---------- */
 
 /* parse "ctrl+alt+shift+1" into modmask + hid key */
-static bool parse_combo(const char *spec, uint8_t *mods, uint8_t *key) {
+static bool pause_held;
+
+#define PKD_MOD_PAUSE 0x100u
+
+static bool parse_combo(const char *spec, uint16_t *mods, uint8_t *key) {
     *mods = 0;
     *key = 0;
     char buf[64];
@@ -387,6 +391,7 @@ static bool parse_combo(const char *spec, uint8_t *mods, uint8_t *key) {
         else if (!strcmp(tok, "lalt")) *mods |= 0x04;
         else if (!strcmp(tok, "ralt")) *mods |= 0x40;
         else if (!strcmp(tok, "meta") || !strcmp(tok, "gui")) *mods |= 0x08 | 0x80;
+        else if (!strcmp(tok, "pause")) *mods |= PKD_MOD_PAUSE;
         else if (strlen(tok) == 1 && tok[0] >= 'a' && tok[0] <= 'z') *key = 0x04 + (uint8_t)(tok[0] - 'a');
         else if (strlen(tok) == 1 && tok[0] >= '1' && tok[0] <= '9') *key = 0x1e + (uint8_t)(tok[0] - '1');
         else if (!strcmp(tok, "0")) *key = 0x27;
@@ -397,7 +402,7 @@ static bool parse_combo(const char *spec, uint8_t *mods, uint8_t *key) {
 }
 
 struct combo {
-    uint8_t mods;
+    uint16_t mods;
     uint8_t key;
     bool valid;
 };
@@ -433,10 +438,22 @@ static void swallow_remove(uint8_t hid, uint8_t modbit) {
     }
 }
 
+/* digits are matched on both the top row and the keypad: users naturally
+ * use either, the intent is unambiguous */
+static bool combo_key_matches(uint8_t combo_key, uint8_t hid) {
+    if (combo_key == hid) return true;
+    if (combo_key >= 0x1e && combo_key <= 0x27) {
+        static const uint8_t kp[10] = {0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62};
+        if (hid == kp[combo_key - 0x1e]) return true;
+    }
+    return false;
+}
+
 static bool combo_matches(const struct combo *c, uint8_t hid_key) {
-    if (!c->valid || c->key != hid_key) return false;
+    if (!c->valid || !combo_key_matches(c->key, hid_key)) return false;
+    if ((c->mods & PKD_MOD_PAUSE) && !pause_held) return false;
     /* required modifier bits (treating left/right either) must all be down */
-    uint8_t need = c->mods;
+    uint8_t need = (uint8_t)(c->mods & 0xff);
     if ((need & 0x01) || (need & 0x10)) {
         if (!(mod_state & 0x11)) return false;
         need &= (uint8_t)~0x11;
@@ -562,6 +579,12 @@ static void emit_mouse_report(void) {
 }
 
 static void handle_key_event(uint16_t code, int32_t value) {
+    /* Pause/Break is the special modifier key replacing Fn: totally
+     * intercepted, never forwarded to any recipient */
+    if (code == KEY_PAUSE) {
+        pause_held = value != 0;
+        return;
+    }
     uint8_t hid = pk_linux_to_hid(code);
     uint8_t modbit = pk_linux_to_hid_modifier(code);
     uint16_t consumer = pk_linux_to_consumer(code);

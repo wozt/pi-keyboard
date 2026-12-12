@@ -140,3 +140,15 @@ inter-machines), sommés.
   fw max 20ms non investigué (probablement artefact similaire).
 - Instrumentation passive conservée dans STATUS (kernel_evdev percentiles,
   compteurs par device) - zero cout. ACK + polling stats désactivés.
+
+## Touche Pause modificateur spécial — VALIDÉ (12/12/2025)
+
+- KEY_PAUSE (119) totallement intercepté par le daemon, jamais forwardé.
+- Raccourcis par défaut : pause+1 = filaire, pause+2 = sans fil, pause+3 =
+  simultané. Configurables/persistants (config daemon + socket SET).
+- Les chiffres matchent la rangée du haut ET le pavé numérique.
+- Le combo supprime la touche trigger + modificateurs (aucune fuite),
+  release_all propre à la bascule.
+- Vérifié par evtest brut : l'Evision émet bien KEY_PAUSE (press/release/
+  repeat) contrairement à scroll lock.
+- Validé live : shortcuts=3, mode_switches=2, pas de fuite du trigger.
