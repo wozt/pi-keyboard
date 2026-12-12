@@ -16,6 +16,16 @@
  * le fichier de statut ne contient que des compteurs.
  */
 #include <gtk/gtk.h>
+#include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <unistd.h>
+
+static gboolean autostart_enabled(void);
+static void on_autostart_toggled(GtkToggleButton *tb, gpointer ud);
+static void tray_setup(GtkWidget *win);
+#ifdef HAVE_APPINDICATOR
+#include <libayatana-appindicator/app-indicator.h>
+#endif
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdio.h>
@@ -513,6 +523,11 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_label_set_xalign(GTK_LABEL(hint), 0);
     gtk_grid_attach(GTK_GRID(zgrid), hint, 0, zr++, 3, 1);
 
+    GtkWidget *cbauto = gtk_check_button_new_with_label("lancer le compagnon automatiquement à la connexion");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cbauto), autostart_enabled());
+    g_signal_connect(cbauto, "toggled", G_CALLBACK(on_autostart_toggled), NULL);
+    gtk_grid_attach(GTK_GRID(zgrid), cbauto, 0, zr++, 3, 1);
+
     GtkWidget *btdisc = gtk_button_new_with_label("Découvrir les zero");
     g_signal_connect(btdisc, "clicked", G_CALLBACK(do_discover), ui);
     gtk_grid_attach(GTK_GRID(zgrid), btdisc, 0, zr, 1, 1);
@@ -543,7 +558,7 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_box_pack_start(GTK_BOX(vbox), fr_id, FALSE, FALSE, 0);
     ui->lb_identity = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(ui->lb_identity), 0);
-    gtk_container_set_border_width(GTK_CONTAINER(ui->lb_identity), 6);
+    gtk_widget_set_margin_start(ui->lb_identity, 6); gtk_widget_set_margin_end(ui->lb_identity, 6);
     gtk_container_add(GTK_CONTAINER(fr_id), ui->lb_identity);
     {
         char mid[128] = "inconnu";
@@ -570,9 +585,76 @@ static void activate(GtkApplication *app, gpointer data) {
     conf_load(ui);
     g_timeout_add(1000, refresh, ui);
     refresh(ui);
+#ifdef HAVE_APPINDICATOR
+    tray_setup(win);
+#endif
     gtk_widget_show_all(win);
     (void)on_activate_pc;
 }
+
+
+/* ---------- démarrage automatique ---------- */
+#define AUTOSTART_NAME "pi-keyboard-companion.desktop"
+static char *autostart_path(void) {
+    return g_build_filename(g_get_user_config_dir(), "autostart", AUTOSTART_NAME, NULL);
+}
+static gboolean autostart_enabled(void) {
+    char *p = autostart_path();
+    gboolean r = g_file_test(p, G_FILE_TEST_EXISTS);
+    g_free(p);
+    return r;
+}
+static void autostart_set(gboolean on) {
+    char *p = autostart_path();
+    if (on) {
+        g_mkdir_with_parents(g_path_get_dirname(p), 0755);
+        char exe[1024] = {0};
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        const char *cmd = n > 0 ? exe : "pi-keyboard-companion";
+        char *content = g_strdup_printf(
+            "[Desktop Entry]\nType=Application\nName=pi-keyboard companion\n"
+            "Exec=%s\nX-GNOME-Autostart-enabled=true\n", cmd);
+        g_file_set_contents(p, content, -1, NULL);
+        g_free(content);
+    } else {
+        g_remove(p);
+    }
+    g_free(p);
+}
+static void on_autostart_toggled(GtkToggleButton *tb, gpointer ud) {
+    (void)ud;
+    autostart_set(gtk_toggle_button_get_active(tb));
+}
+
+/* ---------- zone de notification ---------- */
+#ifdef HAVE_APPINDICATOR
+static AppIndicator *g_indicator = NULL;
+static GtkWidget *g_mainwin = NULL;
+static void tray_show(GtkMenuItem *it, gpointer ud) {
+    (void)it; (void)ud;
+    gtk_window_present(GTK_WINDOW(g_mainwin));
+}
+static void tray_quit(GtkMenuItem *it, gpointer ud) {
+    (void)it; (void)ud;
+    gtk_main_quit();
+}
+static void tray_setup(GtkWidget *win) {
+    g_mainwin = win;
+    g_indicator = app_indicator_new("pi-keyboard-companion", "input-keyboard",
+                                    APP_INDICATOR_CATEGORY_HARDWARE);
+    app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_ACTIVE);
+    app_indicator_set_title(g_indicator, "pi-keyboard");
+    GtkWidget *menu = gtk_menu_new();
+    GtkWidget *mshow = gtk_menu_item_new_with_label("Afficher le compagnon");
+    g_signal_connect(mshow, "activate", G_CALLBACK(tray_show), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mshow);
+    GtkWidget *mquit = gtk_menu_item_new_with_label("Quitter");
+    g_signal_connect(mquit, "activate", G_CALLBACK(tray_quit), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mquit);
+    gtk_widget_show_all(menu);
+    app_indicator_set_menu(g_indicator, GTK_MENU(menu));
+}
+#endif
 
 int main(int argc, char **argv) {
     GtkApplication *app = gtk_application_new("dev.wozt.pi-keyboard-companion", G_APPLICATION_DEFAULT_FLAGS);
