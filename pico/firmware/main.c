@@ -300,6 +300,8 @@ static void handle_consumer_report(const pk_frame_t *frame) {
     consumer_active = pk_get_u16le(frame->payload) != 0;
 }
 
+static uint8_t keyboard_leds;
+
 static void handle_frame(void *context, const pk_frame_t *frame) {
     (void)context;
     rx_frames++;
@@ -318,6 +320,12 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             break;
         case PK_MSG_PING:
             pk_uart_send(PK_MSG_PONG, frame->sequence, frame->payload, frame->payload_len);
+            tx_frames++;
+            break;
+        case PK_MSG_HID_LED_QUERY:
+            /* answer with the last LED state the usb host pushed, so the
+             * daemon can restore physical keyboard leds at startup */
+            pk_uart_send(PK_MSG_HID_LED, frame->sequence, &keyboard_leds, 1);
             tx_frames++;
             break;
         case PK_MSG_GET_STATUS:
@@ -425,8 +433,6 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_t
     (void)reqlen;
     return 0;
 }
-
-static uint8_t keyboard_leds;
 
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize) {
     (void)report_id;

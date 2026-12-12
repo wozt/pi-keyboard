@@ -38,6 +38,7 @@ extern "C" {
 #define PK_MSG_BOOT_OK 0x11u
 #define PK_MSG_HID_LED 0x12u
 #define PK_MSG_HID_MOUSE 0x13u
+#define PK_MSG_HID_LED_QUERY 0x14u
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u

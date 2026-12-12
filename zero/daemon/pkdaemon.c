@@ -133,6 +133,7 @@ static int swallow_count;
 /* protocol state */
 static uint16_t sequence = 1;
 static pk_rx_parser_t parser;
+static bool wired_healthy = true;
 
 /* statistics (no key data, timing only) */
 static uint64_t stat_events;
@@ -152,6 +153,13 @@ static uint64_t stat_roundtrip_us_max;
 static uint64_t lat_ring[PKD_LAT_SAMPLES];
 static size_t lat_pos;
 static uint64_t stat_led_frames;
+/* last LED state received from the host (HID bit order: 0=num 1=caps
+ * 2=scroll). persisted so a daemon restart can restore the keyboard
+ * LEDs even though the host only emits LED output reports on change. */
+static uint8_t host_led_state;
+static bool host_led_known;
+static void led_state_restore(void);
+static void apply_leds_to_keyboards(uint8_t leds);
 static uint64_t stat_shortcuts;
 static uint64_t stat_mode_switches;
 static uint64_t started_us;
@@ -230,6 +238,7 @@ static bool txbuf_drain(void) {
                 return false;
             }
             stat_write_errors++;
+            wired_healthy = false;
             return false;
         }
         stat_uart_bytes += (uint64_t)wr;
@@ -308,13 +317,27 @@ static void release_key(uint8_t hid) {
 static bool wired_active(void) { return mode == MODE_WIRED || mode == MODE_BOTH; }
 static bool wireless_active(void) { return mode == MODE_WIRELESS || mode == MODE_BOTH; }
 
+/* wired link health for mode BOTH routing. usb is the priority path:
+ * a report goes wireless ONLY when the wired path is down. any valid
+ * frame from the Pico proves the link alive; uart write errors or a
+ * vanished device mark it dead. no periodic probing: failure detection
+ * is event-driven. */
+static void route_outputs(bool *use_wired, bool *use_wireless) {
+    /* health only matters in mode BOTH: in pure wired there is no
+     * alternative path, so frames are emitted regardless */
+    *use_wired = wired_active() && (mode != MODE_BOTH || wired_healthy);
+    *use_wireless = wireless_active() && (mode == MODE_WIRELESS || !*use_wired);
+}
+
 static void emit_keyboard_report(void) {
     uint8_t report[PKD_KBD_REPORT_LEN];
     rebuild_keyboard_report(report);
-    if (wired_active()) {
+    bool use_wired, use_wireless;
+    route_outputs(&use_wired, &use_wireless);
+    if (use_wired) {
         send_frame(PK_MSG_HID_REPORT, report, sizeof(report));
     }
-    if (wireless_active()) {
+    if (use_wireless) {
         udp_send_report(PKR_TYPE_KEYBOARD, report, sizeof(report));
     }
     stat_reports_sent++;
@@ -322,11 +345,13 @@ static void emit_keyboard_report(void) {
 
 static void emit_consumer_report(void) {
     uint8_t payload[2];
+    bool use_wired, use_wireless;
     pk_put_u16le(payload, consumer_state);
-    if (wired_active()) {
+    route_outputs(&use_wired, &use_wireless);
+    if (use_wired) {
         send_frame(PK_MSG_HID_CONSUMER, payload, sizeof(payload));
     }
-    if (wireless_active()) {
+    if (use_wireless) {
         udp_send_report(PKR_TYPE_CONSUMER, payload, sizeof(payload));
     }
     stat_reports_sent++;
@@ -577,10 +602,12 @@ static void emit_mouse_report(void) {
     mouse_dx -= (int)(int8_t)payload[1];
     mouse_dy -= (int)(int8_t)payload[2];
     mouse_wheel -= (int)(int8_t)payload[3];
-    if (wired_active()) {
+    bool use_wired, use_wireless;
+    route_outputs(&use_wired, &use_wireless);
+    if (use_wired) {
         send_frame(PK_MSG_HID_MOUSE, payload, sizeof(payload));
     }
-    if (wireless_active()) {
+    if (use_wireless) {
         udp_send_report(PKR_TYPE_MOUSE, payload, sizeof(payload));
     }
     stat_reports_sent++;
@@ -763,6 +790,7 @@ static void hotplug_add_device(int epfd, const char *devname) {
     if (epoll_ctl(epfd, EPOLL_CTL_ADD, inputs[slot].fd, &ev) == 0) {
         stat_hotplug_adds++;
         fprintf(stderr, "pkdaemon: hotplug grabbed %s (%s)\n", path, inputs[slot].name);
+        led_state_restore();
     } else {
         ioctl(inputs[slot].fd, EVIOCGRAB, 0);
         close(inputs[slot].fd);
@@ -817,7 +845,43 @@ static uint32_t fw_hid_latency_last_us;
 static uint32_t fw_hid_latency_max_us;
 static bool fw_stats_fresh;
 
+/* write the host LED state to every grabbed keyboard.
+ * HID bit order: 0=num 1=caps 2=scroll */
+static void apply_leds_to_keyboards(uint8_t leds) {
+    /* slots are sparse: input_count is a count of live devices, not an
+     * upper bound on slot indexes */
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd < 0) continue;
+        struct input_event ev = {0};
+        ev.type = EV_LED;
+        ev.code = LED_NUML;
+        ev.value = (leds >> 0) & 1;
+        if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { /* best effort */ }
+        ev.code = LED_CAPSL;
+        ev.value = (leds >> 1) & 1;
+        if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
+        ev.code = LED_SCROLLL;
+        ev.value = (leds >> 2) & 1;
+        if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
+        ev.type = EV_SYN;
+        ev.code = SYN_REPORT;
+        ev.value = 0;
+        if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
+    }
+}
+
+/* reapply the last persisted host LED state; used at startup and when a
+ * keyboard is hotplugged, because the host does not re-emit LED output
+ * reports unless the lock state changes. */
+static void led_state_restore(void) {
+    /* hotplug only: reapply the live host state known from LED frames.
+     * startup restoration is explicit: the daemon queries the Pico for
+     * the real host state (PK_MSG_HID_LED_QUERY) after baud negotiation */
+    if (host_led_known) apply_leds_to_keyboards(host_led_state);
+}
+
 static void on_frame(void *context, const pk_frame_t *frame) {
+    wired_healthy = true;
     (void)context;
     if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
@@ -831,26 +895,10 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         lat_ring[lat_pos++ % PKD_LAT_SAMPLES] = delta;
     } else if (frame->type == PK_MSG_HID_LED && frame->payload_len >= 1) {
         stat_led_frames++;
-        /* host-driven keyboard LEDs, forwarded by the Pico: apply them to
-         * the physical keyboards. HID bit order: 0=num 1=caps 2=scroll */
         uint8_t leds = frame->payload[0];
-        for (int i = 0; i < input_count; i++) {
-            struct input_event ev = {0};
-            ev.type = EV_LED;
-            ev.code = LED_NUML;
-            ev.value = (leds >> 0) & 1;
-            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { /* best effort */ }
-            ev.code = LED_CAPSL;
-            ev.value = (leds >> 1) & 1;
-            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
-            ev.code = LED_SCROLLL;
-            ev.value = (leds >> 2) & 1;
-            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
-            ev.type = EV_SYN;
-            ev.code = SYN_REPORT;
-            ev.value = 0;
-            if (write(inputs[i].fd, &ev, sizeof(ev)) < 0) { }
-        }
+        host_led_state = leds;
+        host_led_known = true;
+        apply_leds_to_keyboards(leds);
     }
 }
 
@@ -1269,6 +1317,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < PKD_MAX_INPUTS; i++) {
         if (inputs[i].fd >= 0) fprintf(stderr, "grabbed: %s\n", inputs[i].name);
     }
+    led_state_restore();
     if (input_count <= 0) {
         fprintf(stderr, "no keyboard yet; waiting for hotplug\n");
     }
@@ -1283,6 +1332,12 @@ int main(int argc, char **argv) {
             tcflush(uart_fd, TCIOFLUSH);
         }
     }
+    /* ask the Pico for the current host LED state (it stores every output
+     * report the usb host pushes). the answer arrives as a regular
+     * HID_LED frame and is applied to the physical keyboards, restoring
+     * caps/num/scroll correctly after a daemon restart. */
+    send_frame(PK_MSG_HID_LED_QUERY, NULL, 0);
+    txbuf_drain();
 
     epoll_fd = epoll_create1(0);
     if (epoll_fd < 0) {
