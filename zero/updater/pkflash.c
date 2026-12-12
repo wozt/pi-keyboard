@@ -76,7 +76,7 @@ static double now_s(void) {
 static int serial_config(int fd, int baud) {
     struct termios2 tio;
     if (ioctl(fd, TCGETS2, &tio) < 0) return -1;
-    tio.c_iflag = 0;
+    tio.c_iflag = IGNBRK | IGNPAR;
     tio.c_oflag = 0;
     tio.c_lflag = 0;
     tio.c_cflag = BOTHER | CS8 | CREAD | CLOCAL;
@@ -150,9 +150,13 @@ static void uart_pump(uart_t *u, double duration) {
     return -1; \
 } while (0)
 
-/* send a request and wait for a matching response; returns frame or NULL on timeout */
-static const pk_frame_t *uart_request(uart_t *u, uint8_t type, const uint8_t *payload, uint16_t len,
-                                      uint8_t response_type, double timeout, bool *nack) {
+/* send a request and wait for a matching response; returns frame or NULL on timeout.
+   the wire occasionally corrupts or drops bytes (framing noise, firmware busy
+   in a blocking TX), so each attempt is retried a few times with a small
+   settle delay; control messages are idempotent and update chunks are
+   offset-addressed, making retries safe everywhere */
+static const pk_frame_t *uart_request_once(uart_t *u, uint8_t type, const uint8_t *payload, uint16_t len,
+                                           uint8_t response_type, double timeout, bool *nack) {
     uint16_t seq = uart_send(u, type, payload, len);
     u->frame_count = 0;
     double end = now_s() + timeout;
@@ -166,9 +170,22 @@ static const pk_frame_t *uart_request(uart_t *u, uint8_t type, const uint8_t *pa
                 return NULL;
             }
             if (!response_type || f->type == response_type) {
+                usleep(30000);  /* let the link settle before the next transaction */
                 return f;
             }
         }
+    }
+    return NULL;
+}
+
+static const pk_frame_t *uart_request(uart_t *u, uint8_t type, const uint8_t *payload, uint16_t len,
+                                      uint8_t response_type, double timeout, bool *nack) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt) usleep(50000);
+        bool nk = false;
+        const pk_frame_t *f = uart_request_once(u, type, payload, len, response_type, timeout, &nk);
+        if (f) return f;
+        if (nk) { if (nack) *nack = true; return NULL; }  /* NACK is definitive, not noise */
     }
     return NULL;
 }
