@@ -337,14 +337,72 @@ static void find_expected_version(const uint8_t *data, size_t len, char out[32])
 /* update flow                                                        */
 /* ------------------------------------------------------------------ */
 
-static int enter_bootloader(uart_t *u, version_info_t *out) {
-    version_info_t v = get_version(u, true);
-    if (v.valid && v.role == 1) { *out = v; return 0; }
-    if (v.valid && v.role == 2) {
-        if (uart_ack(u, PK_MSG_ENTER_UPDATE, NULL, 0, 1.0) < 0)
-            fprintf(stderr, "warning: ENTER_UPDATE not acknowledged, retrying\n");
-        usleep(1000000);
+/* scan every valid baud rate until the device answers GET_VERSION.
+   Required because the baud is never persisted: application and bootloader
+   both boot at 115200, but pkdaemon negotiates a faster rate (2M) at startup.
+   After an interrupted flash the device sits in the bootloader at 115200;
+   after normal operation it may be at 2M. Returns 0 when the device answers,
+   with `u` reconfigured to the answering baud. */
+static int scan_device(uart_t *u, version_info_t *out) {
+    int start = u->baud;
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < sizeof(VALID_BAUDS) / sizeof(VALID_BAUDS[0]); i++) {
+            int baud = VALID_BAUDS[i];
+            if (pass == 0 && baud != start) continue; /* first pass: current baud only */
+            if (pass == 1 && baud == start) continue; /* then the others */
+            if (pass == 0 || uart_set_baud(u, baud) == 0) {
+                serial_flush(u->fd, TCIOFLUSH);
+                usleep(30000);
+                version_info_t v = get_version(u, true);
+                if (v.valid) {
+                    if (u->baud != baud) printf("device answers at %d baud\n", baud);
+                    *out = v;
+                    return 0;
+                }
+            }
+        }
     }
+    fprintf(stderr, "error: no answer at any baud rate\n");
+    return -1;
+}
+
+/* bring the application down to 115200 so the whole update flow runs at the
+   boot default: both application and bootloader reboot at 115200, so once we
+   are aligned there is no baud mismatch across the ENTER_UPDATE reboot. */
+static int align_baud_115200(uart_t *u, version_info_t *v) {
+    if (u->baud == 115200) return 0;
+    printf("application at %d baud; switching to 115200 for the update\n", u->baud);
+    uint8_t payload[4];
+    pk_put_u32le(payload, 115200u);
+    if (uart_ack(u, PK_MSG_SET_BAUD, payload, 4, 1.0) < 0) {
+        fprintf(stderr, "error: SET_BAUD 115200 not acknowledged\n");
+        return -1;
+    }
+    usleep(80000);
+    if (uart_set_baud(u, 115200) < 0) return -1;
+    serial_flush(u->fd, TCIFLUSH);
+    double deadline = now_s() + 3.0;
+    while (now_s() < deadline) {
+        version_info_t chk = get_version(u, true);
+        if (chk.valid) { *v = chk; return 0; }
+        usleep(100000);
+    }
+    fprintf(stderr, "error: no answer at 115200 after baud switch\n");
+    return -1;
+}
+
+static int enter_bootloader(uart_t *u, version_info_t *out) {
+    version_info_t v = {0};
+    if (scan_device(u, &v) < 0) return -1;
+    if (v.role == 1) { *out = v; return 0; }
+    if (v.role != 2) {
+        fprintf(stderr, "error: unexpected device role %d\n", v.role);
+        return -1;
+    }
+    if (align_baud_115200(u, &v) < 0) return -1;
+    if (uart_ack(u, PK_MSG_ENTER_UPDATE, NULL, 0, 1.0) < 0)
+        fprintf(stderr, "warning: ENTER_UPDATE not acknowledged, retrying\n");
+    usleep(1000000);
     double deadline = now_s() + 8.0;
     double last_enter = 0;
     while (now_s() < deadline) {
