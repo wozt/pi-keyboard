@@ -24,22 +24,50 @@
 | Page web « PC & Routage » | Implémentée, syntaxe JS validée |
 | Identités persistantes des PC | Basique (nom) — à renforcer |
 
-## 0004-C — Bluetooth HID Zero (commit `eb96c66`)
+## 0004-C — Bluetooth HID Zero — validé sur matériel réel (commits `eb96c66`+)
 
-| Élément | État |
+Tests réels sur PC Debian 13 (adaptateur USB TP-Link, BlueZ 5.82) :
+
+| Élément | Résultat |
 |---|---|
-| Service pkbt (profil HID classique composite NKRO+souris+consumer via BlueZ ProfileManager1) | Implémenté |
-| Enregistrement SDP (imbrication correcte des descripteurs) | Implémenté, validé |
-| Listeners L2CAP propres PSM 17/19 (BlueZ ne lie pas les PSM des profils externes) | Implémenté, validé sur banc |
-| Adaptateur Connectable permanent, fenêtres d'association temporisées | Implémenté |
-| Backend BT dans pkdaemon + isolation processus | Implémenté |
-| **Chemin de données HID end-to-end** (uinput → routage broadcast multi-PC → pkbt → L2CAP → hôte) | **Validé automatiquement sur banc** : 599 octets de rapports NKRO corrects reçus, production USB non perturbée |
-| Appairage hôte réel (Linux bluez côté PC) | **Bloqué banc** : découverte bluetoothctl intermittente sur le PC de test alors que hcitool/connexion L2CAP brute fonctionnent ; le chemin HID lui-même est prouvé. À reprendre avec un second adaptateur BT ou investigation bluez PC |
-| Pause+B (association) | Intégré daemon+API, BTPAIR fonctionnel ; combo clavier non testé sur banc matériel |
-| Pause+N (BT Pico) | Réservé, non implémenté — ne pas déclarer terminé |
-| LED reverse via BT | Câblé, non validé en conditions réelles |
-| Réception HIDP complète (SET_PROTOCOL etc. d'un vrai hôte) | Répondeur implémenté, non exercé avec un hôte réel |
+| Découverte depuis le PC | ✅ pi-keyboard visible en BR/EDR |
+| Appairage | ✅ Pairing successful, Bonded |
+| Enregistrement SDP | ✅ Human Interface Device 0x1124 publié, structure kvmd |
+| Connexion HID | ✅ canaux contrôle+interruption |
+| Périphériques input Linux | ✅ "pi-keyboard Keyboard" + "pi-keyboard Mouse" créés par l'hôte |
+| Événements clavier | ✅ 12/12 événements Shift reçus (injection uinput, broadcast multi-PC) |
+| Événements souris | ✅ 215 événements relatifs reçus |
+| Reconnexion après disconnect | ✅ quelques secondes de renégociation |
+| Pause+B | câblé (même machinerie que les raccourcis modes validés en production) ; combo spécifique non testé au clavier |
+| LED reverse | câblé, non validé en conditions réelles |
+| Descripteur HID | un octet nul terminal ajouté par la chaîne bluez — warning kernel "unknown main item tag" cosmétique, sans effet sur les événements |
 
+Correction méthodologique majeure : la prétendue « coexistence radio » était
+une erreur de test — la découverte bluez appartient au client et s'arrête
+dès que bluetoothctl quitte. Avec une session maintenue, la découverte est
+fiable à 100 %.
+
+Points de robustesse restant à traiter (documentés, non bloquants) :
+
+- filtrage des hôtes par bdaddr appairé sur les listeners L2CAP
+- connexions incomplètes (ctrl sans intr) à purger par timeout
+- re-enregistrement du profil si bluetoothd redémarre pendant que pkbt tourne
+
+## Interface web — déployée et vérifiée (correctif majeur)
+
+Cause de l'interface obsolète : les statiques installés dans
+`/usr/local/share/pi-keyboard/web` n'étaient pas rafraîchis lors des commits —
+le dépôt était à jour, l'installation non. Correctif : redéploiement complet,
+cache-busting `?v=`, vérification md5 du `/app.js` servi (identique au dépôt),
+validation visuelle navigateur des onglets Tableau de bord et PC & Routage
+avec données réelles (état Bluetooth live : hôte connecté `proven`).
+
+## Compagnon GTK — validé sur le PC
+
+Lancé en utilisateur normal (pas root) : statut pkrecv réel (service actif,
+paquets reçus, émetteur/génération v2 suivis, trous/réordonnés/obsolètes),
+contrôles service, accès interface web. Capture d'écran de validation dans
+l'historique de session.
 ## Sécurité BT — points de durcissement à prévoir
 
 - Les listeners L2CAP acceptent actuellement toute connexion pendant la
