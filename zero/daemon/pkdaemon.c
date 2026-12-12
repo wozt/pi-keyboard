@@ -115,6 +115,7 @@ static char sc_wired[64] = "pause+1";
 static char sc_wireless[64] = "pause+2";
 static char sc_both[64] = "pause+3";
 static char sc_cycle[64] = "pause+0";
+static char sc_btpair[64] = "pause+b";
 
 /* UART TX ring buffer, static memory only */
 static uint8_t txbuf[PKD_UART_TXBUF];
@@ -128,6 +129,14 @@ static struct pkrouter router;
 static int ep_udp_slot[PKRT_MAX_PCS][PKRT_MAX_EPS];
 static int pc_last_transport[PKRT_MAX_PCS];
 static int udp_target_count;
+
+/* client du service bluetooth hid (pkbt) — le backend bt-zero lui
+ * transmet les rapports; pkbt gère bluez/l2cap dans son propre processus
+ * pour l'isolation des pannes (le daemon clavier ne doit jamais dépendre
+ * de la pile bluetooth) */
+static int bt_fd = -1;
+static bool bt_host_connected;
+static uint64_t bt_last_connect_try_us;
 static uint16_t radio_seq_by_type[8] = {0};
 
 /* keyboard state: NKRO bitmap, bit i of byte b = HID usage b*8+i
@@ -432,6 +441,85 @@ static uint64_t route_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
+/* ---------- client bluetooth pkbt ---------- */
+
+static void bt_client_connect(void) {
+    if (bt_fd >= 0) return;
+    uint64_t now = now_us();
+    if (now - bt_last_connect_try_us < 3000000ull) return;
+    bt_last_connect_try_us = now;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return;
+    struct sockaddr_un un = {0};
+    un.sun_family = AF_UNIX;
+    snprintf(un.sun_path, sizeof(un.sun_path), "%s", "/run/pi-keyboard/pkbt.sock");
+    if (connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0) {
+        close(fd);
+        return;
+    }
+    bt_fd = fd;
+    if (epoll_fd >= 0) {
+        struct epoll_event ev = { .events = EPOLLIN, .data.u32 = 0x800 };
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, bt_fd, &ev);
+    }
+    /* demander l'état de connexion de l'hôte */
+    uint8_t q[2] = { 12, 0 };
+    send(bt_fd, q, 2, MSG_DONTWAIT);
+}
+
+static void bt_client_drop(void) {
+    if (bt_fd < 0) return;
+    if (epoll_fd >= 0) epoll_ctl(epoll_fd, EPOLL_CTL_DEL, bt_fd, NULL);
+    close(bt_fd);
+    bt_fd = -1;
+    bt_host_connected = false;
+}
+
+static void bt_client_io(void) {
+    uint8_t buf[64];
+    ssize_t n = recv(bt_fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        bt_client_drop();
+        return;
+    }
+    if (n < 0) return;
+    size_t off = 0;
+    while (off + 2 <= (size_t)n) {
+        uint8_t type = buf[off], len = buf[off + 1];
+        if (off + 2 + len > (size_t)n) break;
+        if (type == 20 && len == 1) {
+            /* led poussée par l'hôte bluetooth: même traitement que la
+             * led venant de l'hôte usb — source de vérité commune */
+            host_led_state = buf[off + 2];
+            host_led_known = true;
+            apply_leds_to_keyboards(host_led_state);
+            stat_led_frames++;
+        } else if (type == 21 && len == 1) {
+            bt_host_connected = buf[off + 2] != 0;
+        }
+        off += 2 + len;
+    }
+}
+
+static void bt_send_report(uint8_t type, const uint8_t *payload, size_t len) {
+    if (bt_fd < 0) return;
+    uint8_t msg[32];
+    if (len + 2 > sizeof(msg)) return;
+    msg[0] = type;
+    msg[1] = (uint8_t)len;
+    if (len) memcpy(msg + 2, payload, len);
+    if (send(bt_fd, msg, len + 2, MSG_DONTWAIT) < 0) bt_client_drop();
+}
+
+/* commande d'association bluetooth (raccourci pause+b / api) */
+static void bt_pairing_start(void) {
+    bt_client_connect();
+    if (bt_fd >= 0) {
+        uint8_t msg[2] = { 10, 0 };
+        send(bt_fd, msg, 2, MSG_DONTWAIT);
+    }
+}
+
 /* ---------- abstraction des backends de transport ----------
  *
  * chaque type de transport a un backend enregistré ici. le routeur
@@ -463,12 +551,25 @@ static int backend_udp_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_
     return 0;
 }
 
+static int backend_bt_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
+                            const uint8_t *payload, size_t len) {
+    (void)pc_index; (void)ep; (void)uart_msg;
+    /* mapping type udp -> type pkbt: kbd 1->1, consumer 2->2, mouse 4->3 */
+    uint8_t btype = 0;
+    if (udp_type == PKR_TYPE_KEYBOARD) btype = 1;
+    else if (udp_type == PKR_TYPE_CONSUMER) btype = 2;
+    else if (udp_type == PKR_TYPE_MOUSE) btype = 3;
+    else return 0;
+    bt_send_report(btype, payload, len);
+    return 0;
+}
+
 static const struct pk_backend pk_backends[] = {
     { -2,             "usb",      true,  backend_usb_emit },
     { PKRT_UDP_ZERO,  "udp-zero", true,  backend_udp_emit },
     { PKRT_UDP_PICO,  "udp-pico", false, NULL },  /* 0004-D */
     { PKRT_USBIP,     "usbip",    false, NULL },  /* 0004-F */
-    { PKRT_BT_ZERO,   "bt-zero",  false, NULL },  /* 0004-C */
+    { PKRT_BT_ZERO,   "bt-zero",  true,  backend_bt_emit },
     { PKRT_BT_PICO,   "bt-pico",  false, NULL },  /* 0004-E */
 };
 
@@ -502,8 +603,18 @@ static void backend_health_enforce(void) {
         struct pkrt_pc *pc = &router.pc[pi];
         for (int e = 0; e < pc->ep_count; e++) {
             const struct pk_backend *be = backend_for(pc->ep[e].type);
-            if (!be || !be->implemented)
+            if (!be || !be->implemented) {
                 pkrt_set_ep_health(pc, e, false, route_now_ms());
+                continue;
+            }
+            /* bluetooth: le transport n'existe que si l'hôte est réellement
+             * connecté au service pkbt — jamais « connecté » sur la seule
+             * base de la configuration */
+            if (pc->ep[e].type == PKRT_BT_ZERO) {
+                bool healthy = bt_fd >= 0 && bt_host_connected;
+                pkrt_set_ep_health(pc, e, healthy, route_now_ms());
+                if (healthy) pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
+            }
         }
     }
 }
@@ -765,16 +876,18 @@ static void fire_combo_action(const char *action) {
     else if (!strcmp(action, "mode-wireless")) switch_mode(MODE_WIRELESS, "shortcut");
     else if (!strcmp(action, "mode-both")) switch_mode(MODE_BOTH, "shortcut");
     else if (!strcmp(action, "mode-cycle")) switch_mode((enum pk_mode)((mode + 1) % 3), "shortcut");
+    else if (!strcmp(action, "bt-pair")) bt_pairing_start();
     stat_shortcuts++;
 }
 
-static struct combo c_wired, c_wireless, c_both, c_cycle;
+static struct combo c_wired, c_wireless, c_both, c_cycle, c_btpair;
 
 static void reload_combos(void) {
     c_wired.valid = parse_combo(sc_wired, &c_wired.mods, &c_wired.key);
     c_wireless.valid = parse_combo(sc_wireless, &c_wireless.mods, &c_wireless.key);
     c_both.valid = parse_combo(sc_both, &c_both.mods, &c_both.key);
     c_cycle.valid = sc_cycle[0] ? parse_combo(sc_cycle, &c_cycle.mods, &c_cycle.key) : false;
+    c_btpair.valid = sc_btpair[0] ? parse_combo(sc_btpair, &c_btpair.mods, &c_btpair.key) : false;
 }
 
 /* returns true when the event must NOT be forwarded */
@@ -794,6 +907,7 @@ static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t m
     else if (combo_matches(&c_wireless, hid)) action = "mode-wireless";
     else if (combo_matches(&c_both, hid)) action = "mode-both";
     else if (c_cycle.valid && combo_matches(&c_cycle, hid)) action = "mode-cycle";
+    else if (c_btpair.valid && combo_matches(&c_btpair, hid)) action = "bt-pair";
     if (!action) return false;
 
     /* a fired pause combo proves Pause is still physically held, even on
@@ -1324,6 +1438,16 @@ static void config_apply(const char *key, const char *val) {
                 }
             }
         }
+    } else if (!strcmp(key, "pcbt")) {
+        /* pcbt=<id>|<target> — target « any » = premier hôte appairé */
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *sep = strchr(buf, '|');
+        if (sep) {
+            *sep = 0;
+            struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+            if (pc) pkrt_ep_add(pc, PKRT_BT_ZERO, sep + 1);
+        }
     } else if (!strcmp(key, "pcusb")) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, val);
         if (pc) pc->usb_owner = 1;
@@ -1357,6 +1481,8 @@ static void config_apply(const char *key, const char *val) {
         snprintf(sc_both, sizeof(sc_both), "%s", val);
     } else if (!strcmp(key, "shortcut_cycle")) {
         snprintf(sc_cycle, sizeof(sc_cycle), "%s", val);
+    } else if (!strcmp(key, "shortcut_btpair")) {
+        snprintf(sc_btpair, sizeof(sc_btpair), "%s", val);
     } else if (!strcmp(key, "shortcuts_enabled")) {
         shortcut_enabled = !strcmp(val, "1") || !strcmp(val, "yes");
     }
@@ -1388,6 +1514,7 @@ static void config_save(void) {
     fprintf(f, "shortcut_wireless=%s\n", sc_wireless);
     fprintf(f, "shortcut_both=%s\n", sc_both);
     fprintf(f, "shortcut_cycle=%s\n", sc_cycle);
+    fprintf(f, "shortcut_btpair=%s\n", sc_btpair);
     fprintf(f, "routemode=%s\n", router.mode == PKRT_BROADCAST ? "broadcast" : "single");
     if (router.active_pc[0]) fprintf(f, "activepc=%s\n", router.active_pc);
     fprintf(f, "settle_ms=%u\n", router.settle_ms);
@@ -1396,9 +1523,13 @@ static void config_save(void) {
         fprintf(f, "pc=%s|%s\n", pc->id, pc->name);
         if (pc->usb_owner) fprintf(f, "pcusb=%s\n", pc->id);
         fprintf(f, "pcbroadcast=%s|%d\n", pc->id, pc->broadcast ? 1 : 0);
-        for (int e = 0; e < pc->ep_count; e++)
-            if (pc->ep[e].enabled)
+        for (int e = 0; e < pc->ep_count; e++) {
+            if (!pc->ep[e].enabled) continue;
+            if (pc->ep[e].type == PKRT_UDP_ZERO || pc->ep[e].type == PKRT_UDP_PICO)
                 fprintf(f, "pcudp=%s|%s|%d\n", pc->id, pc->ep[e].target, pc->ep[e].sub_prio);
+            else if (pc->ep[e].type == PKRT_BT_ZERO)
+                fprintf(f, "pcbt=%s|%s\n", pc->id, pc->ep[e].target);
+        }
     }
     fprintf(f, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
     fclose(f);
@@ -1644,6 +1775,20 @@ static void control_handle_command(int fd, char *line) {
         router_attach_udp(pc, sep + 1);
         config_save();
         control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCBTADD ", 8)) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *sep = strchr(buf, '|');
+        if (!sep) { control_reply(fd, "ERR syntax\n"); return; }
+        *sep = 0;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        pkrt_ep_add(pc, PKRT_BT_ZERO, sep + 1);
+        config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "BTPAIR", 6)) {
+        bt_pairing_start();
+        control_reply(fd, bt_fd >= 0 ? "OK\n" : "ERR pkbt offline\n");
     } else if (!strncmp(line, "PCUSB ", 6)) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
@@ -1970,6 +2115,10 @@ int main(int argc, char **argv) {
                 discovery_pump();
                 continue;
             }
+            if (tag == 0x800) {
+                bt_client_io();
+                continue;
+            }
             int idx = (int)(tag & 0xff);
             if (idx >= PKD_MAX_INPUTS || inputs[idx].fd < 0) continue;
             struct input_event iev[32];
@@ -2014,6 +2163,7 @@ int main(int argc, char **argv) {
         heartbeat_pump();
         udp_health_evaluate();
         backend_health_enforce();
+        bt_client_connect();   /* no-op si connecté ou tentative récente */
         /* keyboards that never emit the Pause release event would otherwise
          * leave the modifier latched forever: expire it after 2s of silence.
          * Repeat events keep it alive while genuinely held on sane hardware. */

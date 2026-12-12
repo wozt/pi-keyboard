@@ -1,0 +1,604 @@
+/* pkbt — service Bluetooth HID du Zero (0004-C).
+ *
+ * périphérique HID classique (BR/EDR) composite clavier NKRO + souris +
+ * consumer, enregistré auprès de BlueZ par son api officielle D-Bus :
+ * - enregistrement SDP via org.bluez.ProfileManager1 (annonce/découverte)
+ * - sockets L2CAP propres sur psm 17 (contrôle) et 19 (interruption) :
+ *   bluez ne lie pas les psm pour les profils externes, l'acceptation
+ *   est donc faite directement ici
+ * - org.bluez.Agent1 NoInputNoOutput : appairage automatique, limité à
+ *   la fenêtre d'association commandée
+ *
+ * plan de contrôle avec pkdaemon via /run/pi-keyboard/pkbt.sock :
+ *   trames [type:1][len:1][payload]
+ *   daemon -> pkbt : KBD=1(17o) CONSUMER=2(2o) MOUSE=3(4o)
+ *                    PAIR_ON=10 PAIR_OFF=11 STATUS=12
+ *   pkbt -> daemon : LED=20(1o) HOSTSTATE=21(1o: 0/1)
+ *
+ * aucune donnée de frappe n'est journalisée — compteurs uniquement.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <gio/gio.h>
+#include <gio/gunixfdlist.h>
+#include <bluetooth/bluetooth.h>
+#include <bluetooth/l2cap.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#define PKBT_SOCK "/run/pi-keyboard/pkbt.sock"
+#define HID_UUID "00001124-0000-1000-8000-00805f9b34fb"
+#define PAIR_WINDOW_MS 60000
+
+/* ---------- descripteur de rapport HID composite ----------
+ * id 1: clavier nkro (1o mods + 16o bitmap) + sortie leds (5 bits)
+ * id 2: consumer control (usage 16 bits)
+ * id 3: souris relative (5 boutons, x/y/roulette 8 bits signés) */
+static const uint8_t report_desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,
+    0x85, 0x01,
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,
+    0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x19, 0x00, 0x29, 0x7f,
+    0x75, 0x01, 0x95, 0x80, 0x81, 0x02,
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05,
+    0x75, 0x01, 0x95, 0x05, 0x91, 0x02,
+    0x75, 0x03, 0x95, 0x01, 0x91, 0x01,
+    0xc0,
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
+    0x85, 0x02,
+    0x15, 0x00, 0x26, 0xff, 0x03,
+    0x19, 0x00, 0x2a, 0xff, 0x03,
+    0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
+    0xc0,
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
+    0x85, 0x03,
+    0x09, 0x01, 0xa1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+    0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x05, 0x81, 0x02,
+    0x75, 0x03, 0x95, 0x01, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
+    0x15, 0x81, 0x25, 0x7f,
+    0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+    0xc0,
+    0xc0
+};
+
+/* ---------- état ---------- */
+static GDBusConnection *bus;
+static GMainLoop *loop;
+static int ctrl_fd = -1, intr_fd = -1;
+static int daemon_fd = -1, listen_fd = -1;
+static gboolean host_connected;
+static gboolean pairing_mode;
+static guint pair_timer;
+static uint64_t stat_sent, stat_dropped, stat_led, stat_pairings;
+
+enum { MSG_LED = 20, MSG_HOSTSTATE = 21 };
+
+/* état hid courant — dernière copie des rapports du daemon */
+static uint8_t cur_kbd[17];
+static uint8_t cur_consumer[2];
+static uint8_t cur_mouse[4];
+
+/* ---------- messages vers le daemon ---------- */
+static void to_daemon(uint8_t type, uint8_t val) {
+    if (daemon_fd < 0) return;
+    uint8_t m[3] = { type, 1, val };
+    send(daemon_fd, m, 3, MSG_DONTWAIT);
+}
+
+/* ---------- hidp ---------- */
+#define HIDP_HANDSHAKE    0x0
+#define HIDP_HID_CONTROL  0x1
+#define HIDP_GET_REPORT   0x4
+#define HIDP_SET_REPORT   0x5
+#define HIDP_GET_PROTOCOL 0x6
+#define HIDP_SET_PROTOCOL 0x7
+#define HIDP_DATA         0xa
+#define HIDP_DT_INPUT     0x1
+#define HIDP_DT_OUTPUT    0x2
+#define HIDP_DT_OTHER     0x3
+
+static void hs_reply(uint8_t result) {
+    uint8_t msg = (uint8_t)((HIDP_HANDSHAKE << 4) | result);
+    send(ctrl_fd, &msg, 1, MSG_DONTWAIT);
+}
+
+
+static void watch_fd(int fd, int what);
+
+/* ---------- listeners l2cap (psm 17 contrôle / 19 interruption) ----------
+ * bluez ne crée pas de listeners pour les profils externes : on accepte
+ * nous-mêmes. un seul hôte à la fois — une nouvelle connexion sur un canal
+ * déjà établi remplace l'ancienne (reconnexion). */
+static int l2cap_listen(int psm) {
+    int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, BTPROTO_L2CAP);
+    if (fd < 0) return -1;
+    struct sockaddr_l2 addr = {0};
+    addr.l2_family = AF_BLUETOOTH;
+    addr.l2_psm = htobs(psm);
+    bacpy(&addr.l2_bdaddr, BDADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static gboolean l2cap_accept(GIOChannel *ch, GIOCondition cond, gpointer data) {
+    (void)cond;
+    int what = GPOINTER_TO_INT(data);
+    int lfd = g_io_channel_unix_get_fd(ch);
+    int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) return G_SOURCE_CONTINUE;
+    if (what == 0) {
+        if (ctrl_fd >= 0) close(ctrl_fd);
+        ctrl_fd = fd;
+        host_connected = TRUE;
+        fprintf(stderr, "pkbt: controle connecte\n");
+        watch_fd(fd, 0);
+        to_daemon(MSG_HOSTSTATE, 1);
+    } else {
+        if (intr_fd >= 0) close(intr_fd);
+        intr_fd = fd;
+        fprintf(stderr, "pkbt: interruption connectee\n");
+        watch_fd(fd, 1);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void host_drop(void) {
+    if (ctrl_fd >= 0) close(ctrl_fd);
+    if (intr_fd >= 0) close(intr_fd);
+    ctrl_fd = intr_fd = -1;
+    host_connected = FALSE;
+    to_daemon(MSG_HOSTSTATE, 0);
+}
+
+static void ctrl_io(void) {
+    uint8_t buf[64];
+    ssize_t n = recv(ctrl_fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n == 0) { host_drop(); return; }
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) host_drop();
+        return;
+    }
+    uint8_t type = buf[0] >> 4, param = buf[0] & 0xf;
+    switch (type) {
+        case HIDP_GET_PROTOCOL:
+            hs_reply(0x0);
+            {
+                /* report protocol mode = 1 */
+                uint8_t dm[2] = { (uint8_t)((HIDP_DATA << 4) | HIDP_DT_OTHER), 0x01 };
+                send(ctrl_fd, dm, 2, MSG_DONTWAIT);
+            }
+            break;
+        case HIDP_SET_PROTOCOL:
+            hs_reply(0x0);
+            break;
+        case HIDP_GET_REPORT:
+            if (param == HIDP_DT_INPUT && n >= 2) {
+                uint8_t out[24];
+                size_t len = 0;
+                out[0] = (uint8_t)((HIDP_DATA << 4) | HIDP_DT_INPUT);
+                if (buf[1] == 1) {
+                    out[1] = 1;
+                    memcpy(out + 2, cur_kbd, 17);
+                    len = 19;
+                } else if (buf[1] == 3) {
+                    out[1] = 3;
+                    memcpy(out + 2, cur_mouse, 4);
+                    len = 6;
+                }
+                if (len) {
+                    send(ctrl_fd, out, len, MSG_DONTWAIT);
+                    break;
+                }
+            }
+            hs_reply(0x3); /* unsupported report */
+            break;
+        case HIDP_SET_REPORT:
+            hs_reply(0x0);
+            /* set_report output peut porter les leds: [hdr][id][leds] */
+            if (param == HIDP_DT_OUTPUT && n >= 3 && buf[1] == 1) {
+                stat_led++;
+                to_daemon(MSG_LED, buf[2]);
+            }
+            break;
+        case HIDP_HID_CONTROL:
+            if (param == 0x5) host_drop(); /* virtual cable unplug */
+            break;
+        default:
+            hs_reply(0x4); /* err invalid parameter */
+            break;
+    }
+}
+
+static void intr_io(void) {
+    uint8_t buf[64];
+    ssize_t n = recv(intr_fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n == 0) { host_drop(); return; }
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) host_drop();
+        return;
+    }
+    if (n < 3) return;
+    uint8_t type = buf[0] >> 4, dt = buf[0] & 0xf;
+    if (type == HIDP_DATA && dt == HIDP_DT_OUTPUT && buf[1] == 1) {
+        stat_led++;
+        to_daemon(MSG_LED, buf[2]);
+    }
+}
+
+/* ---------- émission hid ---------- */
+static void hid_send(int report_id, const uint8_t *payload, size_t len) {
+    if (intr_fd < 0 || !host_connected) {
+        stat_dropped++;
+        return;
+    }
+    uint8_t out[32];
+    if (len + 2 > sizeof(out)) return;
+    out[0] = (uint8_t)((HIDP_DATA << 4) | HIDP_DT_INPUT);
+    out[1] = (uint8_t)report_id;
+    memcpy(out + 2, payload, len);
+    if (send(intr_fd, out, len + 2, MSG_DONTWAIT) < 0) stat_dropped++;
+    else stat_sent++;
+}
+
+/* ---------- adapter ---------- */
+static void adapter_set(const char *prop, gboolean val) {
+    GError *err = NULL;
+    g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez/hci0",
+        "org.freedesktop.DBus.Properties", "Set",
+        g_variant_new("(ssv)", "org.bluez.Adapter1", prop, g_variant_new_boolean(val)),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &err);
+    if (err) {
+        fprintf(stderr, "pkbt: adapter %s: %s\n", prop, err->message);
+        g_error_free(err);
+    }
+}
+
+static gboolean pairing_expire(gpointer data) {
+    (void)data;
+    pairing_mode = FALSE;
+    adapter_set("Discoverable", FALSE);
+    adapter_set("Pairable", FALSE);
+    fprintf(stderr, "pkbt: fenetre d'association fermee\n");
+    pair_timer = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static void adapter_connectable(void) {
+    adapter_set("Connectable", TRUE);
+}
+
+static void pairing_start(void) {
+    pairing_mode = TRUE;
+    adapter_set("Discoverable", TRUE);
+    adapter_set("Pairable", TRUE);
+    if (pair_timer) g_source_remove(pair_timer);
+    pair_timer = g_timeout_add(PAIR_WINDOW_MS, pairing_expire, NULL);
+    fprintf(stderr, "pkbt: fenetre d'association ouverte (%ds)\n", PAIR_WINDOW_MS / 1000);
+}
+
+static void pairing_stop(void) {
+    if (pair_timer) { g_source_remove(pair_timer); pair_timer = 0; }
+    pairing_mode = FALSE;
+    adapter_set("Discoverable", FALSE);
+    adapter_set("Pairable", FALSE);
+}
+
+/* ---------- socket daemon ---------- */
+static void daemon_io(void) {
+    uint8_t buf[128];
+    ssize_t n = recv(daemon_fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n == 0) {
+        close(daemon_fd);
+        daemon_fd = -1;
+        return;
+    }
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            close(daemon_fd);
+            daemon_fd = -1;
+        }
+        return;
+    }
+    size_t off = 0;
+    while (off + 2 <= (size_t)n) {
+        uint8_t type = buf[off], len = buf[off + 1];
+        if (off + 2 + len > (size_t)n) break;
+        const uint8_t *pl = buf + off + 2;
+        switch (type) {
+            case 1: if (len == 17) { memcpy(cur_kbd, pl, 17); hid_send(1, pl, 17); } break;
+            case 2: if (len == 2) { memcpy(cur_consumer, pl, 2); hid_send(2, pl, 2); } break;
+            case 3: if (len == 4) { memcpy(cur_mouse, pl, 4); hid_send(3, pl, 4); } break;
+            case 10: pairing_start(); break;
+            case 11: pairing_stop(); break;
+            case 12: to_daemon(MSG_HOSTSTATE, host_connected ? 1 : 0); break;
+        }
+        off += 2 + len;
+    }
+}
+
+static gboolean io_watch(GIOChannel *ch, GIOCondition cond, gpointer data) {
+    (void)ch;
+    int what = GPOINTER_TO_INT(data);
+    if (cond & (G_IO_HUP | G_IO_ERR)) {
+        if (what == 2) { close(daemon_fd); daemon_fd = -1; return G_SOURCE_REMOVE; }
+        host_drop();
+        return G_SOURCE_REMOVE;
+    }
+    if (what == 0) ctrl_io();
+    else if (what == 1) intr_io();
+    else daemon_io();
+    if ((what == 0 && ctrl_fd < 0) || (what == 1 && intr_fd < 0) ||
+        (what == 2 && daemon_fd < 0))
+        return G_SOURCE_REMOVE;
+    return G_SOURCE_CONTINUE;
+}
+
+static void watch_fd(int fd, int what) {
+    GIOChannel *ch = g_io_channel_unix_new(fd);
+    g_io_add_watch(ch, G_IO_IN | G_IO_HUP | G_IO_ERR, io_watch, GINT_TO_POINTER(what));
+    g_io_channel_unref(ch);
+}
+
+static gboolean listen_accept(GIOChannel *ch, GIOCondition cond, gpointer data) {
+    (void)ch; (void)cond; (void)data;
+    int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK);
+    if (fd < 0) return G_SOURCE_CONTINUE;
+    if (daemon_fd >= 0) close(daemon_fd);
+    daemon_fd = fd;
+    fprintf(stderr, "pkbt: daemon connecte\n");
+    watch_fd(fd, 2);
+    to_daemon(MSG_HOSTSTATE, host_connected ? 1 : 0);
+    return G_SOURCE_CONTINUE;
+}
+
+/* ---------- agent1 ninonputnooutput ---------- */
+static const gchar agent_xml[] =
+    "<node><interface name='org.bluez.Agent1'>"
+    "<method name='Release'/>"
+    "<method name='RequestPinCode'><arg type='o' direction='in'/><arg type='s' direction='out'/></method>"
+    "<method name='DisplayPinCode'><arg type='o' direction='in'/><arg type='s' direction='in'/></method>"
+    "<method name='RequestPasskey'><arg type='o' direction='in'/><arg type='u' direction='out'/></method>"
+    "<method name='DisplayPasskey'><arg type='o' direction='in'/><arg type='u' direction='in'/><arg type='q' direction='in'/></method>"
+    "<method name='RequestConfirmation'><arg type='o' direction='in'/><arg type='u' direction='in'/></method>"
+    "<method name='RequestAuthorization'><arg type='o' direction='in'/></method>"
+    "<method name='AuthorizeService'><arg type='o' direction='in'/><arg type='s' direction='in'/></method>"
+    "<method name='Cancel'/>"
+    "</interface></node>";
+
+static void agent_call(GDBusConnection *conn, const gchar *sender, const gchar *path,
+                       const gchar *iface, const gchar *method, GVariant *params,
+                       GDBusMethodInvocation *inv, gpointer data) {
+    (void)conn; (void)sender; (void)path; (void)iface; (void)params; (void)data;
+    if (!strcmp(method, "RequestPinCode"))
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(s)", "0000"));
+    else if (!strcmp(method, "RequestPasskey"))
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(u)", 0));
+    else {
+        if (!strcmp(method, "AuthorizeService") || !strcmp(method, "RequestConfirmation"))
+            stat_pairings++;
+        g_dbus_method_invocation_return_value(inv, NULL);
+    }
+}
+
+/* ---------- profile1 ---------- */
+static const gchar profile_xml[] =
+    "<node><interface name='org.bluez.Profile1'>"
+    "<method name='Release'/>"
+    "<method name='NewConnection'>"
+    "<arg type='o' direction='in'/><arg type='h' direction='in'/><arg type='a{sv}' direction='in'/>"
+    "</method>"
+    "<method name='RequestDisconnection'><arg type='o' direction='in'/></method>"
+    "</interface></node>";
+
+static void profile_call(GDBusConnection *conn, const gchar *sender, const gchar *path,
+                         const gchar *iface, const gchar *method, GVariant *params,
+                         GDBusMethodInvocation *inv, gpointer data) {
+    (void)conn; (void)sender; (void)path; (void)iface; (void)data;
+    if (!strcmp(method, "NewConnection")) {
+        GVariant *v1 = g_variant_get_child_value(params, 1);
+        gint32 fdidx = (gint32)g_variant_get_handle(v1);
+        g_variant_unref(v1);
+        GDBusMessage *msg = g_dbus_method_invocation_get_message(inv);
+        GUnixFDList *fdlist = g_dbus_message_get_unix_fd_list(msg);
+        int fd = -1;
+        if (fdlist) {
+            GError *err = NULL;
+            fd = g_unix_fd_list_get(fdlist, fdidx, &err);
+            if (err) g_error_free(err);
+        }
+        if (fd < 0) {
+            g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR,
+                G_DBUS_ERROR_INVALID_ARGS, "fd manquant");
+            return;
+        }
+        int flags = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        /* le canal de contrôle (psm 17) arrive en premier, l'interruption
+         * (psm 19) ensuite — ordre imposé par le profil hid */
+        if (ctrl_fd < 0) {
+            ctrl_fd = fd;
+            host_connected = TRUE;
+            fprintf(stderr, "pkbt: controle connecte\n");
+            watch_fd(fd, 0);
+            to_daemon(MSG_HOSTSTATE, 1);
+        } else if (intr_fd < 0) {
+            intr_fd = fd;
+            fprintf(stderr, "pkbt: interruption connectee\n");
+            watch_fd(fd, 1);
+        } else {
+            close(fd);
+        }
+        g_dbus_method_invocation_return_value(inv, NULL);
+    } else if (!strcmp(method, "RequestDisconnection")) {
+        host_drop();
+        g_dbus_method_invocation_return_value(inv, NULL);
+    } else {
+        g_dbus_method_invocation_return_value(inv, NULL);
+    }
+}
+
+/* ---------- enregistrement ---------- */
+static char *build_sdp_xml(void) {
+    static char hex[sizeof(report_desc) * 2 + 1];
+    for (size_t i = 0; i < sizeof(report_desc); i++)
+        snprintf(hex + i * 2, 3, "%02x", report_desc[i]);
+    return g_strdup_printf(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<record>"
+        "<attribute id=\"0x0001\"><sequence><uuid value=\"0x1124\"/></sequence></attribute>"
+        "<attribute id=\"0x0004\"><sequence>"
+        "<sequence><uuid value=\"0x0100\"/><uint16 value=\"0x0011\"/></sequence>"
+        "<sequence><uuid value=\"0x0011\"/></sequence></sequence></attribute>"
+        "<attribute id=\"0x0005\"><sequence><uuid value=\"0x1002\"/></sequence></attribute>"
+        "<attribute id=\"0x0006\"><sequence>"
+        "<uint16 value=\"0x656e\"/><uint16 value=\"0x006a\"/><uint16 value=\"0x0100\"/>"
+        "</sequence></attribute>"
+        "<attribute id=\"0x0009\"><sequence><uuid value=\"0x1124\"/></sequence></attribute>"
+        "<attribute id=\"0x000d\"><sequence><sequence>"
+        "<sequence><uuid value=\"0x0100\"/><uint16 value=\"0x0013\"/></sequence>"
+        "<sequence><uuid value=\"0x0011\"/></sequence>"
+        "</sequence></sequence></attribute>"
+        "<attribute id=\"0x0100\"><text value=\"pi-keyboard\"/></attribute>"
+        "<attribute id=\"0x0101\"><text value=\"composite keyboard mouse\"/></attribute>"
+        "<attribute id=\"0x0200\"><uint16 value=\"0x0100\"/></attribute>"
+        "<attribute id=\"0x0201\"><uint16 value=\"0x0111\"/></attribute>"
+        "<attribute id=\"0x0202\"><uint8 value=\"0xc0\"/></attribute>"
+        "<attribute id=\"0x0203\"><uint8 value=\"0x21\"/></attribute>"
+        "<attribute id=\"0x0204\"><boolean value=\"true\"/></attribute>"
+        "<attribute id=\"0x0205\"><boolean value=\"true\"/></attribute>"
+        "<attribute id=\"0x0206\"><sequence><sequence>"
+        "<uint16 value=\"0x0409\"/><uint16 value=\"0x0100\"/>"
+        "</sequence></sequence></attribute>"
+        "<attribute id=\"0x0207\"><sequence><sequence>"
+        "<uint16 value=\"0x0004\"/><uint16 value=\"0x0100\"/>"
+        "</sequence></sequence></attribute>"
+        "<attribute id=\"0x0209\"><boolean value=\"true\"/></attribute>"
+        "<attribute id=\"0x020a\"><boolean value=\"true\"/></attribute>"
+        "<attribute id=\"0x020b\"><uint16 value=\"0x0100\"/></attribute>"
+        "<attribute id=\"0x020c\"><uint16 value=\"0x0c80\"/></attribute>"
+        "<attribute id=\"0x020d\"><boolean value=\"false\"/></attribute>"
+        "<attribute id=\"0x020e\"><boolean value=\"false\"/></attribute>"
+        "<attribute id=\"0x020f\"><uint16 value=\"0x0000\"/></attribute>"
+        "<attribute id=\"0x0210\"><sequence><text value=\"%s\"/></sequence></attribute>"
+        "</record>", hex);
+}
+
+int main(void) {
+    GError *err = NULL;
+    bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
+    if (!bus) {
+        fprintf(stderr, "pkbt: system bus: %s\n", err->message);
+        return 1;
+    }
+
+    /* adaptateur alimenté, non visible par défaut */
+    adapter_set("Powered", TRUE);
+    adapter_set("Discoverable", FALSE);
+    adapter_set("Pairable", FALSE);
+    /* classe d'appareil clavier — cosmétique mais aide les hôtes */
+    if (system("hciconfig hci0 class 0x002540 >/dev/null 2>&1")) { /* best effort */ }
+
+    /* agent d'appairage */
+    static GDBusNodeInfo *agent_info = NULL;
+    static const GDBusInterfaceVTable agent_vtable = { agent_call, NULL, NULL };
+    agent_info = g_dbus_node_info_new_for_xml(agent_xml, NULL);
+    guint reg = g_dbus_connection_register_object(bus, "/org/pikeyboard/agent",
+        agent_info->interfaces[0], &agent_vtable, NULL, NULL, &err);
+    if (!reg) {
+        fprintf(stderr, "pkbt: agent object: %s\n", err->message);
+        return 1;
+    }
+    err = NULL;
+    g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez",
+        "org.bluez.AgentManager1", "RegisterAgent",
+        g_variant_new("(os)", "/org/pikeyboard/agent", "NoInputNoOutput"),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
+    if (err) {
+        fprintf(stderr, "pkbt: register agent: %s\n", err->message);
+        g_error_free(err);
+        err = NULL;
+    }
+    g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez",
+        "org.bluez.AgentManager1", "RequestDefaultAgent",
+        g_variant_new("(o)", "/org/pikeyboard/agent"),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
+    if (err) { g_error_free(err); err = NULL; }
+
+    /* profil hid */
+    static const GDBusInterfaceVTable profile_vtable = { profile_call, NULL, NULL };
+    GDBusNodeInfo *profile_info = g_dbus_node_info_new_for_xml(profile_xml, NULL);
+    reg = g_dbus_connection_register_object(bus, "/org/pikeyboard/profile",
+        profile_info->interfaces[0], &profile_vtable, NULL, NULL, &err);
+    if (!reg) {
+        fprintf(stderr, "pkbt: profile object: %s\n", err->message);
+        return 1;
+    }
+    char *xml = build_sdp_xml();
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&opts, "{sv}", "ServiceRecord", g_variant_new_string(xml));
+    g_variant_builder_add(&opts, "{sv}", "RequireAuthentication", g_variant_new_boolean(TRUE));
+    g_variant_builder_add(&opts, "{sv}", "RequireAuthorization", g_variant_new_boolean(FALSE));
+    err = NULL;
+    GVariant *res = g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez",
+        "org.bluez.ProfileManager1", "RegisterProfile",
+        g_variant_new("(osa{sv})", "/org/pikeyboard/profile", HID_UUID, &opts),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+    if (err) {
+        fprintf(stderr, "pkbt: register profile: %s\n", err->message);
+        return 1;
+    }
+    if (res) g_variant_unref(res);
+    fprintf(stderr, "pkbt: profil hid enregistre\n");
+
+    /* socket daemon */
+    mkdir("/run/pi-keyboard", 0755);
+    listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_un un = {0};
+    un.sun_family = AF_UNIX;
+    unlink(PKBT_SOCK);
+    snprintf(un.sun_path, sizeof(un.sun_path), "%s", PKBT_SOCK);
+    if (bind(listen_fd, (struct sockaddr *)&un, sizeof(un)) < 0 ||
+        listen(listen_fd, 1) < 0) {
+        fprintf(stderr, "pkbt: sock: %s\n", strerror(errno));
+        return 1;
+    }
+    /* listeners l2cap propres */
+    int l2c_ctrl = l2cap_listen(17), l2c_intr = l2cap_listen(19);
+    if (l2c_ctrl < 0 || l2c_intr < 0) {
+        fprintf(stderr, "pkbt: l2cap listen: %s\n", strerror(errno));
+        return 1;
+    }
+    GIOChannel *cch = g_io_channel_unix_new(l2c_ctrl);
+    g_io_add_watch(cch, G_IO_IN, l2cap_accept, GINT_TO_POINTER(0));
+    g_io_channel_unref(cch);
+    GIOChannel *ich = g_io_channel_unix_new(l2c_intr);
+    g_io_add_watch(ich, G_IO_IN, l2cap_accept, GINT_TO_POINTER(1));
+    g_io_channel_unref(ich);
+    adapter_connectable();
+    fprintf(stderr, "pkbt: listeners l2cap psm 17/19 prets\n");
+
+    chmod(PKBT_SOCK, 0660);
+    GIOChannel *lch = g_io_channel_unix_new(listen_fd);
+    g_io_add_watch(lch, G_IO_IN, listen_accept, NULL);
+    g_io_channel_unref(lch);
+
+    loop = g_main_loop_new(NULL, FALSE);
+    fprintf(stderr, "pkbt: en service\n");
+    g_main_loop_run(loop);
+    return 0;
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=pi-keyboard Bluetooth HID service
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+ExecStart=/home/wozt/pi-keyboard/zero/bluetooth/pkbt
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
