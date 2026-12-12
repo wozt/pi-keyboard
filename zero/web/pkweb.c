@@ -590,6 +590,7 @@ static void route_api(request_t *r) {
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCACTIVE ", "ROUTEMODE ",
             "PCUDPADD ", "PCUSB ", "PCBROADCAST ", "PCSUBPRIO ", "PCENABLE ",
+            "BTPAIR", "PCBTADD ",
             NULL
         };
         char cmd[200] = {0};

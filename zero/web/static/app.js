@@ -396,6 +396,27 @@ async function refreshPcs() {
   tb.querySelectorAll('[data-bcast]').forEach(b => b.addEventListener('change', async () => {
     await pcCmd('PCBROADCAST ' + b.dataset.bcast + ' ' + (b.checked ? '1' : '0')); refreshPcs();
   }));
+
+  /* état bluetooth dérivé des endpoints bt-zero */
+  const btEps = [];
+  for (const pc of d.pcs)
+    for (const e of pc.eps)
+      if (e.type === 'bt-zero') btEps.push({ pc: pc.id, ...e });
+  const epEl = document.getElementById('bt-endpoint');
+  const hostEl = document.getElementById('bt-host');
+  const svcEl = document.getElementById('bt-service');
+  if (epEl) {
+    if (!btEps.length) {
+      epEl.textContent = 'aucun configuré (PCBTADD via console ou ajoutez un endpoint bt)';
+      hostEl.textContent = 'non';
+      svcEl.textContent = 'en attente';
+    } else {
+      epEl.textContent = btEps.map(e => `${e.target} [${e.state}]`).join(', ');
+      const live = btEps.find(e => e.state === 'active' || e.state === 'proven');
+      hostEl.textContent = live ? `oui — ${live.target} (${live.state})` : 'non';
+      svcEl.textContent = 'actif';
+    }
+  }
 }
 
 document.getElementById('pcs-add').addEventListener('click', async () => {
@@ -414,3 +435,21 @@ document.getElementById('rm-broadcast').addEventListener('click', async () => {
   await pcCmd('ROUTEMODE broadcast'); refreshPcs();
 });
 document.querySelector('[data-tab="pcs"]').addEventListener('click', refreshPcs);
+
+/* ---------- bluetooth ---------- */
+let btWindowTimer = null;
+const btPairBtn = document.getElementById('bt-pair');
+if (btPairBtn) btPairBtn.addEventListener('click', async () => {
+  const r = await api('/api/pc-cmd', { json: { cmd: 'BTPAIR' } });
+  const w = document.getElementById('bt-window');
+  const reply = (r.reply || '').split('\n')[0];
+  if (reply.startsWith('ERR')) { w.textContent = 'erreur : ' + reply; return; }
+  let left = 60;
+  w.textContent = `fenêtre ouverte — ${left}s restantes`;
+  if (btWindowTimer) clearInterval(btWindowTimer);
+  btWindowTimer = setInterval(() => {
+    left--;
+    if (left <= 0) { clearInterval(btWindowTimer); w.textContent = 'fenêtre refermée'; return; }
+    w.textContent = `fenêtre ouverte — ${left}s restantes`;
+  }, 1000);
+});

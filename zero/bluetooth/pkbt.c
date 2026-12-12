@@ -455,7 +455,7 @@ static void profile_call(GDBusConnection *conn, const gchar *sender, const gchar
 static char *build_sdp_xml(void) {
     static char hex[sizeof(report_desc) * 2 + 1];
     for (size_t i = 0; i < sizeof(report_desc); i++)
-        snprintf(hex + i * 2, 3, "%02x", report_desc[i]);
+        snprintf(hex + i * 2, 3, "%02X", report_desc[i]);
     return g_strdup_printf(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<record>"
@@ -467,33 +467,35 @@ static char *build_sdp_xml(void) {
         "<attribute id=\"0x0006\"><sequence>"
         "<uint16 value=\"0x656e\"/><uint16 value=\"0x006a\"/><uint16 value=\"0x0100\"/>"
         "</sequence></attribute>"
-        "<attribute id=\"0x0009\"><sequence><uuid value=\"0x1124\"/></sequence></attribute>"
+        "<attribute id=\"0x0009\"><sequence><sequence>"
+        "<uuid value=\"0x1124\"/><uint16 value=\"0x0100\"/>"
+        "</sequence></sequence></attribute>"
         "<attribute id=\"0x000d\"><sequence><sequence>"
         "<sequence><uuid value=\"0x0100\"/><uint16 value=\"0x0013\"/></sequence>"
         "<sequence><uuid value=\"0x0011\"/></sequence>"
         "</sequence></sequence></attribute>"
         "<attribute id=\"0x0100\"><text value=\"pi-keyboard\"/></attribute>"
-        "<attribute id=\"0x0101\"><text value=\"composite keyboard mouse\"/></attribute>"
+        "<attribute id=\"0x0101\"><text value=\"composite keyboard mouse consumer\"/></attribute>"
+        "<attribute id=\"0x0102\"><text value=\"pi-keyboard project\"/></attribute>"
         "<attribute id=\"0x0200\"><uint16 value=\"0x0100\"/></attribute>"
         "<attribute id=\"0x0201\"><uint16 value=\"0x0111\"/></attribute>"
         "<attribute id=\"0x0202\"><uint8 value=\"0xc0\"/></attribute>"
-        "<attribute id=\"0x0203\"><uint8 value=\"0x21\"/></attribute>"
+        "<attribute id=\"0x0203\"><uint8 value=\"0x00\"/></attribute>"
         "<attribute id=\"0x0204\"><boolean value=\"true\"/></attribute>"
         "<attribute id=\"0x0205\"><boolean value=\"true\"/></attribute>"
+        /* 0x0206 = hid descriptor list — le rapport composite complet */
         "<attribute id=\"0x0206\"><sequence><sequence>"
-        "<uint16 value=\"0x0409\"/><uint16 value=\"0x0100\"/>"
+        "<uint8 value=\"0x22\"/><text encoding=\"hex\" value=\"%s\"/>"
         "</sequence></sequence></attribute>"
         "<attribute id=\"0x0207\"><sequence><sequence>"
-        "<uint16 value=\"0x0004\"/><uint16 value=\"0x0100\"/>"
+        "<uint16 value=\"0x0409\"/><uint16 value=\"0x0100\"/>"
         "</sequence></sequence></attribute>"
-        "<attribute id=\"0x0209\"><boolean value=\"true\"/></attribute>"
-        "<attribute id=\"0x020a\"><boolean value=\"true\"/></attribute>"
         "<attribute id=\"0x020b\"><uint16 value=\"0x0100\"/></attribute>"
         "<attribute id=\"0x020c\"><uint16 value=\"0x0c80\"/></attribute>"
         "<attribute id=\"0x020d\"><boolean value=\"false\"/></attribute>"
         "<attribute id=\"0x020e\"><boolean value=\"false\"/></attribute>"
-        "<attribute id=\"0x020f\"><uint16 value=\"0x0000\"/></attribute>"
-        "<attribute id=\"0x0210\"><sequence><text value=\"%s\"/></sequence></attribute>"
+        "<attribute id=\"0x020f\"><uint16 value=\"0x0640\"/></attribute>"
+        "<attribute id=\"0x0210\"><uint16 value=\"0x0320\"/></attribute>"
         "</record>", hex);
 }
 

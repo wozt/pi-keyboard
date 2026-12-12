@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=0004c1">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -81,8 +81,20 @@
     <button id="pcs-add" class="action">Ajouter</button>
     <span id="pcs-result"></span>
 
-    <h2>Bluetooth / USB-IP</h2>
-    <p class="info-box">Transports en cours de développement (étapes 0004-C à 0004-G) — les sections correspondantes apparaîtront ici lorsque les backends seront réellement implémentés.</p>
+    <h2>Bluetooth HID (Zero)</h2>
+    <div class="bt-panel">
+      <p>Service pkbt : <b id="bt-service">?</b> — hôte connecté : <b id="bt-host">?</b></p>
+      <p>Endpoint BT : <b id="bt-endpoint">aucun configuré</b></p>
+      <p>
+        <button id="bt-pair" class="action">Lancer l'association</button>
+        <span id="bt-window"></span>
+      </p>
+      <p class="hint">Raccourci clavier : <b>Pause/Attn + B</b> ouvre la même fenêtre d'association (60&nbsp;s). La fenêtre se referme automatiquement. Appareil à chercher côté hôte : <b>pi-keyboard</b>.</p>
+      <p class="hint">Association Bluetooth du Pico (Pause/Attn + N) : <b>non implémenté</b> — firmware Pico sans support BT pour l'instant.</p>
+    </div>
+
+    <h2>USB/IP</h2>
+    <p class="info-box"><b>Non implémenté.</b> L'export USB/IP (Zero puis Pico si réalisable) est prévu dans les étapes 0004-F/G — aucune fonction n'est disponible pour l'instant.</p>
   </section>
 
   <section id="tab-shortcuts" class="pane">
@@ -148,6 +160,6 @@
   </section>
 </main>
 </div>
-<script src="/app.js"></script>
+<script src="/app.js?v=0004c1"></script>
 </body>
 </html>
