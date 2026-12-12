@@ -108,8 +108,12 @@
     <h2>Session</h2>
     <p><button id="adm-logout" class="action danger">Déconnexion</button></p>
     <h2>Changer le mot de passe</h2>
-    <p><input id="adm-newpass" type="password" size="24" placeholder="nouveau mot de passe">
-    <button id="adm-chpass">Changer</button> <span id="adm-chpass-result"></span></p>
+    <table class="sc-table"><tbody>
+      <tr><td>Mot de passe actuel</td><td><input id="adm-curpass" type="password" size="24"></td></tr>
+      <tr><td>Nouveau mot de passe</td><td><input id="adm-newpass" type="password" size="24"></td></tr>
+      <tr><td>Confirmation</td><td><input id="adm-confpass" type="password" size="24"></td></tr>
+    </tbody></table>
+    <button id="adm-chpass" class="action">Valider</button> <span id="adm-chpass-result"></span>
     <p class="hint">Après un changement, vous serez déconnecté et devrez vous reconnecter.</p>
     <h2>Daemon</h2>
     <p><button id="adm-restart" class="action danger">Redémarrer le daemon</button> <span id="adm-restart-result"></span></p>

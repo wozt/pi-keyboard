@@ -262,14 +262,15 @@ document.getElementById('net-save').addEventListener('click', async () => {
 
 // admin
 document.getElementById('adm-chpass').addEventListener('click', async () => {
-  // the bearer password is the current one; change then force re-login
+  const cur = document.getElementById('adm-curpass').value;
   const nw = document.getElementById('adm-newpass').value;
+  const conf = document.getElementById('adm-confpass').value;
   const el = document.getElementById('adm-chpass-result');
   el.textContent = '';
+  if (nw !== conf) { el.textContent = 'la confirmation ne correspond pas'; return; }
   if (nw.length < 4) { el.textContent = 'mot de passe trop court (min 4)'; return; }
-  const r = await api('/api/password', { json: { current: token, new: nw } });
+  const r = await api('/api/password', { json: { current: cur, new: nw } });
   if (r.error) { el.textContent = r.error; return; }
-  document.getElementById('adm-newpass').value = '';
   logout();
   document.getElementById('login-error').textContent = 'mot de passe changé — reconnectez-vous';
 });
