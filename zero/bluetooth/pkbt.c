@@ -81,6 +81,17 @@ static gboolean host_connected;
 static gboolean pairing_mode;
 static guint pair_timer;
 static uint64_t stat_sent, stat_dropped, stat_led, stat_pairings;
+static uint64_t stat_rejected;
+
+/* sécurité des connexions: les deux canaux doivent venir du même hôte,
+ * autorisé (associé dans bluez) ou accepté pendant la fenêtre d'association.
+ * une connexion n'est opérationnelle que lorsque contrôle ET interruption
+ * sont établis — un canal seul est une connexion partielle, purgée après
+ * PARTIAL_TIMEOUT_MS. */
+#define PARTIAL_TIMEOUT_MS 5000
+static bdaddr_t ctrl_addr, intr_addr;
+static guint partial_timer;
+static gboolean bluez_up;
 
 enum { MSG_LED = 20, MSG_HOSTSTATE = 21 };
 
@@ -115,6 +126,133 @@ static void hs_reply(uint8_t result) {
 
 
 static void watch_fd(int fd, int what);
+static void reeval_hoststate(void);
+
+/* adresse du pair d'un socket l2cap */
+static void peer_addr(int fd, bdaddr_t *out) {
+    struct sockaddr_l2 sa = {0};
+    socklen_t sl = sizeof(sa);
+    bacpy(out, BDADDR_ANY);
+    if (getpeername(fd, (struct sockaddr *)&sa, &sl) == 0)
+        bacpy(out, &sa.l2_bdaddr);
+}
+
+static void fmt_addr(const bdaddr_t *a, char out[18]) {
+    ba2str(a, out);
+}
+
+/* l'hôte est-il autorisé? associé dans bluez (paired/trusted) ou bien
+ * la fenêtre d'association est ouverte (nouvel hôte explicitement invité) */
+static gboolean host_authorized(const bdaddr_t *addr) {
+    if (pairing_mode) return TRUE;
+    char str[18];
+    fmt_addr(addr, str);
+    if (!strcmp(str, "00:00:00:00:00:00")) return FALSE;
+    gchar path[64];
+    g_snprintf(path, sizeof(path), "/org/bluez/hci0/dev_%s", str);
+    for (char *p = path; *p; p++) if (*p == ':') *p = '_';
+    GError *err = NULL;
+    GVariant *res = g_dbus_connection_call_sync(bus, "org.bluez", path,
+        "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", "org.bluez.Device1", "Paired"),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &err);
+    if (err) {
+        g_error_free(err);
+        return FALSE; /* hôte inconnu de bluez = jamais associé */
+    }
+    GVariant *inner = NULL;
+    g_variant_get(res, "(v)", &inner);
+    gboolean paired = inner && g_variant_get_boolean(inner);
+    if (inner) g_variant_unref(inner);
+    g_variant_unref(res);
+    return paired;
+}
+
+/* purge du timer partiel quand la connexion devient complète ou tombe */
+static void partial_clear(void) {
+    if (partial_timer) { g_source_remove(partial_timer); partial_timer = 0; }
+}
+
+static gboolean partial_expire(gpointer data) {
+    (void)data;
+    partial_timer = 0;
+    char a[18];
+    fmt_addr(&ctrl_addr, a);
+    fprintf(stderr, "pkbt: connexion partielle expiree (%s) — purge\n",
+            ctrl_fd >= 0 ? a : "?");
+    if (ctrl_fd >= 0) { close(ctrl_fd); ctrl_fd = -1; }
+    if (intr_fd >= 0) { close(intr_fd); intr_fd = -1; }
+    reeval_hoststate();
+    return G_SOURCE_REMOVE;
+}
+
+static void partial_arm(void) {
+    if (!partial_timer && (ctrl_fd >= 0) != (intr_fd >= 0))
+        partial_timer = g_timeout_add(PARTIAL_TIMEOUT_MS, partial_expire, NULL);
+}
+
+/* l'état vers le daemon ne reflète que l'opérationnel réel: deux canaux */
+static void reeval_hoststate(void) {
+    gboolean full = (ctrl_fd >= 0 && intr_fd >= 0);
+    if (full) partial_clear(); else partial_arm();
+    if (full != host_connected) {
+        host_connected = full;
+        char a[18];
+        fmt_addr(&ctrl_addr, a);
+        fprintf(stderr, "pkbt: hote %s (%s)\n", full ? "connecte" : "deconnecte", a);
+        to_daemon(MSG_HOSTSTATE, full ? 1 : 0);
+    }
+}
+
+/* acceptation unifiée d'un canal — filtrage, cohérence, anti-remplacement.
+ * retourne TRUE si le fd a été adopté (il ne faut pas le fermer). */
+static gboolean channel_adopt(int fd, int what) {
+    bdaddr_t peer;
+    peer_addr(fd, &peer);
+    char str[18];
+    fmt_addr(&peer, str);
+
+    /* 1) autorisation */
+    if (!host_authorized(&peer)) {
+        stat_rejected++;
+        fprintf(stderr, "pkbt: hote refuse (non autorise): %s\n", str);
+        return FALSE;
+    }
+    /* 2) cohérence avec l'autre canal déjà établi */
+    if (what == 0 && intr_fd >= 0 && bacmp(&peer, &intr_addr)) {
+        /* connexion complète ou partielle d'un autre hôte: refus sauf si
+         * c'est une reconnexion du même hôte que le canal contrôle mort */
+        stat_rejected++;
+        fprintf(stderr, "pkbt: controle refuse: autre hote deja present (%s)\n", str);
+        return FALSE;
+    }
+    if (what == 1 && ctrl_fd >= 0 && bacmp(&peer, &ctrl_addr)) {
+        stat_rejected++;
+        fprintf(stderr, "pkbt: interruption refusee: autre hote deja present (%s)\n", str);
+        return FALSE;
+    }
+    /* 3) adoption — le même hôte peut remplacer son propre canal (reconnexion) */
+    if (what == 0) {
+        if (ctrl_fd >= 0) close(ctrl_fd);
+        ctrl_fd = fd;
+        bacpy(&ctrl_addr, &peer);
+        watch_fd(fd, 0);
+    } else {
+        if (intr_fd >= 0) close(intr_fd);
+        intr_fd = fd;
+        bacpy(&intr_addr, &peer);
+        watch_fd(fd, 1);
+    }
+    reeval_hoststate();
+    return TRUE;
+}
+
+/* durcissement du canal: chiffrement requis une fois l'appairage fait.
+ * niveau medium = encrypt, cohérent avec le profil hid classique. */
+static void l2cap_harden(int fd) {
+    struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
+    setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+}
 
 /* ---------- listeners l2cap (psm 17 contrôle / 19 interruption) ----------
  * bluez ne crée pas de listeners pour les profils externes : on accepte
@@ -140,19 +278,8 @@ static gboolean l2cap_accept(GIOChannel *ch, GIOCondition cond, gpointer data) {
     int lfd = g_io_channel_unix_get_fd(ch);
     int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) return G_SOURCE_CONTINUE;
-    if (what == 0) {
-        if (ctrl_fd >= 0) close(ctrl_fd);
-        ctrl_fd = fd;
-        host_connected = TRUE;
-        fprintf(stderr, "pkbt: controle connecte\n");
-        watch_fd(fd, 0);
-        to_daemon(MSG_HOSTSTATE, 1);
-    } else {
-        if (intr_fd >= 0) close(intr_fd);
-        intr_fd = fd;
-        fprintf(stderr, "pkbt: interruption connectee\n");
-        watch_fd(fd, 1);
-    }
+    l2cap_harden(fd);
+    if (!channel_adopt(fd, what)) close(fd);
     return G_SOURCE_CONTINUE;
 }
 
@@ -160,16 +287,36 @@ static void host_drop(void) {
     if (ctrl_fd >= 0) close(ctrl_fd);
     if (intr_fd >= 0) close(intr_fd);
     ctrl_fd = intr_fd = -1;
+    bacpy(&ctrl_addr, BDADDR_ANY);
+    bacpy(&intr_addr, BDADDR_ANY);
+    partial_clear();
+    if (host_connected) {
+        host_connected = FALSE;
+        to_daemon(MSG_HOSTSTATE, 0);
+    }
+    fprintf(stderr, "pkbt: hote deconnecte\n");
+}
+
+/* fin de fichier ou erreur sur un canal: on ne ferme que ce canal —
+ * l'hôte peut rétablir l'autre; le timer partiel purge sinon. */
+static void channel_lost(int what) {
+    if (what == 0 && ctrl_fd >= 0) { close(ctrl_fd); ctrl_fd = -1; }
+    if (what == 1 && intr_fd >= 0) { close(intr_fd); intr_fd = -1; }
+    gboolean was = host_connected;
     host_connected = FALSE;
-    to_daemon(MSG_HOSTSTATE, 0);
+    if (was) {
+        fprintf(stderr, "pkbt: canal perdu — connexion incomplete\n");
+        to_daemon(MSG_HOSTSTATE, 0);
+    }
+    partial_arm();
 }
 
 static void ctrl_io(void) {
     uint8_t buf[64];
     ssize_t n = recv(ctrl_fd, buf, sizeof(buf), MSG_DONTWAIT);
-    if (n == 0) { host_drop(); return; }
+    if (n == 0) { channel_lost(0); return; }
     if (n < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) host_drop();
+        if (errno != EAGAIN && errno != EWOULDBLOCK) channel_lost(0);
         return;
     }
     uint8_t type = buf[0] >> 4, param = buf[0] & 0xf;
@@ -226,9 +373,9 @@ static void ctrl_io(void) {
 static void intr_io(void) {
     uint8_t buf[64];
     ssize_t n = recv(intr_fd, buf, sizeof(buf), MSG_DONTWAIT);
-    if (n == 0) { host_drop(); return; }
+    if (n == 0) { channel_lost(1); return; }
     if (n < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) host_drop();
+        if (errno != EAGAIN && errno != EWOULDBLOCK) channel_lost(1);
         return;
     }
     if (n < 3) return;
@@ -335,7 +482,7 @@ static gboolean io_watch(GIOChannel *ch, GIOCondition cond, gpointer data) {
     int what = GPOINTER_TO_INT(data);
     if (cond & (G_IO_HUP | G_IO_ERR)) {
         if (what == 2) { close(daemon_fd); daemon_fd = -1; return G_SOURCE_REMOVE; }
-        host_drop();
+        channel_lost(what);
         return G_SOURCE_REMOVE;
     }
     if (what == 0) ctrl_io();
@@ -429,19 +576,9 @@ static void profile_call(GDBusConnection *conn, const gchar *sender, const gchar
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         /* le canal de contrôle (psm 17) arrive en premier, l'interruption
          * (psm 19) ensuite — ordre imposé par le profil hid */
-        if (ctrl_fd < 0) {
-            ctrl_fd = fd;
-            host_connected = TRUE;
-            fprintf(stderr, "pkbt: controle connecte\n");
-            watch_fd(fd, 0);
-            to_daemon(MSG_HOSTSTATE, 1);
-        } else if (intr_fd < 0) {
-            intr_fd = fd;
-            fprintf(stderr, "pkbt: interruption connectee\n");
-            watch_fd(fd, 1);
-        } else {
-            close(fd);
-        }
+        int what = (ctrl_fd < 0) ? 0 : 1;
+        l2cap_harden(fd);
+        if (!channel_adopt(fd, what)) close(fd);
         g_dbus_method_invocation_return_value(inv, NULL);
     } else if (!strcmp(method, "RequestDisconnection")) {
         host_drop();
@@ -499,38 +636,42 @@ static char *build_sdp_xml(void) {
         "</record>", hex);
 }
 
-int main(void) {
+/* relecture d'une propriété booléenne de l'adaptateur */
+static gboolean adapter_get_bool(const char *prop) {
     GError *err = NULL;
-    bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
-    if (!bus) {
-        fprintf(stderr, "pkbt: system bus: %s\n", err->message);
-        return 1;
-    }
+    GVariant *res = g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez/hci0",
+        "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", "org.bluez.Adapter1", prop),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &err);
+    if (err) { g_error_free(err); return FALSE; }
+    GVariant *inner = NULL;
+    g_variant_get(res, "(v)", &inner);
+    gboolean v = inner && g_variant_get_boolean(inner);
+    if (inner) g_variant_unref(inner);
+    g_variant_unref(res);
+    return v;
+}
 
-    /* adaptateur alimenté, non visible par défaut */
+/* enregistrement auprès de bluez — réutilisable après un redémarrage de
+ * bluetoothd. les objets locaux (agent/profil) restent enregistrés sur le
+ * bus; seuls les appels vers bluez doivent être rejoués. */
+static gboolean bluez_register(void) {
+    GError *err = NULL;
+
     adapter_set("Powered", TRUE);
     adapter_set("Discoverable", FALSE);
     adapter_set("Pairable", FALSE);
-    /* classe d'appareil clavier — cosmétique mais aide les hôtes */
+    adapter_connectable();
     if (system("hciconfig hci0 class 0x002540 >/dev/null 2>&1")) { /* best effort */ }
 
-    /* agent d'appairage */
-    static GDBusNodeInfo *agent_info = NULL;
-    static const GDBusInterfaceVTable agent_vtable = { agent_call, NULL, NULL };
-    agent_info = g_dbus_node_info_new_for_xml(agent_xml, NULL);
-    guint reg = g_dbus_connection_register_object(bus, "/org/pikeyboard/agent",
-        agent_info->interfaces[0], &agent_vtable, NULL, NULL, &err);
-    if (!reg) {
-        fprintf(stderr, "pkbt: agent object: %s\n", err->message);
-        return 1;
-    }
-    err = NULL;
     g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez",
         "org.bluez.AgentManager1", "RegisterAgent",
         g_variant_new("(os)", "/org/pikeyboard/agent", "NoInputNoOutput"),
         NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
     if (err) {
-        fprintf(stderr, "pkbt: register agent: %s\n", err->message);
+        if (!g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT) &&
+            !strstr(err->message, "AlreadyExists"))
+            fprintf(stderr, "pkbt: register agent: %s\n", err->message);
         g_error_free(err);
         err = NULL;
     }
@@ -540,7 +681,90 @@ int main(void) {
         NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
     if (err) { g_error_free(err); err = NULL; }
 
-    /* profil hid */
+    char *xml = build_sdp_xml();
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&opts, "{sv}", "ServiceRecord", g_variant_new_string(xml));
+    g_variant_builder_add(&opts, "{sv}", "RequireAuthentication", g_variant_new_boolean(TRUE));
+    g_variant_builder_add(&opts, "{sv}", "RequireAuthorization", g_variant_new_boolean(FALSE));
+    GVariant *res = g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez",
+        "org.bluez.ProfileManager1", "RegisterProfile",
+        g_variant_new("(osa{sv})", "/org/pikeyboard/profile", HID_UUID, &opts),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+    g_free(xml);
+    if (err) {
+        if (strstr(err->message, "AlreadyExists")) {
+            /* le record est deja chez bluez — etat desire atteint */
+            g_error_free(err);
+        } else {
+            fprintf(stderr, "pkbt: register profile: %s\n", err->message);
+            g_error_free(err);
+            return FALSE;
+        }
+    }
+    if (res) g_variant_unref(res);
+    fprintf(stderr, "pkbt: profil hid enregistre\n");
+
+    /* l'adaptateur peut être en cours d'initialisation au démarrage de
+     * bluetoothd — les Set ci-dessus échouent alors silencieusement
+     * (busy). on exige l'état réel, sinon nouvel essai complet. */
+    if (!adapter_get_bool("Powered") || !adapter_get_bool("Connectable")) {
+        fprintf(stderr, "pkbt: adaptateur pas encore pret — nouvel essai\n");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static guint retry_timer;
+
+static gboolean bluez_retry(gpointer data) {
+    (void)data;
+    retry_timer = 0;
+    if (bluez_register()) {
+        bluez_up = TRUE;
+        fprintf(stderr, "pkbt: bluez operationnel\n");
+        return G_SOURCE_REMOVE;
+    }
+    retry_timer = g_timeout_add(3000, bluez_retry, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+/* surveillance de la disparition/réapparition de bluez sur le bus:
+ * après un redémarrage de bluetoothd l'enregistrement du profil et de
+ * l'agent est perdu — on le rejoue automatiquement. */
+static void bluez_owner_changed(GDBusConnection *conn, const gchar *sender,
+    const gchar *path, const gchar *iface, const gchar *signal,
+    GVariant *params, gpointer data) {
+    (void)conn; (void)sender; (void)path; (void)iface; (void)signal; (void)data;
+    const gchar *name = NULL, *oldo = NULL, *newo = NULL;
+    g_variant_get(params, "(&s&s&s)", &name, &oldo, &newo);
+    if (strcmp(name, "org.bluez")) return;
+    if (!newo[0] && oldo[0]) {
+        bluez_up = FALSE;
+        fprintf(stderr, "pkbt: bluez a disparu — enregistrement suspendu\n");
+    } else if (newo[0] && !oldo[0]) {
+        fprintf(stderr, "pkbt: bluez reapparu — reenregistrement\n");
+        if (!retry_timer) retry_timer = g_timeout_add(500, bluez_retry, NULL);
+    }
+}
+
+int main(void) {
+    GError *err = NULL;
+    bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
+    if (!bus) {
+        fprintf(stderr, "pkbt: system bus: %s\n", err->message);
+        return 1;
+    }
+
+    /* objets dbus locaux: agent + profil (persistants, indépendants de bluez) */
+    static const GDBusInterfaceVTable agent_vtable = { agent_call, NULL, NULL };
+    GDBusNodeInfo *agent_info = g_dbus_node_info_new_for_xml(agent_xml, NULL);
+    guint reg = g_dbus_connection_register_object(bus, "/org/pikeyboard/agent",
+        agent_info->interfaces[0], &agent_vtable, NULL, NULL, &err);
+    if (!reg) {
+        fprintf(stderr, "pkbt: agent object: %s\n", err->message);
+        return 1;
+    }
     static const GDBusInterfaceVTable profile_vtable = { profile_call, NULL, NULL };
     GDBusNodeInfo *profile_info = g_dbus_node_info_new_for_xml(profile_xml, NULL);
     reg = g_dbus_connection_register_object(bus, "/org/pikeyboard/profile",
@@ -549,23 +773,18 @@ int main(void) {
         fprintf(stderr, "pkbt: profile object: %s\n", err->message);
         return 1;
     }
-    char *xml = build_sdp_xml();
-    GVariantBuilder opts;
-    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&opts, "{sv}", "ServiceRecord", g_variant_new_string(xml));
-    g_variant_builder_add(&opts, "{sv}", "RequireAuthentication", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&opts, "{sv}", "RequireAuthorization", g_variant_new_boolean(FALSE));
-    err = NULL;
-    GVariant *res = g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez",
-        "org.bluez.ProfileManager1", "RegisterProfile",
-        g_variant_new("(osa{sv})", "/org/pikeyboard/profile", HID_UUID, &opts),
-        NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
-    if (err) {
-        fprintf(stderr, "pkbt: register profile: %s\n", err->message);
-        return 1;
+
+    g_dbus_connection_signal_subscribe(bus, "org.freedesktop.DBus",
+        "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
+        "org.bluez", G_DBUS_SIGNAL_FLAGS_NONE, bluez_owner_changed, NULL, NULL);
+
+    /* enregistrement initial — bluetoothd peut ne pas être prêt au boot */
+    if (bluez_register()) {
+        bluez_up = TRUE;
+    } else {
+        fprintf(stderr, "pkbt: bluez indisponible — reessais en arriere-plan\n");
+        retry_timer = g_timeout_add(3000, bluez_retry, NULL);
     }
-    if (res) g_variant_unref(res);
-    fprintf(stderr, "pkbt: profil hid enregistre\n");
 
     /* socket daemon */
     mkdir("/run/pi-keyboard", 0755);
@@ -585,6 +804,9 @@ int main(void) {
         fprintf(stderr, "pkbt: l2cap listen: %s\n", strerror(errno));
         return 1;
     }
+    struct bt_security lsec = { .level = BT_SECURITY_MEDIUM };
+    setsockopt(l2c_ctrl, SOL_BLUETOOTH, BT_SECURITY, &lsec, sizeof(lsec));
+    setsockopt(l2c_intr, SOL_BLUETOOTH, BT_SECURITY, &lsec, sizeof(lsec));
     GIOChannel *cch = g_io_channel_unix_new(l2c_ctrl);
     g_io_add_watch(cch, G_IO_IN, l2cap_accept, GINT_TO_POINTER(0));
     g_io_channel_unref(cch);
