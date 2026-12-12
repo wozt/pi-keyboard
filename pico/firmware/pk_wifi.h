@@ -19,6 +19,15 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* 0004-D marqué dead end: le chemin radio natif du pico s'est révélé
+ * instable sur matériel — gels profonds que le watchdog ne rattrape pas,
+ * corrélés au trafic wi-fi réel (suspect principal: droop d'alimentation
+ * sur les pointes tx du cyw43439). 0 = le pico est un pont usb physique
+ * pur: enabled reste forcé à 0, jamais de join/dhcp/rx/tx — le cyw43 ne
+ * sert qu'à la led. les transports sans-fil vivent côté zero. remettre
+ * à 1 réactive le chemin complet. */
+#define PK_WIFI_ENABLE 0
+
 /* capacités — bornées explicitement, aucune allocation dynamique.
  * chaque datagramme porte l'index de son destinataire unique — le
  * routage est décidé par le zero, trame par trame. */

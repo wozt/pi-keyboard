@@ -107,7 +107,35 @@ succès.
 **Pause+B validé au banc uinput** : injection Pause+B → fenêtre d'association
 ouverte (`tests/bench/pk_combo.c`, diag local uniquement).
 
-## 0004-D — udp wi-fi natif du pico (implémenté, flash en attente)
+## 0004-D — udp wi-fi natif du pico (DEAD END — chemin abandonné)
+
+**Verdict (validation matérielle)** : le chemin radio natif du pico a été
+poussé jusqu'au bout — association wpa2, client dhcp minimal maison
+(discover→offer→request→ack, ip obtenue), tx ethernet/udp construit à la
+main sans lwip, datagrammes `PK02` émis — **mais le matériel a montré des
+gels profonds non rattrapables** : blocages des deux cœurs sans reset du
+watchdog armé (2 s), corrélés systématiquement au trafic wi-fi réel
+(join, rx broadcast, rafales tx). Suspect principal : droop
+d'alimentation sur les pointes de courant tx du cyw43439 (+5 v injecté
+sur vsys), la puce se fige dans un état où le watchdog ne peut plus
+tirer le reset. Aucune piste logicielle restante n'expliquait un gel
+survivant au watchdog (panics déjà convertis en reboot via
+`PICO_PANIC_FUNCTION`, stubs `no_lwip_fail` surchargés, réentrance tx
+depuis le callback rx éliminée, vidange d'anneau cadencée).
+
+**Décision** : le pico redevient un pont usb physique pur ; tous les
+transports sans-fil (udp, usbip, bluetooth) vivent côté zero. Le code
+est conservé et compilé mais rendu inerte au compile-time par
+`PK_WIFI_ENABLE 0` dans `pk_wifi.h` : `enabled` reste forcé à 0,
+jamais de join/dhcp/rx/tx — le cyw43 ne sert plus qu'à la led (config
+éprouvée des mois durant). Remettre le define à 1 réactive le chemin
+complet si la question alimentation est un jour traitée.
+
+**Acquis réutilisables de l'expérimentation** : les panics du firmware
+redémarrent maintenant proprement (watchdog + étape post-mortem en
+scratch), les stubs `no_lwip_fail` du driver sont surchargés
+proprement, et `pkflash` sait capturer la fenêtre bootloader (récupération
+sans bootsel, utilisée des dizaines de fois pendant la session).
 
 **Architecture** : la pile lwIP+cyw43 vit entièrement sur core1 (variante
 arch_poll) — le spi cyw43 bloque jusqu'à ~1 ms par transaction et reste
@@ -136,9 +164,8 @@ jamais journalisé ni lisible — persistant uniquement dans le flash du pico.
 compteurs, provisioning, activation) ; carte transport udp pico réelle ;
 api `/api/picowifi`. Déployé et vérifié md5 sur le zero (v0004d1).
 
-**État de validation** : firmware COMPILÉ (uf2 produit) mais NON FLASHÉ —
-la validation matérielle exige le flashage du pico de production, soumis à
-confirmation. Daemon compilé et pré-positionné sur le zero, redémarrage
-non effectué (clavier de production). Compagnon gtk : les émetteurs udp
-affichent automatiquement le pico (identité distincte) — pas de changement
-requis.
+**État de validation** : chemin testé de bout en bout sur matériel réel —
+association, dhcp (`192.168.2.164` obtenue), émission udp v2 reçue par
+pkrecv. Abandonné pour instabilité matérielle (voir verdict ci-dessus).
+Daemon redeployé sans le code expérimental, endpoints `udp-pico`
+désactivés, `pico_wifi_enabled=0` dans `pkdaemon.conf`.

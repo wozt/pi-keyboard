@@ -117,7 +117,7 @@ static void led_core1_main(void) {
         }
         uint32_t mode = led_mode_shared;
         uint32_t on_ms = 0;
-        if (mode == 1u) on_ms = 5u;         /* mid: 50% duty at 100 Hz */
+        if (mode == 1u) on_ms = LED_PWM_PERIOD_MS; /* solid: immunise au blocage du poll */
         else if (mode == 2u) on_ms = 5u;    /* fast blink: 50% */
         else if (mode == 3u) on_ms = LED_PWM_PERIOD_MS; /* full */
         if (!led_core1_available) {
@@ -140,7 +140,9 @@ static void led_core1_main(void) {
             cyw43_arch_lwip_end();
             value = true;
         }
-        sleep_ms(on_ms);
+        /* mode led solide: pas de cadence pwm necessaire — on dort a peine
+         * pour repoller le wi-fi quasi en continu (latence des touches) */
+        sleep_ms(mode == 1u ? 1 : on_ms);
         if (on_ms < LED_PWM_PERIOD_MS) {
             if (value) {
                 cyw43_arch_lwip_begin();

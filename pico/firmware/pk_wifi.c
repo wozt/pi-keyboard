@@ -269,6 +269,10 @@ void pk_wifi_set_generation(uint32_t generation) {
 }
 
 void pk_wifi_set_enabled(bool on) {
+#if !PK_WIFI_ENABLE
+    (void)on;
+    return;   /* 0004-D dead end — radio coupée au compile-time */
+#endif
     pk_wifi_config_t cfg;
     memcpy(&cfg, (const void *)&cfg_shared, sizeof(cfg));
     if ((bool)cfg.enabled == on) return;
