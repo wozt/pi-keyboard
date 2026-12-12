@@ -122,3 +122,21 @@ Séquence automatique validée après reboot du Zero, zéro intervention :
 6. chaîne complète clavier+souris fonctionnelle (ev souris=795, rel=488)
 
 -> Le système est désormais COMPLÈTEMENT autonome au reboot.
+
+## Mesure de latence bout-en-bout (11/12/2025 nuit) — VALIDÉ
+
+Méthodologie : segments mesurés séparément (pas de synchro d'horloge
+inter-machines), sommés.
+
+- S1 capture Zero (timestamp kernel evdev CLOCK_MONOTONIC -> daemon) :
+  min 28us, p50 37us, p95 70us, p99 90us, max 138us (n=2366, fiable)
+- S2+S3 transport UART + traitement Pico + livraison USB (horloge unique
+  firmware, UART-RX -> completion transfert USB host) : ~1ms typique
+- Roundtrip médian 1,4ms, cohérent.
+- ESTIMATION BOUT-EN-BOUT MEDIANE : 1,5-2 ms = niveau d'un vrai clavier
+  USB. VALIDÉ par l'utilisateur, mesures actives désactivées ensuite.
+- Caveats documentés : queues de distribution roundtrip corrompues par
+  non-appariement des complétions (artefacts 100ms+ sans signification),
+  fw max 20ms non investigué (probablement artefact similaire).
+- Instrumentation passive conservée dans STATUS (kernel_evdev percentiles,
+  compteurs par device) - zero cout. ACK + polling stats désactivés.

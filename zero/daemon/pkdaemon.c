@@ -139,6 +139,11 @@ static uint64_t stat_uart_bytes;
 static uint64_t stat_write_errors;
 static uint64_t stat_evdev_to_uart_us_total;
 static uint64_t stat_evdev_to_uart_us_max;
+/* kernel timestamp -> daemon processing, the true capture latency */
+#define PKD_KLAT_SAMPLES 1024
+static uint64_t klat_ring[PKD_KLAT_SAMPLES];
+static size_t klat_pos;
+static uint64_t klat_count;
 static uint64_t stat_completions;
 static uint64_t stat_roundtrip_us_total;
 static uint64_t stat_roundtrip_us_max;
@@ -661,6 +666,10 @@ static int try_grab_device(const char *path, const char *match_substring) {
              * only when fd count below cap. fall through */
         }
     }
+    /* kernel event timestamps in CLOCK_MONOTONIC so they can be compared
+     * with now_us() directly: measures the true input chain latency */
+    unsigned int clockid = CLOCK_MONOTONIC;
+    ioctl(fd, EVIOCSCLOCKID, &clockid);
     if (ioctl(fd, EVIOCGRAB, 1) < 0) { close(fd); return -1; }
     int slot = -1;
     for (int i = 0; i < PKD_MAX_INPUTS; i++) {
@@ -771,10 +780,17 @@ static void hotplug_pump(void) {
 /* ---------- UART RX ---------- */
 
 static uint64_t last_hid_send_us;
+static uint32_t fw_hid_latency_last_us;
+static uint32_t fw_hid_latency_max_us;
+static bool fw_stats_fresh;
 
 static void on_frame(void *context, const pk_frame_t *frame) {
     (void)context;
-    if (frame->type == PK_MSG_HID_COMPLETE) {
+    if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
+        fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
+        fw_hid_latency_max_us = pk_get_u32le(frame->payload + 28);
+        fw_stats_fresh = true;
+    } else if (frame->type == PK_MSG_HID_COMPLETE) {
         stat_completions++;
         uint64_t delta = now_us() - last_hid_send_us;
         stat_roundtrip_us_total += delta;
@@ -990,6 +1006,22 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "roundtrip_p95_us=%llu\n", (unsigned long long)p95);
     n += snprintf(out + n, cap - n, "roundtrip_p99_us=%llu\n", (unsigned long long)p99);
     n += snprintf(out + n, cap - n, "roundtrip_max_us=%llu\n", (unsigned long long)stat_roundtrip_us_max);
+    {
+        uint64_t ksorted[PKD_KLAT_SAMPLES];
+        size_t kcnt = klat_count < PKD_KLAT_SAMPLES ? (size_t)klat_count : PKD_KLAT_SAMPLES;
+        for (size_t i = 0; i < kcnt; i++) ksorted[i] = klat_ring[i];
+        qsort(ksorted, kcnt, sizeof(uint64_t), cmp_u64);
+        if (kcnt) {
+            n += snprintf(out + n, cap - n, "kernel_evdev_min_us=%llu\n", (unsigned long long)ksorted[0]);
+            n += snprintf(out + n, cap - n, "kernel_evdev_p50_us=%llu\n", (unsigned long long)ksorted[kcnt / 2]);
+            n += snprintf(out + n, cap - n, "kernel_evdev_p95_us=%llu\n", (unsigned long long)ksorted[(kcnt * 95) / 100]);
+            n += snprintf(out + n, cap - n, "kernel_evdev_p99_us=%llu\n", (unsigned long long)ksorted[(kcnt * 99) / 100]);
+            n += snprintf(out + n, cap - n, "kernel_evdev_max_us=%llu\n", (unsigned long long)ksorted[kcnt - 1]);
+            n += snprintf(out + n, cap - n, "kernel_evdev_n=%llu\n", (unsigned long long)klat_count);
+        }
+    }
+    n += snprintf(out + n, cap - n, "fw_hid_latency_last_us=%u\n", fw_hid_latency_last_us);
+    n += snprintf(out + n, cap - n, "fw_hid_latency_max_us=%u\n", fw_hid_latency_max_us);
     n += snprintf(out + n, cap - n, "led_frames=%llu\n", (unsigned long long)stat_led_frames);
     n += snprintf(out + n, cap - n, "shortcuts=%llu\n", (unsigned long long)stat_shortcuts);
     n += snprintf(out + n, cap - n, "mode_switches=%llu\n", (unsigned long long)stat_mode_switches);
@@ -1283,7 +1315,13 @@ int main(int argc, char **argv) {
                 if (rn < (ssize_t)sizeof(struct input_event)) break;
                 int count = (int)(rn / (ssize_t)sizeof(struct input_event));
                 bool is_mouse = inputs[idx].is_mouse;
+                uint64_t read_now = now_us();
                 for (int e = 0; e < count; e++) {
+                    uint64_t ev_us = (uint64_t)iev[e].time.tv_sec * 1000000ull + (uint64_t)iev[e].time.tv_usec;
+                    if (ev_us && read_now >= ev_us && iev[e].type != EV_SYN) {
+                        klat_ring[klat_pos++ % PKD_KLAT_SAMPLES] = read_now - ev_us;
+                        klat_count++;
+                    }
                     inputs[idx].ev_count++;
                     if (is_mouse && iev[e].type == EV_REL) {
                         inputs[idx].rel_count++;
