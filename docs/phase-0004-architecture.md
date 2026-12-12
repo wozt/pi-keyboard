@@ -14,7 +14,7 @@
 | Updater UART A/B en C | Validé par flashs réels |
 | pkrecv tolérant aux duplicatas | Validé (a7e4cce) |
 | UDP depuis le Pico (Wi-Fi RP2350) | Absent |
-| Bluetooth HID (Zero et Pico) | Absent |
+| Bluetooth HID Zero | Service pkbt implémenté, chemin de données validé sur banc (L2CAP brut, rapports NKRO corrects) ; appairage hôte réel non validé (outillage banc) ; Bluetooth Pico absent |
 | USB/IP | Absent |
 | Multi-PC / identités persistantes | Absent — en cours dans 0004-A |
 | Renégociation UART après reset Pico | Absent — faiblesse documentée (incident-0001) |
