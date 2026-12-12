@@ -214,13 +214,13 @@ int main(int argc, char **argv) {
         uint16_t seq = (uint16_t)(buf[5] | (buf[6] << 8));
         if (last_seq) {
             int16_t delta = (int16_t)(seq - last_seq);
-            if (delta <= 0) {
-                /* reordered or duplicate: keyboard/mouse reports carry full
-                   state, so applying an older one would resurrect keys */
-                stat_reorder++;
-                continue;
-            }
-            if (delta != 1) stat_gaps++;
+            /* reordered/duplicate packets are counted but still applied:
+               keyboard and mouse reports carry full state, so applying
+               them is idempotent and self-correcting, while dropping them
+               breaks the link entirely when sequences desynchronise
+               (observed in production: 100% false-positive reorder drops) */
+            if (delta <= 0) stat_reorder++;
+            if (delta > 1) stat_gaps++;
         }
         last_seq = seq;
         if (type == PKR_TYPE_KEYBOARD && n >= 24) {
