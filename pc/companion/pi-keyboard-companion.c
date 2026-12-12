@@ -448,6 +448,7 @@ static void activate(GtkApplication *app, gpointer data) {
 
     GtkWidget *win = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(win), "pi-keyboard — compagnon");
+    gtk_window_set_icon_name(GTK_WINDOW(win), "pi-keyboard");
     gtk_window_set_default_size(GTK_WINDOW(win), 400, -1);
     gtk_container_set_border_width(GTK_CONTAINER(win), 8);
 
@@ -663,6 +664,7 @@ static void tray_setup(GtkWidget *win) {
 #endif
 
 int main(int argc, char **argv) {
+    gtk_window_set_default_icon_name("pi-keyboard");
     GtkApplication *app = gtk_application_new("dev.wozt.pi-keyboard-companion", G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
     int rc = g_application_run(G_APPLICATION(app), argc, argv);
