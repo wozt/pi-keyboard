@@ -26,6 +26,8 @@ usbip_port= (default 3250). pc_id must match the zero's model.
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import urllib.request
 
@@ -290,6 +292,29 @@ class Uv:
         return True
 
 
+def caps_report(cfg, ux):
+    """PKCAP1|<pc_id>|<secret>|<fields> on udp/7214 — the daemon never
+    probes pcs itself; the agent reports what it actually sees:
+    usbip installed / vhci_hcd loaded / an attach held."""
+    host, pcid = cfg.get("host"), cfg.get("pc_id")
+    secret = cfg.get("secret", "")
+    if not host or not pcid:
+        return
+    i = 1 if shutil.which("usbip") else 0
+    try:
+        c = 1 if "vhci_hcd" in open("/proc/modules").read() else 0
+    except OSError:
+        c = 0
+    a = 1 if ux.attached else 0
+    fields = f"agent=pk;usbipv={i},{c},{a};usbipr={i},{c},{a}"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(f"PKCAP1|{pcid}|{secret}|{fields}".encode(), (host, 7214))
+        s.close()
+    except OSError:
+        pass
+
+
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
@@ -301,9 +326,11 @@ def main():
     bt, ux = Bt(bus), Uv()
 
     def tick():
-        g = graph(conf())
+        c = conf()
+        g = graph(c)
         bt.tick(g)
         ux.tick(g)
+        caps_report(c, ux)
         return True
 
     GLib.timeout_add(POLL_MS, tick)

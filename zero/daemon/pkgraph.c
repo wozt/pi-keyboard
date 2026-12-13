@@ -382,11 +382,17 @@ static void attach_configured_aggregators(struct pkmodel *m,
                              cfg->output[i].backup, cfg->output[i].target, 0,
                              reason, sizeof(reason));
     }
-    /* whole-device links (usbip-real) — raw passthrough */
+    /* whole-device links (usbip-real) — raw passthrough. the stored
+     * dev_id can go stale when a device re-enumerates without its
+     * serial string (flaky reads flip s:<ser> <-> v:<vid>:<pid>@bus);
+     * the busid in target is the stable key — match on either. */
     for (int i = 0; i < cfg->devout_count; i++) {
         int di = -1;
         for (int d = 0; d < m->dev_count; d++)
-            if (m->dev[d].active && !strcmp(m->dev[d].id, cfg->devout[i].dev_id))
+            if (m->dev[d].active &&
+                (!strcmp(m->dev[d].id, cfg->devout[i].dev_id) ||
+                 (cfg->devout[i].target[0] &&
+                  !strcmp(m->dev[d].busid, cfg->devout[i].target))))
                 { di = d; break; }
         int pi = pc_index(m, cfg->devout[i].pc_id);
         int tr = transport_from_name(cfg->devout[i].transport);

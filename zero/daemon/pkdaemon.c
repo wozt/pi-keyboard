@@ -2428,7 +2428,12 @@ static void config_save(void) {
         if (pc->usb_owner) fprintf(f, "pcusb=%s\n", pc->id);
         fprintf(f, "pcbroadcast=%s|%d\n", pc->id, pc->broadcast ? 1 : 0);
         for (int e = 0; e < pc->ep_count; e++) {
-            if (!pc->ep[e].enabled) continue;
+            /* a usbip-real ep is a passive export point — the engine
+             * never emits on it, so it shows disabled; persist it
+             * anyway, it carries the pc's real capability bit */
+            if (!pc->ep[e].enabled &&
+                !(pc->ep[e].type == PKRT_USBIP && pc->ep[e].usbip_real))
+                continue;
             int tr = pc->ep[e].type == PKRT_UDP_ZERO ? PKT_UDP_ZERO :
                      pc->ep[e].type == PKRT_BT_ZERO ? PKT_BT_ZERO :
                      pc->ep[e].type == PKRT_USBIP

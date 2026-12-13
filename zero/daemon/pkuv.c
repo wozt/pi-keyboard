@@ -14,8 +14,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -185,6 +187,15 @@ static void uv_destroy(void) {
 
 static bool uv_build(const char *prod_name) {
     char p[PATH_MAX], sub[PATH_MAX];
+    /* configfs gadget api comes with libcomposite — absent after a
+     * reboot until first loaded */
+    if (access(UV_GDIR, F_OK) != 0) {
+        system("/sbin/modprobe libcomposite 2>/dev/null");
+        if (access(UV_GDIR, F_OK) != 0) {
+            fprintf(stderr, "pkuv: libcomposite unavailable\n");
+            return false;
+        }
+    }
     uv_destroy();                          /* drop any stale tree */
     pathg(p, sizeof(p), "");
     mkp(p);
@@ -335,10 +346,50 @@ static int uvr_status(const char *busid) {
 }
 
 static void uvr_bind(const char *busid) {
+    /* local interface drivers must release the device FIRST: a driver
+     * polling its endpoints during the usbip claim stalls ep0, which
+     * aborts the claim into a port reset (observed with xpad). unbind
+     * every <busid>:<iface> that still has a driver */
+    char g[PATH_MAX];
+    snprintf(g, sizeof(g), "/sys/bus/usb/devices/%s:*", busid);
+    glob_t gl;
+    if (!glob(g, 0, NULL, &gl)) {
+        for (size_t i = 0; i < gl.gl_pathc; i++) {
+            const char *iface = strrchr(gl.gl_pathv[i], '/');
+            char drv[PATH_MAX], lnk[PATH_MAX];
+            snprintf(drv, sizeof(drv), "%s/driver", gl.gl_pathv[i]);
+            ssize_t n = readlink(drv, lnk, sizeof(lnk) - 1);
+            if (n <= 0 || !iface) continue;
+            lnk[n] = 0;
+            const char *dname = strrchr(lnk, '/');
+            char up[PATH_MAX];
+            snprintf(up, sizeof(up), "/sys/bus/usb/drivers/%s/unbind",
+                     dname ? dname + 1 : lnk);
+            wtext(up, iface + 1);
+        }
+        globfree(&gl);
+    }
+    /* the generic 'usb' device driver still holds the device — the
+     * driver-core bind attribute answers EBUSY while a driver is
+     * bound (same thing 'usbip bind' does: unbind_other() first) */
+    {
+        char dp[PATH_MAX], lnk[PATH_MAX];
+        snprintf(dp, sizeof(dp), "/sys/bus/usb/devices/%s/driver", busid);
+        ssize_t n = readlink(dp, lnk, sizeof(lnk) - 1);
+        if (n > 0 && !strstr((lnk[n] = 0, lnk), "usbip-host")) {
+            const char *dname = strrchr(lnk, '/');
+            char up[PATH_MAX];
+            snprintf(up, sizeof(up), "/sys/bus/usb/drivers/%s/unbind",
+                     dname ? dname + 1 : lnk);
+            wtext(up, (char *)busid);
+        }
+    }
     char p[PATH_MAX];
     snprintf(p, sizeof(p), "%s", busid);
-    wtext(UVR_DRV "/bind", p);
-    fprintf(stderr, "pkuv: real bind %s\n", busid);
+    if (wtext(UVR_DRV "/bind", p) < 0)
+        fprintf(stderr, "pkuv: real bind %s FAILED (%m)\n", busid);
+    else
+        fprintf(stderr, "pkuv: real bind %s\n", busid);
 }
 
 static void uvr_match(const char *busid) {
