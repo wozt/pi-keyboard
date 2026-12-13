@@ -110,8 +110,10 @@ async function api(path, opts = {}) {
 // tabs
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', () => {
-    const s = document.getElementById('tab-' + btn.dataset.tab);
-    if (s) s.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const id = 'tab-' + btn.dataset.tab;
+    document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === btn));
+    document.querySelectorAll('.tab-pane').forEach(x => x.classList.toggle('active', x.id === id));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   });
 });
 
@@ -183,11 +185,6 @@ async function refresh() {
       return `<tr><td>${k}</td><td>${parts[1]}</td><td>${parts[2] === '1' ? 'souris' : 'clavier'}</td><td>${parts[3]}</td><td>${parts[4]}</td></tr>`;
     }).join('');
 
-  // profils de routage (boutons filaire/sans fil/simultané)
-  document.querySelectorAll('.mode-btn').forEach(b =>
-    b.classList.toggle('active', b.dataset.mode === st.mode));
-  const profilHint = document.getElementById('pb-profil-hint');
-  if (profilHint) profilHint.textContent = st.mode ? 'actif : ' + st.mode : '';
 
   // network stats
   const nstats = [];
@@ -236,7 +233,7 @@ async function refreshLogs() {
 }
 
 // modes
-document.querySelectorAll('.mode-btn').forEach(btn => {
+document.querySelectorAll('.mode-btn[data-mode]').forEach(btn => {
   btn.addEventListener('click', async () => {
     const r = await api('/api/mode', { json: { mode: btn.dataset.mode } });
     if (r.error) alert('Erreur: ' + r.error);
@@ -381,12 +378,9 @@ async function refreshPcs() {
   if (!list) return;
   list.innerHTML = '';
   if (!r.raw) {
-    document.getElementById('pcs-routemode').textContent = 'daemon hors ligne';
     return;
   }
   const d = parsePcs(r.raw);
-  document.getElementById('pcs-routemode').textContent = d.routemode === 'broadcast' ? 'diffusion multi-pc' : 'pc actif unique';
-  document.getElementById('pcs-active').textContent = d.activepc || '(aucun)';
 
   for (const pc of d.pcs) {
     const card = document.createElement('div');

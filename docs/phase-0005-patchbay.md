@@ -61,3 +61,25 @@ capacité, déconnexion, suppression. Compilation :
     gcc -std=c11 -Wall -Wextra -O2 -Icommon/patchbay \
         tests/unit/test_pkpatchbay.c common/patchbay/pkcap.c \
         common/patchbay/pkmodel.c -o test_pkpatchbay
+
+## Agrégateurs HID — étape B/C
+
+Le modèle contient désormais `pkagg` et `pkagg_input`. Un agrégateur est une
+entité distincte, avec un profil (`hid-composite`, `keyboard`, `mouse` ou
+`gamepad` futur), des entrées de fonctions HID typées et des sorties vers les
+transports logiques. Il ne peut jamais être relié à USB/IP réel.
+
+`pkdaemon` persiste les agrégateurs et leurs liens dans le schéma de
+configuration `graph_schema=1`. Le graphe expose deux états sans ambiguïté :
+
+- `legacy-hid` est la projection **runtime** du routeur historique. Les
+  fonctions HID capturées y entrent, puis ses sorties correspondent au flux
+  réellement exécuté aujourd'hui.
+- Les agrégateurs créés dans l'interface sont **déclaratifs** : leurs entrées
+  et sorties sont validées et sauvegardées, mais elles ne modifient pas le
+  moteur HID de production. Le raccordement des états par source (NKRO,
+  boutons souris, déconnexions) reste l'étape D.
+
+Cette séparation évite de présenter une connexion dessinée comme active. Les
+anciens modes et raccourcis restent uniquement comme chemin de compatibilité
+du daemon pendant la migration.

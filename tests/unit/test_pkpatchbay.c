@@ -130,6 +130,24 @@ int main(void)
     rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
     CK(rc == PKL_OK, "xbox→real→pc2 libéré après del");
 
+    /* --- agrégateurs HID : couche indépendante entre matériel et transport --- */
+    struct pkagg *desk = pkm_agg_add(&m, "desk", "Bureau", PKAGG_HID_COMPOSITE, 1, 0);
+    CK(desk != NULL, "agrégateur Bureau créé");
+    int desk_i = (int)(desk - m.agg);
+    rc = pkm_agg_input_add(&m, desk_i, kbd_fn, reason, sizeof(reason));
+    CK(rc >= 0, "clavier physique→agrégateur accepté");
+    rc = pkm_agg_input_add(&m, desk_i, mouse_fn, reason, sizeof(reason));
+    CK(rc >= 0, "souris physique→même agrégateur acceptée");
+    rc = pkm_agg_input_validate(&m, desk_i, pad_fn, reason, sizeof(reason));
+    CK(rc == PKL_ERR_PROFILE, "manette→agrégateur composite refusée");
+    rc = pkm_agg_link_add(&m, desk_i, PKT_USB_PICO, pc2, 0, "", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agrégateur→pico accepté");
+    rc = pkm_agg_link_add(&m, desk_i, PKT_BT_ZERO, pc1, 1, "", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agrégateur→bluetooth en repli accepté");
+    rc = pkm_agg_link_validate(&m, desk_i, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_UNSUPPORTED, "agrégateur→usbip réel refusé");
+    CK(pkm_agg_del(&m, "desk") == 0, "suppression agrégateur neutralise ses liens");
+
     /* noms */
     CK(!strcmp(pks_name(PKS_TESTED), "tested"), "pks_name");
     CK(!strcmp(pku_state_name(PKU_ATTACHED), "attached"), "pku_state");

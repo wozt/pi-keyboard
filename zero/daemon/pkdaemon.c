@@ -121,6 +121,10 @@ static char sc_wireless[64] = "pause+2";
 static char sc_both[64] = "pause+3";
 static char sc_cycle[64] = "pause+0";
 static char sc_btpair[64] = "pause+b";
+/* Le graphe déclaratif est volontairement séparé du routeur historique :
+ * il permet de préparer et persister la topologie sans détourner un clavier
+ * de production tant que le moteur multi-agrégateur n'est pas livré. */
+static struct pkg_graph_config graph_cfg;
 
 /* UART TX ring buffer, static memory only */
 static uint8_t txbuf[PKD_UART_TXBUF];
@@ -1553,8 +1557,119 @@ static void router_attach_udp(struct pkrt_pc *pc, const char *hostport) {
     ep_udp_slot[pi][ep] = slot;
 }
 
+static int graph_cfg_agg_index(const char *id) {
+    for (int i = 0; i < graph_cfg.agg_count; i++)
+        if (!strcmp(graph_cfg.agg[i].id, id)) return i;
+    return -1;
+}
+
+static int graph_cfg_profile(const char *name) {
+    for (int i = 0; i < PKAGG_PROFILE_COUNT; i++)
+        if (!strcmp(name, pkagg_profile_name(i))) return i;
+    return -1;
+}
+
+static int graph_cfg_add_agg(const char *id, const char *name, const char *profile) {
+    int p = graph_cfg_profile(profile);
+    if (!id[0] || !name[0] || p < 0) return -1;
+    int i = graph_cfg_agg_index(id);
+    if (i < 0) {
+        if (graph_cfg.agg_count >= PKM_MAX_AGGS - 1) return -1;
+        i = graph_cfg.agg_count++;
+    }
+    snprintf(graph_cfg.agg[i].id, sizeof(graph_cfg.agg[i].id), "%s", id);
+    snprintf(graph_cfg.agg[i].name, sizeof(graph_cfg.agg[i].name), "%s", name);
+    graph_cfg.agg[i].profile = (uint8_t)p;
+    graph_cfg.agg[i].enabled = 1;
+    return 0;
+}
+
+static int graph_cfg_del_agg(const char *id) {
+    int ai = graph_cfg_agg_index(id);
+    if (ai < 0) return -1;
+    memmove(&graph_cfg.agg[ai], &graph_cfg.agg[ai + 1],
+            (size_t)(graph_cfg.agg_count - ai - 1) * sizeof(graph_cfg.agg[0]));
+    graph_cfg.agg_count--;
+    for (int i = graph_cfg.input_count - 1; i >= 0; i--)
+        if (!strcmp(graph_cfg.input[i].agg_id, id)) {
+            memmove(&graph_cfg.input[i], &graph_cfg.input[i + 1],
+                    (size_t)(graph_cfg.input_count - i - 1) * sizeof(graph_cfg.input[0]));
+            graph_cfg.input_count--;
+        }
+    for (int i = graph_cfg.output_count - 1; i >= 0; i--)
+        if (!strcmp(graph_cfg.output[i].agg_id, id)) {
+            memmove(&graph_cfg.output[i], &graph_cfg.output[i + 1],
+                    (size_t)(graph_cfg.output_count - i - 1) * sizeof(graph_cfg.output[0]));
+            graph_cfg.output_count--;
+        }
+    return 0;
+}
+
+static int graph_cfg_add_input(const char *agg, const char *fn) {
+    if (graph_cfg_agg_index(agg) < 0 || !fn[0]) return -1;
+    for (int i = 0; i < graph_cfg.input_count; i++)
+        if (!strcmp(graph_cfg.input[i].agg_id, agg) && !strcmp(graph_cfg.input[i].fn_id, fn))
+            return 0;
+    if (graph_cfg.input_count >= PKM_MAX_AGG_INPUTS) return -1;
+    struct pkg_agg_input_def *d = &graph_cfg.input[graph_cfg.input_count++];
+    snprintf(d->agg_id, sizeof(d->agg_id), "%s", agg);
+    snprintf(d->fn_id, sizeof(d->fn_id), "%s", fn);
+    return 0;
+}
+
+static int graph_cfg_add_output(const char *agg, const char *tr, const char *pc,
+                                const char *target, int backup) {
+    if (graph_cfg_agg_index(agg) < 0 || !tr[0] || !pc[0]) return -1;
+    for (int i = 0; i < graph_cfg.output_count; i++)
+        if (!strcmp(graph_cfg.output[i].agg_id, agg) &&
+            !strcmp(graph_cfg.output[i].transport, tr) &&
+            !strcmp(graph_cfg.output[i].pc_id, pc)) return 0;
+    if (graph_cfg.output_count >= PKM_MAX_LINKS) return -1;
+    struct pkg_agg_output_def *d = &graph_cfg.output[graph_cfg.output_count++];
+    snprintf(d->agg_id, sizeof(d->agg_id), "%s", agg);
+    snprintf(d->transport, sizeof(d->transport), "%s", tr);
+    snprintf(d->pc_id, sizeof(d->pc_id), "%s", pc);
+    snprintf(d->target, sizeof(d->target), "%s", target ? target : "");
+    d->backup = backup ? 1 : 0;
+    return 0;
+}
+
 static void config_apply(const char *key, const char *val) {
-    if (!strcmp(key, "mode")) {
+    if (!strcmp(key, "graph_schema")) {
+        /* réservé aux migrations futures; le format actuel est v1 */
+    } else if (!strcmp(key, "agg")) {
+        char buf[PKM_ID_LEN + PKM_NAME_LEN + 32];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (a && b) { *a = *b = 0; graph_cfg_add_agg(buf, a + 1, b + 1); }
+    } else if (!strcmp(key, "agginput")) {
+        char buf[PKM_ID_LEN * 2 + 2];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *p = strchr(buf, '|');
+        if (p) { *p = 0; graph_cfg_add_input(buf, p + 1); }
+    } else if (!strcmp(key, "aggout")) {
+        char buf[PKM_ID_LEN * 2 + PKM_ADDR_LEN + 40];
+        char *f[5] = {0}; int nf = 0;
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *p = buf;
+        while (p && nf < 5) {
+            f[nf++] = p;
+            p = strchr(p, '|');
+            if (p) *p++ = 0;
+        }
+        if (nf == 5) graph_cfg_add_output(f[0], f[1], f[2], f[3], atoi(f[4]));
+    } else if (!strcmp(key, "pcmeta")) {
+        char buf[PKM_ID_LEN + PKM_ADDR_LEN + 32];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (a && b && graph_cfg.pc_meta_count < PKM_MAX_PCS) {
+            *a = *b = 0;
+            struct pkg_pc_meta *m = &graph_cfg.pc_meta[graph_cfg.pc_meta_count++];
+            snprintf(m->id, sizeof(m->id), "%.*s", (int)sizeof(m->id) - 1, buf);
+            snprintf(m->addr, sizeof(m->addr), "%s", a + 1);
+            snprintf(m->os, sizeof(m->os), "%s", b + 1);
+        }
+    } else if (!strcmp(key, "mode")) {
         if (!strcmp(val, "wireless")) mode = MODE_WIRELESS;
         else if (!strcmp(val, "both")) mode = MODE_BOTH;
         else mode = MODE_WIRED;
@@ -1657,6 +1772,20 @@ static void config_save(void) {
         f = fopen(tmp, "w");
         if (!f) return;
     }
+    fprintf(f, "graph_schema=1\n");
+    for (int i = 0; i < graph_cfg.agg_count; i++)
+        fprintf(f, "agg=%s|%s|%s\n", graph_cfg.agg[i].id, graph_cfg.agg[i].name,
+                pkagg_profile_name(graph_cfg.agg[i].profile));
+    for (int i = 0; i < graph_cfg.input_count; i++)
+        fprintf(f, "agginput=%s|%s\n", graph_cfg.input[i].agg_id,
+                graph_cfg.input[i].fn_id);
+    for (int i = 0; i < graph_cfg.output_count; i++)
+        fprintf(f, "aggout=%s|%s|%s|%s|%d\n", graph_cfg.output[i].agg_id,
+                graph_cfg.output[i].transport, graph_cfg.output[i].pc_id,
+                graph_cfg.output[i].target, graph_cfg.output[i].backup);
+    for (int i = 0; i < graph_cfg.pc_meta_count; i++)
+        fprintf(f, "pcmeta=%s|%s|%s\n", graph_cfg.pc_meta[i].id,
+                graph_cfg.pc_meta[i].addr, graph_cfg.pc_meta[i].os);
     fprintf(f, "mode=%s\n", mode_name(mode));
     fprintf(f, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
     for (int i = 0; i < udp_target_count; i++)
@@ -1811,7 +1940,7 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
             if (strstr(e->d_name, "usbip-vudc")) { st->usbip_vudc = 1; break; }
         closedir(ud);
     }
-    pkg_build(m, gin, n_in, &router, st);
+    pkg_build(m, gin, n_in, &router, st, &graph_cfg);
 }
 
 /* résout src → (dev_idx, fn_idx), pc_id → pc_idx, transport → tr dans m */
@@ -1906,6 +2035,93 @@ static void control_handle_command(int fd, char *line) {
         else
             control_reply(fd, "{\"error\":\"graph too large\"}");
         control_reply(fd, "\n");
+    } else if (!strncmp(line, "AGGADD ", 7)) {
+        char buf[192];
+        snprintf(buf, sizeof(buf), "%s", line + 7);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (!a || !b) { control_reply(fd, "ERR syntax\n"); return; }
+        *a = *b = 0;
+        if (graph_cfg_add_agg(buf, a + 1, b + 1) < 0)
+            control_reply(fd, "ERR invalid or full\n");
+        else { config_save(); control_reply(fd, "OK declarative aggregator saved\n"); }
+    } else if (!strncmp(line, "AGGDEL ", 7)) {
+        if (graph_cfg_del_agg(line + 7) < 0) control_reply(fd, "ERR unknown aggregator\n");
+        else { config_save(); control_reply(fd, "OK aggregator removed\n"); }
+    } else if (!strncmp(line, "AGGINPUTADD ", 12)) {
+        char buf[PKM_ID_LEN * 2 + 4], reason[PKM_REASON_LEN];
+        snprintf(buf, sizeof(buf), "%s", line + 12);
+        char *sep = strchr(buf, '|');
+        if (!sep) { control_reply(fd, "ERR syntax\n"); return; }
+        *sep = 0;
+        struct pkmodel m; struct pkg_state st;
+        graph_build_current(&m, &st);
+        struct pkagg *a = pkm_agg_find(&m, buf);
+        int fi = -1;
+        for (int i = 0; i < m.fn_count; i++) if (!strcmp(m.fn[i].id, sep + 1)) fi = i;
+        int rc = a && fi >= 0 ? pkm_agg_input_validate(&m, (int)(a - m.agg), fi,
+                                                        reason, sizeof(reason)) : PKL_ERR_BADARG;
+        if (rc != PKL_OK) {
+            if (!reason[0]) snprintf(reason, sizeof(reason), "source or aggregator unknown");
+            char out[160]; snprintf(out, sizeof(out), "ERR %s : %s\n", pkl_rc_name(rc), reason);
+            control_reply(fd, out);
+        } else if (graph_cfg_add_input(buf, sep + 1) < 0) {
+            control_reply(fd, "ERR unable to save input\n");
+        } else { config_save(); control_reply(fd, "OK declarative input saved\n"); }
+    } else if (!strncmp(line, "AGGOUTADD ", 10)) {
+        char buf[360], *f[5] = {0}; int nf = 0;
+        snprintf(buf, sizeof(buf), "%s", line + 10);
+        char *p = buf;
+        while (p && nf < 5) { f[nf++] = p; p = strchr(p, '|'); if (p) *p++ = 0; }
+        if (nf != 5) { control_reply(fd, "ERR syntax\n"); return; }
+        struct pkmodel m; struct pkg_state st;
+        graph_build_current(&m, &st);
+        struct pkagg *a = pkm_agg_find(&m, f[0]);
+        int pi = -1, tr = -1;
+        for (int i = 0; i < m.pc_count; i++) if (!strcmp(m.pc[i].id, f[2])) pi = i;
+        for (int i = 0; i < PKT_COUNT; i++) if (!strcmp(pkt_name(i), f[1])) tr = i;
+        char reason[PKM_REASON_LEN];
+        int rc = a && pi >= 0 && tr >= 0 ? pkm_agg_link_validate(&m, (int)(a - m.agg), tr,
+                                      pi, atoi(f[4]), reason, sizeof(reason)) : PKL_ERR_BADARG;
+        if (rc != PKL_OK) {
+            if (!reason[0]) snprintf(reason, sizeof(reason), "aggregator, transport or pc unknown");
+            char out[160]; snprintf(out, sizeof(out), "ERR %s : %s\n", pkl_rc_name(rc), reason);
+            control_reply(fd, out);
+        } else if (graph_cfg_add_output(f[0], f[1], f[2], f[3], atoi(f[4])) < 0) {
+            control_reply(fd, "ERR unable to save output\n");
+        } else { config_save(); control_reply(fd, "OK declarative output saved (not applied)\n"); }
+    } else if (!strncmp(line, "AGGOUTDEL ", 10)) {
+        char buf[PKM_ID_LEN * 2 + 32];
+        snprintf(buf, sizeof(buf), "%s", line + 10);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (!a || !b) { control_reply(fd, "ERR syntax\n"); return; }
+        *a = *b = 0;
+        int found = -1;
+        for (int i = 0; i < graph_cfg.output_count; i++)
+            if (!strcmp(graph_cfg.output[i].agg_id, buf) && !strcmp(graph_cfg.output[i].transport, a + 1) &&
+                !strcmp(graph_cfg.output[i].pc_id, b + 1)) { found = i; break; }
+        if (found < 0) control_reply(fd, "ERR unknown link\n");
+        else {
+            memmove(&graph_cfg.output[found], &graph_cfg.output[found + 1],
+                    (size_t)(graph_cfg.output_count - found - 1) * sizeof(graph_cfg.output[0]));
+            graph_cfg.output_count--; config_save(); control_reply(fd, "OK\n");
+        }
+    } else if (!strncmp(line, "PCNEW ", 6)) {
+        char buf[PKM_NAME_LEN + PKM_ADDR_LEN + 32];
+        snprintf(buf, sizeof(buf), "%s", line + 6);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (!a || !b) { control_reply(fd, "ERR syntax\n"); return; }
+        *a = *b = 0;
+        char id[PKRT_ID_LEN]; int n = 1;
+        do { snprintf(id, sizeof(id), "pc-%d", n++); } while (pkrt_pc_find(&router, id) && n < 1000);
+        if (!pkrt_pc_add(&router, id, buf) || graph_cfg.pc_meta_count >= PKM_MAX_PCS) {
+            control_reply(fd, "ERR pc full\n"); return;
+        }
+        struct pkg_pc_meta *meta = &graph_cfg.pc_meta[graph_cfg.pc_meta_count++];
+        snprintf(meta->id, sizeof(meta->id), "%s", id);
+        snprintf(meta->addr, sizeof(meta->addr), "%s", a + 1);
+        snprintf(meta->os, sizeof(meta->os), "%s", b + 1);
+        config_save();
+        char out[96]; snprintf(out, sizeof(out), "OK id=%s\n", id); control_reply(fd, out);
     } else if (!strncmp(line, "LINKVAL ", 8)) {
         /* LINKVAL <srcid>|<transport>|<pcid>[|backup] — validation pure */
         char buf[256], reason[PKM_REASON_LEN] = {0};

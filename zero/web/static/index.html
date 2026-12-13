@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0005r2">
+<link rel="stylesheet" href="/style.css?v=0006">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -41,13 +41,12 @@
   <button class="tab" data-tab="admin">Administration</button>
 </nav>
 <main>
-  <section id="tab-patchbay" class="cadre patchbay">
+  <section id="tab-patchbay" class="cadre patchbay tab-pane active">
     <div class="pb-head">
-      <span class="pb-profils">profil :</span>
-      <button class="mode-btn profil" data-mode="wired"><b>Filaire</b><span>USB uniquement</span></button>
-      <button class="mode-btn profil" data-mode="wireless"><b>Sans fil</b><span>réseau</span></button>
-      <button class="mode-btn profil" data-mode="both"><b>Simultané</b><span>usb + réseau</span></button>
-      <span class="hint" id="pb-profil-hint"></span>
+      <button id="pb-add-pc" class="action">+ Ajouter un PC</button>
+      <button id="pb-add-agg" class="action">+ Ajouter un agrégateur</button>
+      <button id="pb-fit" class="mini">ajuster la vue</button>
+      <button id="pb-reset" class="mini">organiser automatiquement</button>
       <span class="pb-legend">
         <i style="background:#4ecb8d"></i>usb pico
         <i style="background:#6ea8fe"></i>udp
@@ -63,10 +62,6 @@
           <div id="pb-node-layer"></div>
         </div>
         <div id="pb-toast"></div>
-        <div id="pb-bar">
-          <button id="pb-fit" class="mini">ajuster</button>
-          <button id="pb-reset" class="mini">disposition auto</button>
-        </div>
       </div>
       <aside id="pb-inspector">
         <h3>patchbay</h3>
@@ -75,13 +70,9 @@
     </div>
   </section>
 
-  <section id="tab-machines" class="cadre"><h2 class="cadre-titre">Machines</h2>
+  <section id="tab-machines" class="cadre tab-pane"><h2 class="cadre-titre">Machines</h2>
     <h2>PC destinataires</h2>
-    <div class="modes">
-      <button class="mode-btn" id="rm-single"><b>PC actif unique</b><span>un seul destinataire à la fois</span></button>
-      <button class="mode-btn" id="rm-broadcast"><b>Diffusion multi-PC</b><span>les PC cochés reçoivent tous</span></button>
-    </div>
-    <p class="hint">Mode de routage : <b id="pcs-routemode">?</b> — PC actif : <b id="pcs-active">?</b></p>
+    <p class="hint">Les destinations et transports se définissent dans le graphe. Les réglages de priorités historiques restent disponibles ici pendant la migration.</p>
     <div id="pcs-list"></div>
 
     <h2>Ajouter un PC</h2>
@@ -113,7 +104,7 @@
     <span id="net-result"></span>
   </section>
 
-  <section id="tab-diag" class="cadre"><h2 class="cadre-titre">Diagnostics</h2>
+  <section id="tab-diag" class="cadre tab-pane"><h2 class="cadre-titre">Diagnostics</h2>
     <div class="grid" id="dash-cards"></div>
     <h2>Périphériques capturés par le daemon</h2>
     <table id="dev-table"><thead><tr><th>Slot</th><th>Nom</th><th>Type</th><th>Événements</th><th>REL</th></tr></thead><tbody></tbody></table>
@@ -134,7 +125,7 @@
     <pre id="adm-logs" class="logs">(chargement…)</pre>
   </section>
 
-  <section id="tab-admin" class="cadre"><h2 class="cadre-titre">Administration</h2>
+  <section id="tab-admin" class="cadre tab-pane"><h2 class="cadre-titre">Administration</h2>
     <h2>Raccourcis clavier</h2>
     <div class="info-box">La touche <b>Pause/Attn</b> est notre touche Fn virtuelle : elle n'est jamais transmise aux destinataires, elle sert exclusivement de modificateur système.</div>
     <table class="sc-table">
@@ -171,8 +162,8 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0005r2"></script>
-<script src="/patchbay.js?v=0005r2"></script>
+<script src="/app.js?v=0006"></script>
+<script src="/patchbay.js?v=0006"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

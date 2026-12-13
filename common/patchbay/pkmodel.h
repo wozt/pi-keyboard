@@ -13,9 +13,11 @@
 
 #define PKM_MAX_DEVS   16
 #define PKM_MAX_FNS    48
+#define PKM_MAX_AGGS   8
+#define PKM_MAX_AGG_INPUTS 64
 #define PKM_MAX_PCS    8
 #define PKM_MAX_LINKS  64
-#define PKM_ID_LEN     40
+#define PKM_ID_LEN     64
 #define PKM_NAME_LEN   64
 #define PKM_ADDR_LEN   96
 #define PKM_REASON_LEN 96
@@ -28,6 +30,33 @@ struct pkfn {
     uint8_t active;               /* slot utilisé */
     int     dev;                  /* index du périphérique parent */
     char    name[PKM_NAME_LEN];
+};
+
+/* Un agrégateur n'est pas un périphérique USB.  Il représente la
+ * composition logique des rapports HID avant qu'un transport les expose.
+ * Le moteur de production ne consomme pour l'instant que l'agrégateur de
+ * compatibilité créé depuis la configuration historique. */
+enum pkagg_profile {
+    PKAGG_HID_COMPOSITE = 0,  /* clavier + souris + consumer */
+    PKAGG_KEYBOARD,
+    PKAGG_MOUSE,
+    PKAGG_GAMEPAD,            /* prévu, pas encore routable */
+    PKAGG_PROFILE_COUNT
+};
+
+struct pkagg {
+    char    id[PKM_ID_LEN];
+    char    name[PKM_NAME_LEN];
+    uint8_t active;
+    uint8_t enabled;
+    uint8_t profile;           /* enum pkagg_profile */
+    uint8_t runtime;           /* 1 = appliqué par le routeur actuel */
+};
+
+struct pkagg_input {
+    uint8_t active;
+    int     agg;
+    int     fn;
 };
 
 struct pkdevice {
@@ -62,12 +91,13 @@ struct pkpc {
     char    id[PKM_ID_LEN];
     char    name[PKM_NAME_LEN];
     char    addr[PKM_ADDR_LEN];   /* dns/ip */
+    char    os[24];               /* métadonnée déclarative */
     uint8_t active;
     uint8_t online;
     uint32_t transports_mask;     /* bit PKT_* : transports utilisables par ce pc */
 };
 
-#define PKM_LINK_ID_LEN 96          /* "<src>.<transport>><pc>" */
+#define PKM_LINK_ID_LEN 160         /* "<src>.<transport>><pc>" */
 
 /* une liaison du graphe : fonction → transport logique → pc,
  * ou périphérique entier → USBIP_REAL → pc */
@@ -79,17 +109,21 @@ struct pklink {
     int     fn;                   /* >=0 : source = fonction (logique) */
     int     dev;                  /* >=0 : source = périphérique (brut) ;
                                        toujours renseigné (dev de la fn) */
+    int     agg;                  /* >=0 : source = agrégateur HID */
     int     pc;                   /* pc destinataire */
     char    target[PKM_ADDR_LEN]; /* udp host:port, bt addr, usbip vudc… */
     uint8_t proven;               /* retour de santé observé */
+    uint8_t runtime;              /* 1 = appliqué par le routeur actuel */
 };
 
 struct pkmodel {
     struct pkdevice dev[PKM_MAX_DEVS];
     struct pkfn     fn[PKM_MAX_FNS];
+    struct pkagg    agg[PKM_MAX_AGGS];
+    struct pkagg_input agg_input[PKM_MAX_AGG_INPUTS];
     struct pkpc     pc[PKM_MAX_PCS];
     struct pklink   link[PKM_MAX_LINKS];
-    int dev_count, fn_count, pc_count, link_count;
+    int dev_count, fn_count, agg_count, agg_input_count, pc_count, link_count;
 };
 
 /* codes de retour de la validation — chacun a un message expliqué */
@@ -104,6 +138,7 @@ enum pkl_rc {
     PKL_ERR_DUP_INJECT,         /* deux liaisons primaires fn→même pc */
     PKL_ERR_STORAGE_BUSY,       /* volumes montés — démontage requis */
     PKL_ERR_HUB,                /* hub non exportable */
+    PKL_ERR_PROFILE,            /* port incompatible avec le profil HID */
     PKL_ERR_FULL,
     PKL_ERR_BADARG
 };
@@ -116,6 +151,15 @@ struct pkdevice *pkm_dev_add(struct pkmodel *m, const char *id,
 struct pkdevice *pkm_dev_find(struct pkmodel *m, const char *id);
 struct pkfn     *pkm_fn_add(struct pkmodel *m, const char *id, int kind,
                           int dev, const char *name);
+struct pkagg    *pkm_agg_add(struct pkmodel *m, const char *id,
+                           const char *name, int profile, int enabled,
+                           int runtime);
+struct pkagg    *pkm_agg_find(struct pkmodel *m, const char *id);
+int pkm_agg_del(struct pkmodel *m, const char *id);
+int pkm_agg_input_validate(const struct pkmodel *m, int agg_idx, int fn_idx,
+                           char *reason, int reason_len);
+int pkm_agg_input_add(struct pkmodel *m, int agg_idx, int fn_idx,
+                      char *reason, int reason_len);
 struct pkpc     *pkm_pc_add(struct pkmodel *m, const char *id,
                           const char *name, const char *addr);
 
@@ -132,7 +176,15 @@ int pkm_link_add(struct pkmodel *m, int dev_idx, int fn_idx,
                  const char *target, char *reason, int reason_len);
 int pkm_link_del(struct pkmodel *m, const char *link_id);
 
+/* Liaison agrégateur → transport HID logique → PC. */
+int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
+                          int pc_idx, int backup, char *reason, int reason_len);
+int pkm_agg_link_add(struct pkmodel *m, int agg_idx, int transport, int pc_idx,
+                     int backup, const char *target, int runtime,
+                     char *reason, int reason_len);
+
 const char *pkl_rc_name(int rc);
 const char *pku_state_name(int state);
+const char *pkagg_profile_name(int profile);
 
 #endif

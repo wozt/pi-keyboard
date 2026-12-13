@@ -585,6 +585,68 @@ static void route_api(request_t *r) {
         return;
     }
 
+    if (is_post && !strcmp(path, "/api/aggregator")) {
+        char op[16] = {0}, id[64] = {0}, name[96] = {0}, profile[32] = {0};
+        json_get_string(r->body, "op", op, sizeof(op));
+        json_get_string(r->body, "id", id, sizeof(id));
+        json_get_string(r->body, "name", name, sizeof(name));
+        json_get_string(r->body, "profile", profile, sizeof(profile));
+        bool clean = (!strcmp(op, "add") || !strcmp(op, "del")) && id[0];
+        const char *fields[] = { id, name, profile };
+        for (int i = 0; i < 3 && clean; i++) for (const char *c = fields[i]; *c; c++)
+            if ((unsigned char)*c < 32 || *c == '|' || *c == '"') clean = false;
+        if (!clean || (!strcmp(op, "add") && (!name[0] || !profile[0]))) {
+            send_json(r->fd, 400, "{\"error\":\"rejected\"}"); return;
+        }
+        char cmd[280], reply[512];
+        if (!strcmp(op, "add")) snprintf(cmd, sizeof(cmd), "AGGADD %s|%s|%s", id, name, profile);
+        else snprintf(cmd, sizeof(cmd), "AGGDEL %s", id);
+        if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) snprintf(reply, sizeof(reply), "daemon offline");
+        char esc[1100], resp[1200]; json_escape(esc, sizeof(esc), reply, strlen(reply));
+        snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc); send_json(r->fd, 200, resp);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/aggregation-link")) {
+        char op[16] = {0}, agg[64] = {0}, fn[64] = {0}, tr[24] = {0}, pc[64] = {0}, target[128] = {0};
+        char backup[8] = {0};
+        json_get_string(r->body, "op", op, sizeof(op)); json_get_string(r->body, "agg", agg, sizeof(agg));
+        json_get_string(r->body, "fn", fn, sizeof(fn)); json_get_string(r->body, "transport", tr, sizeof(tr));
+        json_get_string(r->body, "pc", pc, sizeof(pc)); json_get_string(r->body, "target", target, sizeof(target));
+        json_get_string(r->body, "backup", backup, sizeof(backup));
+        bool input = !strcmp(op, "input-add"), output = !strcmp(op, "output-add"), del = !strcmp(op, "output-del");
+        bool clean = (input || output || del) && agg[0];
+        const char *fields[] = { agg, fn, tr, pc, target };
+        for (int i = 0; i < 5 && clean; i++) for (const char *c = fields[i]; *c; c++)
+            if ((unsigned char)*c < 32 || *c == '|' || *c == '"') clean = false;
+        if (!clean || (input && !fn[0]) || ((output || del) && (!tr[0] || !pc[0]))) {
+            send_json(r->fd, 400, "{\"error\":\"rejected\"}"); return;
+        }
+        char cmd[420], reply[512];
+        if (input) snprintf(cmd, sizeof(cmd), "AGGINPUTADD %s|%s", agg, fn);
+        else if (output) snprintf(cmd, sizeof(cmd), "AGGOUTADD %s|%s|%s|%s|%d", agg, tr, pc, target, atoi(backup));
+        else snprintf(cmd, sizeof(cmd), "AGGOUTDEL %s|%s|%s", agg, tr, pc);
+        if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) snprintf(reply, sizeof(reply), "daemon offline");
+        char esc[1100], resp[1200]; json_escape(esc, sizeof(esc), reply, strlen(reply));
+        snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc); send_json(r->fd, 200, resp);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/pc")) {
+        char name[96] = {0}, addr[128] = {0}, os[32] = {0};
+        json_get_string(r->body, "name", name, sizeof(name)); json_get_string(r->body, "addr", addr, sizeof(addr));
+        json_get_string(r->body, "os", os, sizeof(os));
+        bool clean = name[0]; const char *fields[] = { name, addr, os };
+        for (int i = 0; i < 3 && clean; i++) for (const char *c = fields[i]; *c; c++)
+            if ((unsigned char)*c < 32 || *c == '|' || *c == '"') clean = false;
+        if (!clean) { send_json(r->fd, 400, "{\"error\":\"rejected\"}"); return; }
+        char cmd[300], reply[512]; snprintf(cmd, sizeof(cmd), "PCNEW %s|%s|%s", name, addr, os);
+        if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) snprintf(reply, sizeof(reply), "daemon offline");
+        char esc[1100], resp[1200]; json_escape(esc, sizeof(esc), reply, strlen(reply));
+        snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc); send_json(r->fd, 200, resp);
+        return;
+    }
+
     if (is_post && !strcmp(path, "/api/link")) {
         /* validation/création de liaisons du patchbay — commandes dédiées */
         char op[16] = {0}, src[96] = {0}, tr[24] = {0}, pc[48] = {0};

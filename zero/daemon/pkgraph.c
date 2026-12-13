@@ -181,7 +181,9 @@ static void attach_captured(struct pkmodel *m,
         for (int kind = 0; kind < PKFN_COUNT; kind++) {
             if (!(in->fns & (1u << kind))) continue;
             char fid[PKM_ID_LEN];
-            snprintf(fid, sizeof(fid), "%s:%s", in->busid, pkfn_name(kind));
+            /* L'identité visible dans le graphe est celle du périphérique,
+             * pas eventX. Le busid ne sert qu'à rattacher l'evdev courant. */
+            snprintf(fid, sizeof(fid), "%s:%s", d->id, pkfn_name(kind));
             /* déduplique : plusieurs noeuds evdev, même fonction */
             int dup = 0;
             for (int k = 0; k < m->fn_count; k++)
@@ -215,9 +217,12 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
                 p->transports_mask |= (1u << rt_to_pkt[t]);
         }
     }
-    /* liaisons dérivées de l'état effectif du moteur : un câble par
-     * (périphérique capturé, endpoint activé, pc) — la granularité par
-     * fonction est l'étape C ; aujourd'hui le moteur route par pc. */
+    /* Le routeur historique traite les sources HID ensemble. On le rend
+     * explicite sous l'agrégateur « legacy-hid », au lieu de faire croire
+     * qu'un clavier physique produit une souris ou du consumer control. */
+    struct pkagg *legacy = pkm_agg_find(m, "legacy-hid");
+    if (!legacy) return;
+    int agg_idx = (int)(legacy - m->agg);
     for (int i = 0; i < r->pc_count; i++) {
         const struct pkrt_pc *rp = &r->pc[i];
         int pc_idx = -1;
@@ -227,61 +232,103 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
         /* chemin usb physique : le pc marqué usb_owner reçoit les
          * fonctions capturées via le pico quand le transport est sain */
         if (rp->usb_owner && r->usb_enabled && r->usb_healthy) {
-            for (int f = 0; f < m->fn_count && m->link_count < PKM_MAX_LINKS; f++) {
-                if (!m->fn[f].active) continue;
-                struct pklink *l = &m->link[m->link_count];
-                memset(l, 0, sizeof(*l));
-                l->active = 1;
-                l->transport = PKT_USB_PICO;
-                l->backup = (rp->cur != -2);
-                l->fn = f;
-                l->dev = m->fn[f].dev;
-                l->pc = pc_idx;
-                l->proven = (rp->cur == -2);
-                snprintf(l->id, sizeof(l->id), "%s.usb-pico>%s",
-                         m->fn[f].id, rp->id);
-                m->link_count++;
-            }
+            char reason[PKM_REASON_LEN];
+            int li = pkm_agg_link_add(m, agg_idx, PKT_USB_PICO, pc_idx,
+                                      rp->cur != -2, "", 1, reason, sizeof(reason));
+            if (li >= 0) m->link[li].proven = (rp->cur == -2);
         }
         for (int e = 0; e < rp->ep_count; e++) {
             if (!rp->ep[e].enabled) continue;
             int t = rp->ep[e].type;
             if (t < 0 || t >= PKRT_TYPE_COUNT) continue;
             int tr = rt_to_pkt[t];
-            /* une liaison par fonction capturée : le graphe montre la
-             * granularité cible (étape C) ; le moteur route aujourd'hui
-             * toutes les fonctions ensemble vers la cible choisie. */
-            for (int f = 0; f < m->fn_count; f++) {
-                if (!m->fn[f].active) continue;
-                if (m->link_count >= PKM_MAX_LINKS) break;
-                struct pklink *l = &m->link[m->link_count];
-                memset(l, 0, sizeof(*l));
-                l->active = 1;
-                l->transport = (uint8_t)tr;
-                l->backup = (rp->cur != e);
-                l->fn = f;
-                l->dev = m->fn[f].dev;
-                l->pc = pc_idx;
-                l->proven = (rp->cur == e);
-                snprintf(l->target, sizeof(l->target), "%s", rp->ep[e].target);
-                snprintf(l->id, sizeof(l->id), "%s.%s>%s",
-                         m->fn[f].id, pkt_name(tr), rp->id);
-                m->link_count++;
-            }
+            char reason[PKM_REASON_LEN];
+            int li = pkm_agg_link_add(m, agg_idx, tr, pc_idx,
+                                      rp->cur != e, rp->ep[e].target, 1,
+                                      reason, sizeof(reason));
+            if (li >= 0) m->link[li].proven = (rp->cur == e);
         }
+    }
+}
+
+static int transport_from_name(const char *name)
+{
+    for (int i = 0; i < PKT_COUNT; i++)
+        if (!strcmp(name, pkt_name(i))) return i;
+    return -1;
+}
+
+static int pc_index(const struct pkmodel *m, const char *id)
+{
+    for (int i = 0; i < m->pc_count; i++)
+        if (m->pc[i].active && !strcmp(m->pc[i].id, id)) return i;
+    return -1;
+}
+
+static int fn_index(const struct pkmodel *m, const char *id)
+{
+    for (int i = 0; i < m->fn_count; i++)
+        if (m->fn[i].active && !strcmp(m->fn[i].id, id)) return i;
+    return -1;
+}
+
+static void attach_configured_aggregators(struct pkmodel *m,
+                                          const struct pkg_graph_config *cfg)
+{
+    if (!cfg) return;
+    for (int i = 0; i < cfg->agg_count; i++)
+        pkm_agg_add(m, cfg->agg[i].id, cfg->agg[i].name, cfg->agg[i].profile,
+                    cfg->agg[i].enabled, 0);
+    for (int i = 0; i < cfg->input_count; i++) {
+        struct pkagg *a = pkm_agg_find(m, cfg->input[i].agg_id);
+        int fi = fn_index(m, cfg->input[i].fn_id);
+        char reason[PKM_REASON_LEN];
+        if (a && fi >= 0) pkm_agg_input_add(m, (int)(a - m->agg), fi,
+                                             reason, sizeof(reason));
+    }
+    for (int i = 0; i < cfg->pc_meta_count; i++) {
+        int pi = pc_index(m, cfg->pc_meta[i].id);
+        if (pi >= 0) {
+            snprintf(m->pc[pi].addr, sizeof(m->pc[pi].addr), "%s",
+                     cfg->pc_meta[i].addr);
+            snprintf(m->pc[pi].os, sizeof(m->pc[pi].os), "%s",
+                     cfg->pc_meta[i].os);
+        }
+    }
+    for (int i = 0; i < cfg->output_count; i++) {
+        struct pkagg *a = pkm_agg_find(m, cfg->output[i].agg_id);
+        int pi = pc_index(m, cfg->output[i].pc_id);
+        int tr = transport_from_name(cfg->output[i].transport);
+        char reason[PKM_REASON_LEN];
+        if (a && pi >= 0 && tr >= 0)
+            pkm_agg_link_add(m, (int)(a - m->agg), tr, pi,
+                             cfg->output[i].backup, cfg->output[i].target, 0,
+                             reason, sizeof(reason));
     }
 }
 
 void pkg_build(struct pkmodel *m,
                const struct pkg_input *inputs, int n_inputs,
                const struct pkrouter *router,
-               const struct pkg_state *st)
+               const struct pkg_state *st,
+               const struct pkg_graph_config *cfg)
 {
     (void)st;
     pkm_init(m);
     usb_scan(m);
     attach_captured(m, inputs, n_inputs);
+    struct pkagg *legacy = pkm_agg_add(m, "legacy-hid",
+                                       "Routage historique", PKAGG_HID_COMPOSITE,
+                                       1, 1);
+    if (legacy) {
+        int ai = (int)(legacy - m->agg);
+        for (int i = 0; i < m->fn_count; i++) {
+            char reason[PKM_REASON_LEN];
+            (void)pkm_agg_input_add(m, ai, i, reason, sizeof(reason));
+        }
+    }
     attach_router(m, router);
+    attach_configured_aggregators(m, cfg);
 }
 
 /* ---------- json ---------- */
@@ -326,6 +373,31 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
         n += snprintf(buf + n, cap - n, "]}");
         if (n >= cap) return -1;
     }
+    n += snprintf(buf + n, cap - n, "],\"aggregators\":[");
+    {
+        int first = 1;
+        for (int i = 0; i < m->agg_count; i++) {
+            const struct pkagg *a = &m->agg[i];
+            if (!a->active) continue;
+            jesc(esc, sizeof(esc), a->name);
+            n += snprintf(buf + n, cap - n,
+                          "%s{\"id\":\"%s\",\"name\":\"%s\",\"profile\":\"%s\","
+                          "\"enabled\":%d,\"runtime\":%d,\"inputs\":[",
+                          first ? "" : ",", a->id, esc, pkagg_profile_name(a->profile),
+                          a->enabled, a->runtime);
+            int input_first = 1;
+            for (int k = 0; k < m->agg_input_count; k++) {
+                const struct pkagg_input *in = &m->agg_input[k];
+                if (!in->active || in->agg != i || in->fn < 0 || in->fn >= m->fn_count)
+                    continue;
+                n += snprintf(buf + n, cap - n, "%s\"%s\"", input_first ? "" : ",",
+                              m->fn[in->fn].id);
+                input_first = 0;
+            }
+            n += snprintf(buf + n, cap - n, "]}");
+            first = 0;
+        }
+    }
     n += snprintf(buf + n, cap - n, "],\"transports\":[");
     {
         static const struct { const char *id; int t; } tt[] = {
@@ -346,9 +418,13 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
     for (int i = 0; i < m->pc_count; i++) {
         const struct pkpc *p = &m->pc[i];
         jesc(esc, sizeof(esc), p->name);
+        char addr[PKM_ADDR_LEN * 2];
+        char os[sizeof(p->os) * 2];
+        jesc(addr, sizeof(addr), p->addr);
+        jesc(os, sizeof(os), p->os);
         n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"name\":\"%s\","
-                      "\"transports\":%u,\"online\":%d}",
-                      i ? "," : "", p->id, esc, p->transports_mask, p->online);
+                      "\"addr\":\"%s\",\"os\":\"%s\",\"transports\":%u,\"online\":%d}",
+                      i ? "," : "", p->id, esc, addr, os, p->transports_mask, p->online);
         if (n >= cap) return -1;
     }
     /* détails routeur (endpoints, états) pour l'inspecteur */
@@ -379,13 +455,14 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
         for (int i = 0; i < m->link_count; i++) {
             const struct pklink *l = &m->link[i];
             if (!l->active) continue;
-            const char *src = (l->fn >= 0) ? m->fn[l->fn].id : m->dev[l->dev].id;
+            const char *src = l->agg >= 0 ? m->agg[l->agg].id :
+                              (l->fn >= 0 ? m->fn[l->fn].id : m->dev[l->dev].id);
             n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"src\":\"%s\","
                           "\"transport\":\"%s\",\"pc\":\"%s\",\"backup\":%d,"
-                          "\"active\":%d,\"target\":\"%s\"}",
+                          "\"active\":%d,\"runtime\":%d,\"target\":\"%s\"}",
                           first ? "" : ",", l->id, src,
                           pkt_name(l->transport), m->pc[l->pc].id,
-                          l->backup, l->proven, l->target);
+                          l->backup, l->proven, l->runtime, l->target);
             first = 0;
             if (n >= cap) return -1;
         }

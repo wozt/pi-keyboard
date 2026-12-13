@@ -13,6 +13,8 @@ static void set_reason(char *r, int rl, const char *fmt, const char *a,
 void pkm_init(struct pkmodel *m)
 {
     memset(m, 0, sizeof(*m));
+    for (int i = 0; i < PKM_MAX_LINKS; i++)
+        m->link[i].agg = m->link[i].fn = m->link[i].dev = m->link[i].pc = -1;
 }
 
 struct pkdevice *pkm_dev_add(struct pkmodel *m, const char *id,
@@ -53,6 +55,113 @@ struct pkfn *pkm_fn_add(struct pkmodel *m, const char *id, int kind,
     f->dev = dev;
     f->active = 1;
     return &m->fn[m->fn_count++];
+}
+
+const char *pkagg_profile_name(int profile)
+{
+    static const char *n[] = { "hid-composite", "keyboard", "mouse", "gamepad" };
+    if (profile < 0 || profile >= PKAGG_PROFILE_COUNT) return "?";
+    return n[profile];
+}
+
+static int profile_accepts(int profile, int fn_kind)
+{
+    switch (profile) {
+    case PKAGG_HID_COMPOSITE:
+        return fn_kind == PKFN_KEYBOARD || fn_kind == PKFN_MOUSE ||
+               fn_kind == PKFN_CONSUMER;
+    case PKAGG_KEYBOARD:
+        return fn_kind == PKFN_KEYBOARD || fn_kind == PKFN_CONSUMER;
+    case PKAGG_MOUSE:
+        return fn_kind == PKFN_MOUSE;
+    case PKAGG_GAMEPAD:
+        return fn_kind == PKFN_GAMEPAD;
+    default:
+        return 0;
+    }
+}
+
+struct pkagg *pkm_agg_add(struct pkmodel *m, const char *id,
+                          const char *name, int profile, int enabled,
+                          int runtime)
+{
+    struct pkagg *a;
+    if (!m || !id || !id[0] || profile < 0 || profile >= PKAGG_PROFILE_COUNT ||
+        m->agg_count >= PKM_MAX_AGGS) return NULL;
+    a = pkm_agg_find(m, id);
+    if (a) return a;
+    a = &m->agg[m->agg_count++];
+    memset(a, 0, sizeof(*a));
+    snprintf(a->id, sizeof(a->id), "%s", id);
+    snprintf(a->name, sizeof(a->name), "%s", name && name[0] ? name : id);
+    a->profile = (uint8_t)profile;
+    a->enabled = enabled ? 1 : 0;
+    a->runtime = runtime ? 1 : 0;
+    a->active = 1;
+    return a;
+}
+
+struct pkagg *pkm_agg_find(struct pkmodel *m, const char *id)
+{
+    if (!m || !id) return NULL;
+    for (int i = 0; i < m->agg_count; i++)
+        if (m->agg[i].active && !strcmp(m->agg[i].id, id)) return &m->agg[i];
+    return NULL;
+}
+
+int pkm_agg_del(struct pkmodel *m, const char *id)
+{
+    struct pkagg *a = pkm_agg_find(m, id);
+    if (!a || a->runtime) return -1;
+    int ai = (int)(a - m->agg);
+    for (int i = 0; i < m->agg_input_count; i++)
+        if (m->agg_input[i].active && m->agg_input[i].agg == ai)
+            m->agg_input[i].active = 0;
+    for (int i = 0; i < m->link_count; i++)
+        if (m->link[i].active && m->link[i].agg == ai) m->link[i].active = 0;
+    a->active = 0;
+    return 0;
+}
+
+int pkm_agg_input_validate(const struct pkmodel *m, int agg_idx, int fn_idx,
+                           char *reason, int reason_len)
+{
+    if (!m || agg_idx < 0 || agg_idx >= m->agg_count ||
+        fn_idx < 0 || fn_idx >= m->fn_count || !m->agg[agg_idx].active ||
+        !m->fn[fn_idx].active) {
+        set_reason(reason, reason_len, "parametre invalide", 0, 0, 0);
+        return PKL_ERR_BADARG;
+    }
+    if (!m->agg[agg_idx].enabled) {
+        set_reason(reason, reason_len, "l'agregateur %s est desactive",
+                   m->agg[agg_idx].name, 0, 0);
+        return PKL_ERR_BADARG;
+    }
+    if (!profile_accepts(m->agg[agg_idx].profile, m->fn[fn_idx].kind)) {
+        set_reason(reason, reason_len, "%s n'accepte pas la fonction %s",
+                   pkagg_profile_name(m->agg[agg_idx].profile),
+                   pkfn_name(m->fn[fn_idx].kind), 0);
+        return PKL_ERR_PROFILE;
+    }
+    for (int i = 0; i < m->agg_input_count; i++)
+        if (m->agg_input[i].active && m->agg_input[i].agg == agg_idx &&
+            m->agg_input[i].fn == fn_idx) {
+            set_reason(reason, reason_len, "entree deja connectee", 0, 0, 0);
+            return PKL_ERR_DUP;
+        }
+    set_reason(reason, reason_len, "ok", 0, 0, 0);
+    return PKL_OK;
+}
+
+int pkm_agg_input_add(struct pkmodel *m, int agg_idx, int fn_idx,
+                      char *reason, int reason_len)
+{
+    int rc = pkm_agg_input_validate(m, agg_idx, fn_idx, reason, reason_len);
+    if (rc != PKL_OK) return rc;
+    if (m->agg_input_count >= PKM_MAX_AGG_INPUTS) return PKL_ERR_FULL;
+    struct pkagg_input *in = &m->agg_input[m->agg_input_count++];
+    in->active = 1; in->agg = agg_idx; in->fn = fn_idx;
+    return m->agg_input_count - 1;
 }
 
 struct pkpc *pkm_pc_add(struct pkmodel *m, const char *id,
@@ -237,6 +346,7 @@ int pkm_link_add(struct pkmodel *m, int dev_idx, int fn_idx,
     l->backup = (uint8_t)backup;
     l->fn = fn_idx;
     l->dev = (fn_idx >= 0) ? m->fn[fn_idx].dev : dev_idx;
+    l->agg = -1;
     l->pc = pc_idx;
     snprintf(l->target, sizeof(l->target), "%s", target ? target : "");
     {
@@ -246,6 +356,77 @@ int pkm_link_add(struct pkmodel *m, int dev_idx, int fn_idx,
         snprintf(pc_id, sizeof(pc_id), "%s", m->pc[pc_idx].id);
         snprintf(l->id, sizeof(l->id), "%s.%s>%s",
                  src_id, pkt_name(transport), pc_id);
+    }
+    return m->link_count++;
+}
+
+int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
+                          int pc_idx, int backup, char *reason, int reason_len)
+{
+    if (!m || agg_idx < 0 || agg_idx >= m->agg_count || !m->agg[agg_idx].active ||
+        transport < 0 || transport >= PKT_COUNT || pc_idx < 0 ||
+        pc_idx >= m->pc_count || !m->pc[pc_idx].active) {
+        set_reason(reason, reason_len, "parametre invalide", 0, 0, 0);
+        return PKL_ERR_BADARG;
+    }
+    const struct pkagg *a = &m->agg[agg_idx];
+    const struct pkpc *pc = &m->pc[pc_idx];
+    if (!a->enabled) {
+        set_reason(reason, reason_len, "l'agregateur %s est desactive", a->name, 0, 0);
+        return PKL_ERR_BADARG;
+    }
+    if (PKT_IS_RAW(transport)) {
+        set_reason(reason, reason_len,
+                   "un agregateur HID ne peut pas etre exporte en usb/ip reel", 0, 0, 0);
+        return PKL_ERR_UNSUPPORTED;
+    }
+    if (a->profile == PKAGG_GAMEPAD) {
+        set_reason(reason, reason_len, "profil manette : prevu mais non implemente", 0, 0, 0);
+        return PKL_ERR_PLANNED;
+    }
+    if (!(pc->transports_mask & (1u << transport))) {
+        set_reason(reason, reason_len, "le pc %s ne fournit pas %s", pc->name,
+                   pkt_name(transport), 0);
+        return PKL_ERR_UNSUPPORTED;
+    }
+    for (int i = 0; i < m->link_count; i++) {
+        const struct pklink *l = &m->link[i];
+        if (!l->active || l->agg != agg_idx) continue;
+        if (l->transport == transport && l->pc == pc_idx) {
+            set_reason(reason, reason_len, "liaison deja existante", 0, 0, 0);
+            return PKL_ERR_DUP;
+        }
+        if (l->pc == pc_idx && !l->backup && !backup) {
+            set_reason(reason, reason_len,
+                       "%s a deja une liaison primaire vers %s — marquer en repli",
+                       a->name, pc->name, 0);
+            return PKL_ERR_DUP_INJECT;
+        }
+    }
+    set_reason(reason, reason_len, "ok", 0, 0, 0);
+    return PKL_OK;
+}
+
+int pkm_agg_link_add(struct pkmodel *m, int agg_idx, int transport, int pc_idx,
+                     int backup, const char *target, int runtime,
+                     char *reason, int reason_len)
+{
+    int rc = pkm_agg_link_validate(m, agg_idx, transport, pc_idx, backup,
+                                   reason, reason_len);
+    if (rc != PKL_OK) return rc;
+    if (m->link_count >= PKM_MAX_LINKS) return PKL_ERR_FULL;
+    struct pklink *l = &m->link[m->link_count];
+    memset(l, 0, sizeof(*l));
+    l->active = 1; l->transport = (uint8_t)transport; l->backup = backup ? 1 : 0;
+    l->agg = agg_idx; l->fn = -1; l->dev = -1; l->pc = pc_idx;
+    l->runtime = runtime ? 1 : 0;
+    snprintf(l->target, sizeof(l->target), "%s", target ? target : "");
+    {
+        char agg_id[PKM_ID_LEN], pc_id[PKM_ID_LEN];
+        snprintf(agg_id, sizeof(agg_id), "%s", m->agg[agg_idx].id);
+        snprintf(pc_id, sizeof(pc_id), "%s", m->pc[pc_idx].id);
+        snprintf(l->id, sizeof(l->id), "%s.%s>%s", agg_id,
+                 pkt_name(transport), pc_id);
     }
     return m->link_count++;
 }
@@ -274,6 +455,7 @@ const char *pkl_rc_name(int rc)
     case PKL_ERR_DUP_INJECT: return "duplicate-injection";
     case PKL_ERR_STORAGE_BUSY: return "storage-busy";
     case PKL_ERR_HUB: return "hub";
+    case PKL_ERR_PROFILE: return "profile";
     case PKL_ERR_FULL: return "full";
     default: return "bad-arg";
     }
