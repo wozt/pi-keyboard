@@ -157,18 +157,18 @@ static void test_priorite_categories(void) {
     pc->usb_owner = 0;
     pkrt_ep_add(pc, PKRT_BT_ZERO, "aa:bb:cc:dd:ee:ff");
     pkrt_ep_add(pc, PKRT_UDP_ZERO, "10.0.0.1:7210");
-    pkrt_ep_add(pc, PKRT_UDP_PICO, "10.0.0.1:7211");
+    pkrt_ep_add(pc, PKRT_USBIP, "10.0.0.1:3240");
     snprintf(r.active_pc, sizeof(r.active_pc), "multi");
-    /* udp zero (cat 1) avant udp pico (cat 2) avant bt (cat 4) */
+    /* udp zero (cat 1) avant usbip (cat 2) avant bt (cat 3) */
     int n = pkrt_route(&r, 10000, tg, 8);
     CHECK(n == 1);
     CHECK(tg[0].transport == 1);
-    /* udp zero en panne: udp pico */
+    /* udp zero en panne: usbip */
     pkrt_set_ep_health(pc, 1, false, 11000);
     n = pkrt_route(&r, 11001, tg, 8);
     CHECK(n == 1);
     CHECK(tg[0].transport == 2);
-    /* udp pico en panne aussi: bluetooth */
+    /* usbip en panne aussi: bluetooth */
     pkrt_set_ep_health(pc, 2, false, 12000);
     n = pkrt_route(&r, 12001, tg, 8);
     CHECK(n == 1);
@@ -225,37 +225,41 @@ static void test_ep_persistant_ids(void) {
 
 /* --- sous-priorites configurables dans une meme categorie --- */
 
-/* helper: force un pc sans usb, deux endpoints udp */
+/* helper: force un pc sans usb, deux endpoints udp zero */
 static void setup_two_udp(struct pkrouter *r, struct pkrt_pc **pc, int *ez, int *ep) {
     pkrt_init(r);
     *pc = pkrt_pc_add(r, "a", "a");
     strcpy(r->active_pc, "a");
     (*pc)->usb_owner = 0;
     *ez = pkrt_ep_add(*pc, PKRT_UDP_ZERO, "h:1");
-    *ep = pkrt_ep_add(*pc, PKRT_UDP_PICO, "h:2");
+    *ep = pkrt_ep_add(*pc, PKRT_UDP_ZERO, "h:2");
+    /* le second endpoint est tier-2: a sub_prio egale l'hysteresis
+     * conserve le transport courant — la hierarchie s'exprime par
+     * sub_prio, pas par l'ordre d'ajout */
+    (*pc)->ep[*ep].sub_prio = 8;
 }
 
-static void test_sousprio_defaut_zero_dabord(void) {
+static void test_sousprio_defaut_hierarchie(void) {
     struct pkrouter r;
     struct pkrt_pc *pc;
     int ez, ep;
     setup_two_udp(&r, &pc, &ez, &ep);
     struct pkrt_target out[4];
     int n = pkrt_route(&r, 100, out, 4);
-    CHECK(n == 1 && out[0].transport == ez); /* zero prefere par defaut */
+    CHECK(n == 1 && out[0].transport == ez); /* tier-1 (sub_prio 0) prefere */
 }
 
-static void test_sousprio_inversee_pico_dabord(void) {
+static void test_sousprio_inversee_second_dabord(void) {
     struct pkrouter r;
     struct pkrt_pc *pc;
     int ez, ep;
     setup_two_udp(&r, &pc, &ez, &ep);
-    /* preference inversee: pico avant zero dans la categorie udp */
+    /* preference inversee: le second endpoint passe devant par sub_prio */
     pc->ep[ep].sub_prio = 0;
     pc->ep[ez].sub_prio = 8;
     struct pkrt_target out[4];
     int n = pkrt_route(&r, 100, out, 4);
-    CHECK(n == 1 && out[0].transport == ep); /* pico choisi */
+    CHECK(n == 1 && out[0].transport == ep); /* second choisi */
 }
 
 static void test_sousprio_egale_ne_change_pas_la_categorie(void) {
@@ -264,7 +268,7 @@ static void test_sousprio_egale_ne_change_pas_la_categorie(void) {
     struct pkrt_pc *pc = pkrt_pc_add(&r, "a", "a");
     strcpy(r.active_pc, "a");
     pc->usb_owner = 0;
-    int eu = pkrt_ep_add(pc, PKRT_UDP_PICO, "h:2");   /* udp, sub_prio defaut 8 */
+    int eu = pkrt_ep_add(pc, PKRT_UDP_ZERO, "h:2");   /* udp, sub_prio defaut 0 */
     int eb = pkrt_ep_add(pc, PKRT_BT_ZERO, "bt:x");   /* bt, sub_prio defaut 0 */
     /* meme avec une sous-priorite bt plus favorable, udp reste la
      * categorie superieure — l'ordre global est fige */
@@ -281,7 +285,7 @@ static void test_failover_intra_categorie(void) {
     setup_two_udp(&r, &pc, &ez, &ep);
     struct pkrt_target out[4];
     pkrt_route(&r, 100, out, 4);
-    /* udp zero tombe: udp pico prend le relais (meme categorie) */
+    /* premier udp tombe: le second prend le relais (meme categorie) */
     pkrt_set_ep_health(pc, ez, false, 200);
     int n = pkrt_route(&r, 200, out, 4);
     CHECK(n == 1 && out[0].transport == ep);
@@ -315,7 +319,24 @@ static void test_etat_proven_degraded(void) {
     CHECK(pkrt_transport_state(&r, pc, ep) == PKRTS_ERROR);
 }
 
+/* --- non-regression 0004 dead-end: seuls les transports zero existent --- */
+static void test_modele_transports_restreint(void) {
+    /* l'enum ne porte plus que usb + les trois transports zero */
+    CHECK(PKRT_TYPE_COUNT == 4);
+    CHECK(pkrt_ep_category(PKRT_USB) == PKRT_CAT_USB);
+    CHECK(pkrt_ep_category(PKRT_UDP_ZERO) == PKRT_CAT_UDP);
+    CHECK(pkrt_ep_category(PKRT_USBIP) == PKRT_CAT_USBIP);
+    CHECK(pkrt_ep_category(PKRT_BT_ZERO) == PKRT_CAT_BT);
+    /* ordre global fige: usb > udp > usbip > bt */
+    CHECK(pkrt_ep_category(PKRT_USB) < pkrt_ep_category(PKRT_UDP_ZERO));
+    CHECK(pkrt_ep_category(PKRT_UDP_ZERO) < pkrt_ep_category(PKRT_USBIP));
+    CHECK(pkrt_ep_category(PKRT_USBIP) < pkrt_ep_category(PKRT_BT_ZERO));
+    /* types hors enum (anciens transports pico) = categorie inconnue */
+    CHECK(pkrt_ep_category(9) == 99);
+}
+
 int main(void) {
+    test_modele_transports_restreint();
     test_single_usb_priority();
     test_failover_immediat();
     test_retour_avec_hysteresis();
@@ -328,8 +349,8 @@ int main(void) {
     test_usb_desactive();
     test_failover_en_broadcast();
     test_ep_persistant_ids();
-    test_sousprio_defaut_zero_dabord();
-    test_sousprio_inversee_pico_dabord();
+    test_sousprio_defaut_hierarchie();
+    test_sousprio_inversee_second_dabord();
     test_sousprio_egale_ne_change_pas_la_categorie();
     test_failover_intra_categorie();
     test_etat_proven_degraded();
