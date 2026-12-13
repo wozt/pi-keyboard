@@ -2908,6 +2908,17 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
             break;
         }
     pkg_build(m, gin, n_in, &router, st, &graph_cfg);
+    /* usbip-real export state → the device's own badge (fresh reads) */
+    const char *rb = uvr_busid();
+    if (rb[0])
+        for (int d = 0; d < m->dev_count; d++)
+            if (m->dev[d].active && !strcmp(m->dev[d].busid, rb)) {
+                m->dev[d].usbip_state =
+                    uvr_attached() ? PKU_ATTACHED :
+                    uvr_exported() ? PKU_EXPORTED :
+                    uvr_failed()   ? PKU_ERROR : PKU_PREPARING;
+                break;
+            }
 }
 
 /* resolves src → (dev_idx, fn_idx), pc_id → pc_idx, transport → tr in m */

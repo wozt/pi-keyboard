@@ -39,6 +39,7 @@ const char *uv_device(void);
 void uvr_wanted(const char *busid);
 bool uvr_exported(void);          /* bound to usbip-host, waiting */
 bool uvr_attached(void);          /* a remote client holds it (status 2) */
+bool uvr_failed(void);            /* bind retries exhausted, not bound */
 const char *uvr_busid(void);      /* armed busid or "" */
 
 #endif

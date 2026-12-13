@@ -450,4 +450,7 @@ bool uvr_attached(void) {
     return uvr.want[0] && uvr_is_bound(uvr.want) &&
            uvr_status(uvr.want) == 2;
 }
+bool uvr_failed(void) {
+    return uvr.want[0] && !uvr.bound && uvr.retries >= UVR_MAXRETRY;
+}
 const char *uvr_busid(void) { return uvr.want; }

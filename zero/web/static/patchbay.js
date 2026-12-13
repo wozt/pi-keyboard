@@ -187,8 +187,13 @@ function pbRender(){
     const raw=`<div class="pb-row"><span class="pb-fn">raw usb</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
     /* unreadable serial ids: display vid:pid instead */
     const idLabel=dev.id.startsWith('s:')&&dev.vid?`${dev.vid}:${dev.pid}`:dev.id;
+    const ust=dev.usbip||'available';
+    const upill=ust==='attached'?'<span class="pill pill-active">usbip attached</span>'
+      :ust==='exported'?'<span class="pill pill-available">usbip exported</span>'
+      :ust==='preparing'?'<span class="pill pill-dim">usbip preparing</span>'
+      :ust==='error'?'<span class="pill pill-dim">usbip error</span>':'';
     mk('dev:'+dev.id,x,ny,205,'pb-dev'+(devInPath(dev)?selCls:''),
-      `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(idLabel)} · ${dev.cls}</div>${fns}${aux}${raw}`);
+      `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(idLabel)} · ${dev.cls}${upill?' · ':''}${upill}</div>${fns}${aux}${raw}`);
     y=ny+70+24*(shown.length+1+(hidden?1:0));
   });
   y=24;
@@ -781,6 +786,18 @@ function pbNodeMenu(ev,nid){
   }
   else if(kind==='tr')
     items.push({label:'Built-in transport box',fn:()=>{}});
+  else if(kind==='dev'){
+    const exp=(PB.cables||[]).filter(c=>c.kind==='output'&&c.transport==='usbip-real'&&c.agg===id);
+    for(const c of exp)
+      items.push({label:`Stop USB/IP export → ${c.pc}`,danger:true,
+        fn:()=>{PB.selCables=new Set([c.id]);pbDeleteSelected();}});
+    if(!exp.length)
+      for(const p of (PB.data?.pcs||[]))
+        items.push({label:`Export via USB/IP → ${p.id}`,fn:async()=>{
+          const r=await api('/api/link',{json:{op:'add',src:id,transport:'usbip-real',pc:p.id,target:'',backup:0}});
+          pbReply(r,'export on '+p.id);pbRefresh();
+        }});
+  }
   else if(kind==='agg')
     items.push({label:'Rename aggregator',fn:()=>pbAggRename(id)},
                {label:'Delete aggregator',danger:true,fn:()=>pbAggDel(id)});
@@ -847,7 +864,7 @@ function pbShowInspector(){
     const kind=PB.selNode.slice(0,ci),id=PB.selNode.slice(ci+1);
     if(kind==='dev'){
       const x=d.devices.find(v=>v.id===id);
-      e.innerHTML=`<h3>physical device</h3><div class="kv"><span class="k">name</span><span class="v">${esc(x.name)}</span></div><div class="kv"><span class="k">identity</span><span class="v">${esc(x.id)}</span></div><p class="hint">Drag a function to an aggregator to route it. "Raw USB" is reserved for USB/IP real.</p>`;
+      e.innerHTML=`<h3>physical device</h3><div class="kv"><span class="k">name</span><span class="v">${esc(x.name)}</span></div><div class="kv"><span class="k">identity</span><span class="v">${esc(x.id)}</span></div><div class="kv"><span class="k">port</span><span class="v">${esc(x.busid)}</span></div><div class="kv"><span class="k">usbip-real</span><span class="v">${esc(x.usbip||'none')}</span></div><p class="hint">Drag a function to an aggregator to route it. "Raw USB" is reserved for USB/IP real. Right-click the box for export actions.</p>`;
       return;
     }
     if(kind==='agg'){
