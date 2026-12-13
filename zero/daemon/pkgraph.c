@@ -595,6 +595,9 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             if (l->transport == PKT_BT_ZERO && st->bt_solicit &&
                 !st->bt_host && !strcmp(m->pc[l->pc].id, r->active_pc))
                 ls = "connecting";
+            if (l->transport == PKT_USBIP_VIRT && st->uv_solicit &&
+                !st->uv_ready && !strcmp(m->pc[l->pc].id, r->active_pc))
+                ls = "connecting";
             n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"src\":\"%s\","
                           "\"transport\":\"%s\",\"pc\":\"%s\",\"backup\":%d,"
                           "\"active\":%d,\"status\":\"%s\",\"runtime\":0,"

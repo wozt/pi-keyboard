@@ -36,6 +36,7 @@
 #include <dirent.h>
 #include <sched.h>
 #include <signal.h>
+#include "pkuv.h"
 
 #include "pk_protocol.h"
 #include "pk_keymap.h"
@@ -760,6 +761,60 @@ static void bt_solicit_sync(void) {
     }
 }
 
+/* ---------- usbip-virt solicitation ----------
+ * same power rule as bt: the gadget is materialized (configfs →
+ * vudc → usbipd -e export) only while a usbip-virt link is wired on
+ * the selected pc and the protocol choice allows it. the pc's client
+ * attaches the exported device — "auto-accepted". one vudc for now:
+ * the armed pc owns it (uv_owner_pi). */
+static char uv_solicit_key[160];
+static int  uv_owner_pi = -1;
+static void uv_solicit_sync(void) {
+    int pi = -1;
+    for (int i = 0; i < router.pc_count; i++)
+        if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
+    char seed[PKM_ID_LEN] = "", name[PKM_NAME_LEN] = "";
+    int arm_ep = -1;
+    if (pi >= 0 &&
+        (eng_manual_tr[pi] == -1 || eng_manual_tr[pi] == PKT_USBIP_VIRT)) {
+        struct pkmodel *m = &eng_model;
+        for (int li = 0; li < m->link_count && !seed[0]; li++) {
+            const struct pklink *l = &m->link[li];
+            if (!l->active || l->transport != PKT_USBIP_VIRT) continue;
+            if (strcmp(m->pc[l->pc].id, router.pc[pi].id)) continue;
+            for (int e = 0; e < router.pc[pi].ep_count; e++)
+                if (router.pc[pi].ep[e].type == PKRT_USBIP &&
+                    !router.pc[pi].ep[e].usbip_real &&
+                    (!l->target[0] || !strcmp(l->target, "any") ||
+                     !strcmp(router.pc[pi].ep[e].target, l->target))) {
+                    arm_ep = e; break;
+                }
+            if (l->agg >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->agg[l->agg].id);
+                snprintf(name, sizeof(name), "%s", m->agg[l->agg].name);
+            } else if (l->fn >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->fn[l->fn].id);
+                snprintf(name, sizeof(name), "%s", m->fn[l->fn].name);
+            } else if (l->dev >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->dev[l->dev].id);
+                snprintf(name, sizeof(name), "%s", m->dev[l->dev].name);
+            }
+        }
+    }
+    char key[160];
+    snprintf(key, sizeof(key), "%s|%s|%s",
+             pi >= 0 ? router.pc[pi].id : "", seed, name);
+    if (!strcmp(key, uv_solicit_key)) return;
+    snprintf(uv_solicit_key, sizeof(uv_solicit_key), "%s", key);
+    uv_wanted(seed[0] != 0, name);
+    uv_owner_pi = seed[0] ? pi : -1;
+    if (seed[0] && arm_ep >= 0 &&
+        (!router.pc[pi].ep[arm_ep].target[0] ||
+         !strcmp(router.pc[pi].ep[arm_ep].target, "any")))
+        snprintf(router.pc[pi].ep[arm_ep].target,
+                 sizeof(router.pc[pi].ep[arm_ep].target), "%s", uv_device());
+}
+
 /* ---------- transport backend abstraction ----------
  *
  * each transport type has a backend registered here. the router
@@ -804,10 +859,25 @@ static int backend_bt_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_t
     return 0;
 }
 
+static int backend_usbip_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
+                              const uint8_t *payload, size_t len) {
+    (void)uart_msg;
+    struct pkrt_pc *pc = &router.pc[pc_index];
+    if (ep < 0 || ep >= pc->ep_count) return -1;
+    if (pc->ep[ep].usbip_real) return -1;     /* usbip-real: step E */
+    /* virt: kind-indexed hidg channel — kbd 0, cons 1, mouse 2 */
+    int kind;
+    if (udp_type == PKR_TYPE_KEYBOARD)       kind = 0;
+    else if (udp_type == PKR_TYPE_CONSUMER)  kind = 1;
+    else if (udp_type == PKR_TYPE_MOUSE)     kind = 2;
+    else return 0;
+    return uv_emit(kind, payload, len);
+}
+
 static const struct pk_backend pk_backends[] = {
     { -2,             "usb",      true,  backend_usb_emit },
     { PKRT_UDP_ZERO,  "udp-zero", true,  backend_udp_emit },
-    { PKRT_USBIP,     "usbip",    false, NULL },  /* 0004-F — to be developed on the zero side */
+    { PKRT_USBIP,     "usbip",    true,  backend_usbip_emit },
     { PKRT_BT_ZERO,   "bt-zero",  true,  backend_bt_emit },
 };
 
@@ -850,6 +920,14 @@ static void backend_health_enforce(void) {
              * configuration alone */
             if (pc->ep[e].type == PKRT_BT_ZERO) {
                 bool healthy = bt_fd >= 0 && bt_host_connected;
+                pkrt_set_ep_health(pc, e, healthy, route_now_ms());
+                if (healthy) pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
+            }
+            /* usbip-virt: healthy when the gadget is armed for THIS
+             * pc (single vudc — only the solicited pc owns it).
+             * usbip-real stays unimplemented — never healthy. */
+            if (pc->ep[e].type == PKRT_USBIP && !pc->ep[e].usbip_real) {
+                bool healthy = uv_ready() && uv_owner_pi == pi;
                 pkrt_set_ep_health(pc, e, healthy, route_now_ms());
                 if (healthy) pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
             }
@@ -2720,6 +2798,8 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     st->bt_ok = bt_fd >= 0;
     st->bt_solicit = bt_solicited ? 1 : 0;
     st->bt_host = bt_host_connected ? 1 : 0;
+    st->uv_solicit = uv_owner_pi >= 0 ? 1 : 0;
+    st->uv_ready = uv_ready() ? 1 : 0;
     st->udp_enabled = udp_enabled ? 1 : 0;
     st->usbip_host = access("/sys/bus/usb/drivers/usbip-host", F_OK) == 0;
     DIR *ud = opendir("/sys/class/udc");
@@ -3054,6 +3134,7 @@ static void engine_recompile(void) {
     /* the decisions are settled — assert the bt adapter's power:
      * up when a bt link is solicited on the selected pc, off else */
     bt_solicit_sync();
+    uv_solicit_sync();
 }
 
 /* merges the states of all aggregators feeding an endpoint, then

@@ -41,6 +41,8 @@ struct pkg_state {
     int bt_ok;                /* pkbt connected */
     int bt_solicit;           /* daemon soliciting the bt adapter */
     int bt_host;              /* bt host fully connected (2 channels) */
+    int uv_solicit;           /* usbip-virt gadget armed (solicited) */
+    int uv_ready;             /* gadget bound + hidg writable */
     int udp_enabled;
     int usbip_host;           /* usbip-host module loaded */
     int usbip_vudc;           /* virtual udc present */
