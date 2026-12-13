@@ -124,7 +124,7 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-legend { margin-left: auto; font-size: 12px; color: #8f9bb0; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .pb-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
 #pb-wrap { display: flex; gap: 0; height: 72vh; min-height: 420px; border: 1px solid #262c3a; border-radius: 10px; overflow: hidden; }
-#pb-canvas { flex: 1; position: relative; overflow: hidden;
+#pb-canvas { flex: 1; position: relative; overflow: hidden; touch-action: none;
   background: #10141d;
   background-image: radial-gradient(circle, #1e2634 1px, transparent 1px);
   background-size: 24px 24px; cursor: grab; touch-action: none; }
@@ -132,7 +132,7 @@ main { padding: 0 14px 20px; max-width: none; }
 #pb-view { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
 #pb-svg { position: absolute; top: 0; left: 0; width: 2000px; height: 1400px; overflow: visible; }
 #pb-node-layer { position: absolute; top: 0; left: 0; }
-.pb-node { position: absolute; background: #1a1f2b; border: 1px solid #333c52;
+.pb-node { position: absolute; background: #1a1f2b; border: 1px solid #333c52; touch-action: none; user-select: none; -webkit-user-select: none;
   border-radius: 9px; padding: 8px 10px; cursor: move; user-select: none;
   box-shadow: 0 3px 10px rgba(0,0,0,.35); }
 .pb-node:hover { border-color: #4a6a9a; }
@@ -146,7 +146,7 @@ main { padding: 0 14px 20px; max-width: none; }
 /* ports sur les bords du nœud, à moitié à l'extérieur */
 .pb-port { position: absolute; top: 50%; transform: translateY(-50%);
   width: 12px; height: 12px; border-radius: 50%; border: 2px solid #97a3b6;
-  background: #0d1017; cursor: crosshair; z-index: 3; }
+  background: #0d1017; cursor: crosshair; z-index: 3; touch-action: none; }
 .pb-port.out { right: -18px; }
 .pb-port.in { left: -18px; }
 .pb-port.hot { border-color: #fff; background: #6ea8fe; box-shadow: 0 0 6px #6ea8fe; }

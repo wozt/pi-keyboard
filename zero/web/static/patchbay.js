@@ -159,9 +159,10 @@ function pbRender(){
     const el=mkPath(PB_COLORS[PB.pending.transport]||'#888','pending','');
     PB.tempCables.push({el,from:'aggout:'+PB.pending.agg,to:'tin:'+PB.pending.transport});
   }
-  if(PB.dragCable){
-    const el=mkPath('#d6dbe4','dragging','');
-    PB.tempCables.push({el,from:PB.dragCable.fromKey,to:PB.dragCable.to});
+  if(PB.dragCable&&PB.dragCable.el&&!PB.dragCable.el.parentNode){
+    /* le tirage survit à un rafraîchissement : rattacher le câble provisoire */
+    svg.appendChild(PB.dragCable.el);
+    PB.tempCables.push({el:PB.dragCable.el,from:PB.dragCable.fromKey,to:PB.dragCable.to});
   }
   pbVPT();pbUpdateCables();
   /* ne pas écraser un formulaire en cours de saisie dans l'inspecteur */
@@ -173,6 +174,7 @@ function pbRender(){
 
 function pbNodeDown(ev,e){
   if(ev.button!==0)return;
+  ev.preventDefault();
   const id=e.dataset.nid,s=pbToGraph(ev),o=PB.pos[id].slice();
   let moved=false;
   const move=x=>{
@@ -277,22 +279,75 @@ function pbCanvasDown(e){
 
 /* ---------- tirage de nouveaux câbles ---------- */
 
-function pbPort(p){const[kind,id]=p.dataset.port.split(':');return{kind,id}}
+/* data-port = "kind:id" — l'id contient lui-même des ':' (v:pid@bus:fn) */
+function pbPort(p){const s=p.dataset.port,i=s.indexOf(':');return{kind:s.slice(0,i),id:s.slice(i+1)}}
+
+/* ports compatibles avec une extrémité tirée — surlignés pendant le drag */
+/* ports compatibles — le tirage marche dans les deux sens (in↔out inversé) */
+const PB_ACCEPT={
+  fn:['agin'],dev:['tin'],agin:['fn'],aggout:['tin'],tin:['aggout'],tout:['pcin'],pcin:['tout'],
+};
+const PB_IN2OUT={agin:'fn',tin:'aggout',pcin:'tout'}; /* in-kind -> out-kind attendu */
+function pbHotPorts(kind,on){
+  document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
+    const k=pbPort(p).kind;
+    p.classList.toggle('hot',!!on&&(PB_ACCEPT[kind]||[]).includes(k));
+  });
+}
+/* port le plus proche du point de dépose, dans un rayon donné (coords graphe) */
+function pbNearestPort(g,radius){
+  let best=null,bd=radius*radius;
+  document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
+    const o=PB.portOff[p.dataset.port],n=PB.portNode[p.dataset.port];
+    if(!o||!n||!PB.pos[n])return;
+    const dx=PB.pos[n][0]+o[0]-g[0],dy=PB.pos[n][1]+o[1]-g[1],d=dx*dx+dy*dy;
+    if(d<bd){bd=d;best=p}
+  });
+  return best;
+}
+
 function pbPortDown(ev,p){
   ev.preventDefault();ev.stopPropagation();
-  PB.dragCable={src:pbPort(p),fromKey:p.dataset.port,to:pbToGraph(ev)};
-  const move=e=>{PB.dragCable.to=pbToGraph(e);pbScheduleCables()};
+  const src=pbPort(p);
+  /* câble provisoire créé immédiatement : visible pendant tout le tirage */
+  const svg=document.getElementById('pb-svg');
+  const el=document.createElementNS('http://www.w3.org/2000/svg','path');
+  el.setAttribute('class','pb-cable dragging');
+  el.setAttribute('stroke',src.kind==='aggout'||src.kind==='tout'?'#4ecb8d':'#7f95b8');
+  svg.appendChild(el);
+  PB.dragCable={src,fromKey:p.dataset.port,to:pbToGraph(ev),el};
+  PB.tempCables.push({el,from:p.dataset.port,to:PB.dragCable.to});
+  pbHotPorts(src.kind,true);
+  const move=e=>{
+    PB.dragCable.to=pbToGraph(e);
+    /* suit aussi le port le plus proche pour prévisualiser l'accrochage */
+    const near=pbNearestPort(PB.dragCable.to,26/PB.zoom+14);
+    PB.tempCables[PB.tempCables.length-1].to=near?near.dataset.port:PB.dragCable.to;
+    pbScheduleCables();
+  };
   const up=e=>{
     removeEventListener('pointermove',move);removeEventListener('pointerup',up);
-    const t=document.elementFromPoint(e.clientX,e.clientY);
-    pbDrop(PB.dragCable.src,t&&t.classList.contains('pb-port')?pbPort(t):null);
-    PB.dragCable=null;pbRender();
+    const g=pbToGraph(e);
+    let t=document.elementFromPoint(e.clientX,e.clientY);
+    if(!t||!t.classList.contains('pb-port'))t=pbNearestPort(g,34/PB.zoom+16);
+    const dst=t&&t.classList.contains('pb-port')?pbPort(t):null;
+    el.remove();
+    PB.tempCables=PB.tempCables.filter(x=>x.el!==el);
+    pbHotPorts(src.kind,false);
+    PB.dragCable=null;
+    pbDrop(src,dst,g);
+    pbRender();
   };
   addEventListener('pointermove',move);addEventListener('pointerup',up);
   pbScheduleCables();
 }
-async function pbDrop(src,dst){
-  if(!dst)return;
+async function pbDrop(src,dst,g){
+  if(!dst){
+    if(g)pbToast('Déposez sur un port en surbrillance (ports compatibles entourés).');
+    return;
+  }
+  /* tirage inversé : depuis un port d'entrée vers une sortie */
+  if(PB_IN2OUT[src.kind]===dst.kind){const t=src;src=dst;dst=t;}
   if(src.kind==='fn'&&dst.kind==='agin'){
     const r=await api('/api/aggregation-link',{json:{op:'input-add',agg:dst.id,fn:src.id}});
     pbReply(r,'entrée ajoutée');pbRefresh();return;
@@ -312,11 +367,18 @@ async function pbDrop(src,dst){
     const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:PB.pending.agg,transport:src.id,pc:dst.id,target,backup:'0'}});
     PB.pending=null;pbReply(r,'route activée');pbRefresh();return;
   }
-  if(src.kind==='dev'&&dst.kind==='tin'){
-    pbToast(dst.id==='usbip-real'?'Export USB/IP réel : backend encore non intégré.':'Un périphérique physique doit d’abord passer par un agrégateur HID.');
-    return;
-  }
-  pbToast('Ports incompatibles : matériel → agrégateur → transport → PC.');
+  if(src.kind==='tout'&&dst.kind==='pcin')
+    return pbToast('Reliez d’abord la sortie d’un agrégateur à ce transport.');
+  if((src.kind==='fn'||src.kind==='dev')&&dst.kind==='tin')
+    return pbToast(dst.id==='usbip-real'
+      ?'Export USB/IP réel : backend encore non intégré.'
+      :'Une fonction passe d’abord dans un agrégateur (port d’entrée à gauche), puis l’agrégateur se câble au transport.');
+  if(src.kind==='fn'&&dst.kind==='tin')return;
+  if(src.kind==='aggout'&&dst.kind==='pcin')
+    return pbToast('Un agrégateur se relie à un transport ; c’est le transport qui rejoint le PC.');
+  if(src.kind==='tout'&&dst.kind==='agin')
+    return pbToast('Sens inversé : les données circulent matériel → agrégateur → transport → PC.');
+  pbToast(`Connexion impossible : ${src.kind} → ${dst.kind}. Sens : matériel → agrégateur → transport → PC.`);
 }
 function pbReply(r,ok){const s=(r?.reply||'').trim();pbToast(s.startsWith('OK')?ok:'refusé : '+(s||'daemon hors ligne'))}
 
