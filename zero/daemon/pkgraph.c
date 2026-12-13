@@ -589,6 +589,12 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             if (!l->active) continue;
             const char *src = l->agg >= 0 ? m->agg[l->agg].id :
                               (l->fn >= 0 ? m->fn[l->fn].id : m->dev[l->dev].id);
+            /* a solicited bt link waiting for its host is unavailable
+             * to the engine but "connecting" to the user — orange */
+            const char *ls = pkls_name(l->pstatus);
+            if (l->transport == PKT_BT_ZERO && st->bt_solicit &&
+                !st->bt_host && !strcmp(m->pc[l->pc].id, r->active_pc))
+                ls = "connecting";
             n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"src\":\"%s\","
                           "\"transport\":\"%s\",\"pc\":\"%s\",\"backup\":%d,"
                           "\"active\":%d,\"status\":\"%s\",\"runtime\":0,"
@@ -598,7 +604,7 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                           l->backup,
                           (l->pstatus == PKLS_ACTIVE || l->pstatus == PKLS_FALLBACK)
                               ? 1 : 0,
-                          pkls_name(l->pstatus), l->target);
+                          ls, l->target);
             first = 0;
             if (n >= cap) return -1;
         }

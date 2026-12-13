@@ -616,6 +616,11 @@ static uint64_t route_now_ms(void) {
 }
 
 /* ---------- client bluetooth pkbt ---------- */
+#define BT_MSG_UP   30              /* daemon → pkbt: "seed|name|target" */
+#define BT_MSG_DOWN 31              /* daemon → pkbt: power off */
+static char bt_solicit_key[192];
+static bool bt_solicited;
+static void bt_solicit_sync(void);
 
 static void bt_client_connect(void) {
     if (bt_fd >= 0) return;
@@ -636,9 +641,12 @@ static void bt_client_connect(void) {
         struct epoll_event ev = { .events = EPOLLIN, .data.u32 = 0x800 };
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, bt_fd, &ev);
     }
-    /* request the host connection state */
+    /* request the host connection state, then re-assert the
+     * solicitation state — pkbt may have (re)started meanwhile */
     uint8_t q[2] = { 12, 0 };
     send(bt_fd, q, 2, MSG_DONTWAIT);
+    bt_solicit_key[0] = 0;
+    bt_solicit_sync();
 }
 
 static void bt_client_drop(void) {
@@ -691,6 +699,63 @@ static void bt_pairing_start(void) {
     if (bt_fd >= 0) {
         uint8_t msg[2] = { 10, 0 };
         send(bt_fd, msg, 2, MSG_DONTWAIT);
+    }
+}
+
+/* ---------- bluetooth solicitation ----------
+ * the adapter is powered only while the bt path is solicited: a bt
+ * link wired on the selected pc AND the protocol choice allows it
+ * (auto, or a manual bt pick). drawing the cable initiates the
+ * connection; Pause+1..9 on another transport powers it off.
+ * UP carries "seed|name|target": the advertised device takes the
+ * feeding aggregator's name and a per-source derived bdaddr. */
+static void bt_solicit_sync(void) {
+    int pi = -1;
+    for (int i = 0; i < router.pc_count; i++)
+        if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
+    char seed[PKM_ID_LEN] = "", name[PKM_NAME_LEN] = "", target[18] = "";
+    if (pi >= 0 &&
+        (eng_manual_tr[pi] == -1 || eng_manual_tr[pi] == PKT_BT_ZERO)) {
+        struct pkmodel *m = &eng_model;
+        for (int li = 0; li < m->link_count && !seed[0]; li++) {
+            const struct pklink *l = &m->link[li];
+            if (!l->active || l->transport != PKT_BT_ZERO) continue;
+            if (strcmp(m->pc[l->pc].id, router.pc[pi].id)) continue;
+            /* the pc's single bt ep carries the host target */
+            for (int e = 0; e < router.pc[pi].ep_count; e++)
+                if (router.pc[pi].ep[e].type == PKRT_BT_ZERO &&
+                    strcmp(router.pc[pi].ep[e].target, "any")) {
+                    snprintf(target, sizeof(target), "%s",
+                             router.pc[pi].ep[e].target);
+                    break;
+                }
+            if (!target[0] && strcmp(l->target, "any"))
+                snprintf(target, sizeof(target), "%s", l->target);
+            if (l->agg >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->agg[l->agg].id);
+                snprintf(name, sizeof(name), "%s", m->agg[l->agg].name);
+            } else if (l->fn >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->fn[l->fn].id);
+                snprintf(name, sizeof(name), "%s", m->fn[l->fn].name);
+            } else if (l->dev >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->dev[l->dev].id);
+                snprintf(name, sizeof(name), "%s", m->dev[l->dev].name);
+            }
+        }
+    }
+    char key[192];
+    snprintf(key, sizeof(key), "%s|%s|%s|%s",
+             pi >= 0 ? router.pc[pi].id : "", seed, name, target);
+    if (!strcmp(key, bt_solicit_key)) return;
+    snprintf(bt_solicit_key, sizeof(bt_solicit_key), "%s", key);
+    bt_solicited = seed[0] != 0;
+    if (bt_fd < 0) return;         /* pkbt down — resent on (re)connect */
+    if (seed[0]) {
+        char pl[192];
+        int n = snprintf(pl, sizeof(pl), "%s|%s|%s", seed, name, target);
+        bt_send_report(BT_MSG_UP, (const uint8_t *)pl, (size_t)n);
+    } else {
+        bt_send_report(BT_MSG_DOWN, NULL, 0);
     }
 }
 
@@ -2515,7 +2580,9 @@ static void caps_update(void) {
                 if (bt_fd < 0)
                     caps_set(c, PKT_BT_ZERO, PKCS_ERROR, "pkbt service unreachable");
                 else if (!bt_host_connected)
-                    caps_set(c, PKT_BT_ZERO, PKCS_DISCONNECTED, "no bt host connected");
+                    caps_set(c, PKT_BT_ZERO, PKCS_DISCONNECTED,
+                             bt_solicited ? "bt connecting…"
+                                          : "no bt host connected");
                 else if (emitting_ep == ep)
                     caps_set(c, PKT_BT_ZERO, PKCS_ACTIVE, "stream flowing");
                 else
@@ -2650,6 +2717,8 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     memset(st, 0, sizeof(*st));
     st->uart_ok = uart_fd >= 0 && wired_healthy;
     st->bt_ok = bt_fd >= 0;
+    st->bt_solicit = bt_solicited ? 1 : 0;
+    st->bt_host = bt_host_connected ? 1 : 0;
     st->udp_enabled = udp_enabled ? 1 : 0;
     st->usbip_host = access("/sys/bus/usb/drivers/usbip-host", F_OK) == 0;
     DIR *ud = opendir("/sys/class/udc");
@@ -2980,6 +3049,10 @@ static void engine_recompile(void) {
             agg_st[a].d_mouse = true;
         }
     }
+
+    /* the decisions are settled — assert the bt adapter's power:
+     * up when a bt link is solicited on the selected pc, off else */
+    bt_solicit_sync();
 }
 
 /* merges the states of all aggregators feeding an endpoint, then

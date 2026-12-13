@@ -39,6 +39,8 @@ struct pkg_caps {
 struct pkg_state {
     int uart_ok;              /* pico reachable and healthy */
     int bt_ok;                /* pkbt connected */
+    int bt_solicit;           /* daemon soliciting the bt adapter */
+    int bt_host;              /* bt host fully connected (2 channels) */
     int udp_enabled;
     int usbip_host;           /* usbip-host module loaded */
     int usbip_vudc;           /* virtual udc present */

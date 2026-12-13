@@ -165,6 +165,7 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-cable.live { opacity: .95; }         /* effective route, sober */
 .pb-cable.idle { opacity: .35; }         /* configured, not in use */
 .pb-cable.down { opacity: .3; stroke-dasharray: 6 4; } /* not usable */
+.pb-cable.pend { stroke: #f0932b; stroke-dasharray: 7 5; opacity: .9; } /* connecting */
 .pb-cable.backup { stroke-dasharray: 8 5; }
 .pb-cable.pending { stroke-dasharray: 4 4; opacity: .7; }
 .pb-cable.dragging { stroke-dasharray: 6 4; pointer-events: none; }

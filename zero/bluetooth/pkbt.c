@@ -94,11 +94,24 @@ static guint partial_timer;
 static gboolean bluez_up;
 
 enum { MSG_LED = 20, MSG_HOSTSTATE = 21 };
+/* daemon -> pkbt: UP=30 "id|name|target" (solicit the link: power on,
+ * advertise under the aggregator's name, reconnect to the target
+ * host when a mac is given), DOWN=31 (not our turn: drop the host,
+ * power the adapter off) */
+enum { MSG_UP = 30, MSG_DOWN = 31 };
 
 /* current hid state — last copy of the daemon's reports */
 static uint8_t cur_kbd[17];
 static uint8_t cur_consumer[2];
 static uint8_t cur_mouse[4];
+
+/* solicitation state — driven by UP/DOWN from the daemon */
+#define PKRT_SEED_LEN 128
+static gboolean solicited;
+static char dev_seed[PKRT_SEED_LEN];    /* link source id → bdaddr */
+static char dev_target[18];             /* host mac to dial, "" = any */
+static guint reconnect_timer;
+static char applied_seed[PKRT_SEED_LEN];
 
 /* ---------- messages to the daemon ---------- */
 static void to_daemon(uint8_t type, uint8_t val) {
@@ -414,6 +427,18 @@ static void adapter_set(const char *prop, gboolean val) {
     }
 }
 
+static void adapter_set_str(const char *prop, const char *val) {
+    GError *err = NULL;
+    g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez/hci0",
+        "org.freedesktop.DBus.Properties", "Set",
+        g_variant_new("(ssv)", "org.bluez.Adapter1", prop, g_variant_new_string(val)),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &err);
+    if (err) {
+        fprintf(stderr, "pkbt: adapter %s: %s\n", prop, err->message);
+        g_error_free(err);
+    }
+}
+
 static gboolean pairing_expire(gpointer data) {
     (void)data;
     pairing_mode = FALSE;
@@ -444,6 +469,128 @@ static void pairing_stop(void) {
     adapter_set("Pairable", FALSE);
 }
 
+/* ---------- solicitation (UP/DOWN) ----------
+ * the daemon solicits the bt path only while a bt link is wired to
+ * the selected pc and the protocol choice allows it — the adapter
+ * is powered off otherwise ("pas son tour" = real off). */
+
+/* deterministic locally-administered bdaddr from the link source id —
+ * each aggregator presents as a distinct device to the host.
+ * best effort: some adapters refuse a runtime bdaddr change. */
+static void bdaddr_apply(const char *seed) {
+    if (!strcmp(seed, applied_seed)) return;
+    uint32_t h = 2166136261u;
+    for (const char *p = seed; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    char mac[18], cmd[160];
+    snprintf(mac, sizeof(mac), "02:70:6B:%02X:%02X:%02X",
+             (h >> 16) & 0xff, (h >> 8) & 0xff, h & 0xff);
+    adapter_set("Powered", FALSE);
+    usleep(200000);
+    snprintf(cmd, sizeof(cmd), "hciconfig hci0 bdaddr %s >/dev/null 2>&1", mac);
+    if (system(cmd))
+        fprintf(stderr, "pkbt: bdaddr %s refused — adapter keeps its own\n", mac);
+    else
+        fprintf(stderr, "pkbt: bdaddr -> %s (%s)\n", mac, seed);
+    snprintf(applied_seed, sizeof(applied_seed), "%s", seed);
+    adapter_set("Powered", TRUE);
+}
+
+/* device-initiated reconnect — HID devices dial their bonded host on
+ * both psms; the retry timer keeps it up while solicited. */
+static int dial_fd = -1;
+static guint dial_watch;
+
+static gboolean dial_done(GIOChannel *ch, GIOCondition cond, gpointer data) {
+    int what = GPOINTER_TO_INT(data);
+    int fd = g_io_channel_unix_get_fd(ch);
+    dial_fd = -1;
+    dial_watch = 0;
+    if (!(cond & (G_IO_ERR | G_IO_HUP | G_IO_NVAL))) {
+        int err = 0; socklen_t sl = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &sl) == 0 && !err) {
+            l2cap_harden(fd);
+            if (channel_adopt(fd, what)) return G_SOURCE_REMOVE;
+        }
+    }
+    close(fd);
+    return G_SOURCE_REMOVE;
+}
+
+static void host_dial(void) {
+    if (dial_fd >= 0 || !dev_target[0]) return;
+    int psm = (ctrl_fd < 0) ? 17 : 19;
+    int what = (ctrl_fd < 0) ? 0 : 1;
+    int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                    BTPROTO_L2CAP);
+    if (fd < 0) return;
+    struct sockaddr_l2 sa = {0};
+    sa.l2_family = AF_BLUETOOTH;
+    sa.l2_psm = htobs(psm);
+    str2ba(dev_target, &sa.l2_bdaddr);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 &&
+        errno != EINPROGRESS) { close(fd); return; }
+    dial_fd = fd;
+    GIOChannel *ch = g_io_channel_unix_new(fd);
+    dial_watch = g_io_add_watch(ch, G_IO_OUT | G_IO_ERR | G_IO_HUP | G_IO_NVAL,
+                                dial_done, GINT_TO_POINTER(what));
+    g_io_channel_unref(ch);
+}
+
+static gboolean reconnect_tick(gpointer data) {
+    (void)data;
+    if (!solicited || !dev_target[0] ||
+        (ctrl_fd >= 0 && intr_fd >= 0)) {
+        reconnect_timer = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (dial_fd < 0) host_dial();
+    return G_SOURCE_CONTINUE;
+}
+
+static void solicit_up(const uint8_t *pl, int len) {
+    char buf[128];
+    int n = len < (int)sizeof(buf) - 1 ? len : (int)sizeof(buf) - 1;
+    memcpy(buf, pl, n); buf[n] = 0;
+    /* payload "seed|name|target" — seed feeds the bdaddr, name the
+     * advertised alias, target the host mac (or empty = any) */
+    char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+    if (!a || !b) return;
+    *a = *b = 0;
+    if (strcmp(buf, dev_seed) || !solicited) {
+        snprintf(dev_seed, sizeof(dev_seed), "%s", buf);
+        bdaddr_apply(buf);
+    }
+    adapter_set_str("Alias", a + 1);
+    snprintf(dev_target, sizeof(dev_target), "%s", b + 1);
+    solicited = TRUE;
+    adapter_set("Powered", TRUE);
+    adapter_connectable();
+    fprintf(stderr, "pkbt: sollicite (%s, %s, %s)\n", dev_seed, a + 1, dev_target);
+    if (!reconnect_timer && dev_target[0] &&
+        !(ctrl_fd >= 0 && intr_fd >= 0)) {
+        host_dial();
+        reconnect_timer = g_timeout_add(4000, reconnect_tick, NULL);
+    }
+}
+
+static void solicit_down(void) {
+    /* unconditional — a freshly started pkbt is powered on by
+     * bluez_register, and the daemon's first DOWN must still
+     * switch the adapter off when no bt link is solicited */
+    solicited = FALSE;
+    dev_seed[0] = dev_target[0] = 0;
+    if (reconnect_timer) { g_source_remove(reconnect_timer); reconnect_timer = 0; }
+    if (dial_watch) { g_source_remove(dial_watch); dial_watch = 0; }
+    if (dial_fd >= 0) { close(dial_fd); dial_fd = -1; }
+    pairing_stop();
+    host_drop();
+    adapter_set("Discoverable", FALSE);
+    adapter_set("Pairable", FALSE);
+    adapter_set("Connectable", FALSE);
+    adapter_set("Powered", FALSE);
+    fprintf(stderr, "pkbt: relache — adaptateur eteint\n");
+}
+
 /* ---------- socket daemon ---------- */
 static void daemon_io(void) {
     uint8_t buf[128];
@@ -472,6 +619,8 @@ static void daemon_io(void) {
             case 10: pairing_start(); break;
             case 11: pairing_stop(); break;
             case 12: to_daemon(MSG_HOSTSTATE, host_connected ? 1 : 0); break;
+            case MSG_UP: if (len) solicit_up(pl, len); break;
+            case MSG_DOWN: solicit_down(); break;
         }
         off += 2 + len;
     }

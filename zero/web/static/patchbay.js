@@ -16,7 +16,7 @@ const PB_COLORS = {'usb-pico':'#4ecb8d','udp-zero':'#6ea8fe','bt-zero':'#b48efe'
 const PKFN_LABEL = {keyboard:'keyboard',mouse:'mouse',consumer:'multimedia',gamepad:'gamepad',joystick:'joystick',wheel:'wheel',tablet:'tablet'};
 const TR_LABEL = {'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtual','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP real'};
 const DEV_ICON = {hid:'⌨',composite:'⌨',hub:'⎇',storage:'▣',video:'◉',audio:'♪',printer:'⎙',serial:'⇋',net:'⇄',proprietary:'⚙',other:'?'};
-const LSTATUS = {active:['active','active'],fallback:['active','fallback'],standby:['idle','standby'],unavailable:['down','unavailable']};
+const LSTATUS = {active:['active','active'],fallback:['active','fallback'],standby:['idle','standby'],unavailable:['down','unavailable'],connecting:['pend','connecting…']};
 
 function esc(s){const e=document.createElement('i');e.textContent=s||'';return e.innerHTML}
 function pbLoad(){try{PB.pos=JSON.parse(localStorage.getItem('pk-graph-pos')||'{}');PB.zoom=+localStorage.getItem('pk-graph-zoom')||1;PB.pan=JSON.parse(localStorage.getItem('pk-graph-pan')||'[0,0]')}catch(_){ }}
@@ -159,6 +159,9 @@ function pbRender(){
     return i?i.split('@').join('|'):null};
   const liveInst=new Set(selLinks.filter(l=>l.status==='active'||l.status==='fallback')
     .map(instKey).filter(Boolean));
+  /* solicited bt link waiting for its host — orange while connecting */
+  const connInst=new Set(selLinks.filter(l=>l.status==='connecting')
+    .map(instKey).filter(Boolean));
   const selInst=new Set(selLinks.filter(l=>l.status!=='unavailable')
     .map(instKey).filter(Boolean));
   const devInPath=dev=>(dev.fns||[]).some(f=>{
@@ -223,7 +226,7 @@ function pbRender(){
       const iid=t.pc+'@'+t.tr+'@'+t.target;
       const[x,ny]=pbNodePos('tr:'+iid,640,y);
       const k=t.pc+'|'+t.tr+'|'+t.target;
-      const trCls=(t.pc===selPc&&t.tr===trPend)?' hl-pending'
+      const trCls=(t.pc===selPc&&t.tr===trPend)||connInst.has(k)?' hl-pending'
         :liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
       const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
@@ -306,6 +309,7 @@ function pbRender(){
     const userSel=PB.selCables.has(l.id)?' sel':'';
     const hl=l.status==='unavailable'?' hl-off'
       :trPend&&l.pc===selPc&&l.transport===trPend?' hl-pending'
+      :l.status==='connecting'?' hl-pending'
       :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'
       :l.pc===selPc?selCls:'';
     const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
@@ -343,6 +347,9 @@ function pbRender(){
       (k.startsWith('pcin:')&&tp[0]===selPc&&tp[1]===trPend)||
       ((k.startsWith('tin:')||k.startsWith('tout:'))&&
         (inst?tp[0]===selPc&&tp[1]===trPend:tid===trPend))))
+      p.classList.add('hl-pending');
+    if(inst&&connInst.has(tid.split('@').join('|'))&&
+       (k.startsWith('tin:')||k.startsWith('tout:')))
       p.classList.add('hl-pending');
     const selKey=inst?tid.split('@').join('|'):tid;
     const liveKey=selKey,selSet=inst?selInst:selTr,liveSet=inst?liveInst:liveTr;
