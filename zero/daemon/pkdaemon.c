@@ -1306,8 +1306,9 @@ static void handle_key_event(int idx, uint16_t code, int32_t value) {
     /* Pause/Break is the special modifier key replacing Fn: totally
      * intercepted, never forwarded to any recipient */
     if (code == KEY_PAUSE) {
-        fprintf(stderr, "pkdaemon: pause event idx=%d value=%d held=%d\n",
-                idx, value, pause_held ? 1 : 0);
+        if (value != 2)
+            fprintf(stderr, "pkdaemon: pause event idx=%d value=%d held=%d\n",
+                    idx, value, pause_held ? 1 : 0);
         pause_held = value != 0;
         pause_last_event_us = now_us();
         return;
@@ -2013,10 +2014,11 @@ static void config_apply(const char *key, const char *val) {
     } else if (!strcmp(key, "udp_enabled")) {
         udp_enabled = !strcmp(val, "1") || !strcmp(val, "yes");
     } else if (!strcmp(key, "udp_target")) {
-        /* legacy pre-0004: attach to the default pc, usb owner */
-        struct pkrt_pc *pc = router_default_pc();
-        if (pc) router_attach_udp(pc, val);
-        else udp_target_add(val);
+        /* legacy pre-0004: collect only — pcs are declared later in the
+         * file, so the choice can't be made here. after the full load,
+         * the !router.pc_count migration attaches these to "default" if
+         * (and only if) no real pc was configured at all */
+        udp_target_add(val);
     } else if (!strcmp(key, "pc")) {
         /* pc=<id>|<nom> */
         char buf[96];
@@ -2109,20 +2111,6 @@ static void config_apply(const char *key, const char *val) {
     }
 }
 
-/* legacy mode equivalent to the graph links — written to the file
- * only so a possible old binary recovers similar behavior
- * after a rollback. */
-static const char *legacy_mode_name(void) {
-    bool has_usb = false, has_net = false;
-    for (int i = 0; i < graph_cfg.output_count; i++) {
-        if (!strcmp(graph_cfg.output[i].transport, "usb-pico")) has_usb = true;
-        else has_net = true;
-    }
-    if (has_usb && has_net) return "both";
-    if (has_net) return "wireless";
-    return "wired";
-}
-
 static void config_save(void) {
     /* write through the control socket only; preserve simplicity with a
        fixed layout */
@@ -2154,19 +2142,10 @@ static void config_save(void) {
                 graph_cfg.pc_meta[i].ssh_user,
                 graph_cfg.pc_meta[i].ssh_port,
                 graph_cfg.pc_meta[i].secret);
-    fprintf(f, "mode=%s\n", legacy_mode_name());
     fprintf(f, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
-    for (int i = 0; i < udp_target_count; i++)
-        if (udp_targets[i].valid)
-            fprintf(f, "udp_target=%s\n", udp_targets[i].hostport);
     fprintf(f, "match=%s\n", match_cfg);
     fprintf(f, "uart=%s\n", uart_path_cfg);
     fprintf(f, "baud=%u\n", baud_cfg);
-    /* historical keys kept for a possible rollback — the new
-     * daemon reads them as aliases of the pc1..3 selections */
-    fprintf(f, "shortcut_wired=%s\n", sc_pc[0]);
-    fprintf(f, "shortcut_wireless=%s\n", sc_pc[1]);
-    fprintf(f, "shortcut_both=%s\n", sc_pc[2]);
     for (int i = 0; i < 12; i++)
         fprintf(f, "shortcut_pc%d=%s\n", i + 1, sc_pc[i]);
     for (int i = 0; i < 9; i++)
@@ -2174,7 +2153,6 @@ static void config_save(void) {
     fprintf(f, "shortcut_trauto=%s\n", sc_trauto);
     fprintf(f, "shortcut_cycle=%s\n", sc_cycle);
     fprintf(f, "shortcut_btpair=%s\n", sc_btpair);
-    fprintf(f, "routemode=%s\n", router.mode == PKRT_BROADCAST ? "broadcast" : "single");
     if (router.active_pc[0]) fprintf(f, "activepc=%s\n", router.active_pc);
     fprintf(f, "settle_ms=%u\n", router.settle_ms);
     for (int i = 0; i < router.pc_count; i++) {
