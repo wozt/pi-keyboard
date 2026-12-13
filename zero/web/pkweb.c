@@ -572,6 +572,9 @@ static void route_api(request_t *r) {
             "shortcut_pc1", "shortcut_pc2", "shortcut_pc3", "shortcut_pc4",
             "shortcut_pc5", "shortcut_pc6", "shortcut_pc7", "shortcut_pc8",
             "shortcut_pc9",
+            "shortcut_tr1", "shortcut_tr2", "shortcut_tr3", "shortcut_tr4",
+            "shortcut_tr5", "shortcut_tr6", "shortcut_tr7", "shortcut_tr8",
+            "shortcut_tr9", "shortcut_trauto",
             "shortcut_cycle", "shortcut_btpair", "shortcuts_enabled", NULL
         };
         char out[4096];
@@ -754,6 +757,7 @@ static void route_api(request_t *r) {
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
             "RELEASEALL", "RESYNC", "PCMETA ", "PCSECRET ", "PCSSHOK ",
+            "PCSELECT ", "PCTR ",
             "PCCAP ",
             NULL
         };

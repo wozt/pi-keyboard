@@ -311,13 +311,14 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
                 return PKL_ERR_CAPTURE_CONFLICT;
             }
         } else {
-            /* logical: no two primary links from the same
-             * function to the same pc (double injection) */
-            if (l->fn == fn_idx && l->pc == pc_idx &&
+            /* logical: one function feeds one pc — several transports
+             * toward that same pc form a failover group, but a second
+             * pc would double-inject the same events */
+            if (l->fn == fn_idx && l->pc != pc_idx &&
                 !l->backup && !backup) {
                 set_reason(reason, reason_len,
-                           "%s already has a primary link to %s — "
-                           "mark as backup", d->name, pc->name, 0);
+                           "%s already routes to %s — a second pc "
+                           "would double-inject", d->name, m->pc[l->pc].name, 0);
                 return PKL_ERR_DUP_INJECT;
             }
         }
@@ -409,10 +410,13 @@ int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
             set_reason(reason, reason_len, "link already exists", 0, 0, 0);
             return PKL_ERR_DUP;
         }
-        if (l->pc == pc_idx && !l->backup && !backup) {
+        /* an aggregator controls ONE pc at a time: several transports
+         * toward that same pc form a natural failover group, but a
+         * second pc would mean simultaneous injection — forbidden */
+        if (l->pc != pc_idx) {
             set_reason(reason, reason_len,
-                       "%s already has a primary link to %s — mark as backup",
-                       a->name, pc->name, 0);
+                       "%s already targets %s — an aggregator controls "
+                       "one pc at a time", a->name, m->pc[l->pc].name, 0);
             return PKL_ERR_DUP_INJECT;
         }
     }
@@ -564,30 +568,47 @@ void pkm_project(struct pkmodel *m, const struct pkm_env *env)
                 l->pstatus = PKLS_UNAVAILABLE;
                 continue;
             }
-            /* primary of the (agg,pc) pair = first non-backup link in
-             * declared order; the others are fallback/standby */
-            int primary = -1;
-            for (int k = 0; k < m->link_count; k++)
-                if (m->link[k].active && m->link[k].agg == l->agg &&
-                    m->link[k].pc == l->pc && !m->link[k].backup) {
-                    primary = k; break;
-                }
-            if (primary < 0) primary = i;   /* all backup: 1st fallback */
+            /* only the selected pc may be controlled — links to other
+             * pcs wait (never deleted, never emitting) */
+            if (env->selected_pc >= 0 && l->pc != env->selected_pc) {
+                l->pstatus = PKLS_STANDBY;
+                continue;
+            }
             int usable = link_transport_usable(l, l->pc, env);
             if (!usable) { l->pstatus = PKLS_UNAVAILABLE; continue; }
-            if (i == primary) { l->pstatus = PKLS_ACTIVE; continue; }
-            /* fallback chosen only if the primary is unusable */
-            if (!link_transport_usable(&m->link[primary], l->pc, env)) {
-                /* first usable fallback in declared order */
-                int first_fb = -1;
-                for (int k = 0; k < m->link_count; k++)
-                    if (m->link[k].active && m->link[k].agg == l->agg &&
-                        m->link[k].pc == l->pc && m->link[k].backup &&
-                        link_transport_usable(&m->link[k], l->pc, env)) {
-                        first_fb = k; break;
-                    }
-                l->pstatus = (i == first_fb) ? PKLS_FALLBACK : PKLS_STANDBY;
+
+            /* the emitting transport of this aggregator = manual
+             * override if usable, else the usable link with the best
+             * global priority (usb > udp > usbip > bt) */
+            int want_tr = (l->agg < PKM_MAX_AGGS)
+                          ? env->agg_manual_tr[l->agg] : -1;
+            int chosen = -1, chosen_prio = 99;
+            for (int k = 0; k < m->link_count; k++) {
+                const struct pklink *o = &m->link[k];
+                if (!o->active || o->agg != l->agg || o->pc != l->pc)
+                    continue;
+                if (!link_transport_usable(o, l->pc, env)) continue;
+                if (want_tr >= 0) {
+                    if ((int)o->transport == want_tr) { chosen = k; break; }
+                } else if (pkt_priority(o->transport) < chosen_prio) {
+                    chosen_prio = pkt_priority(o->transport);
+                    chosen = k;
+                }
             }
+            /* manual pick unusable → auto fallback to best usable */
+            if (chosen < 0 && want_tr >= 0) {
+                for (int k = 0; k < m->link_count; k++) {
+                    const struct pklink *o = &m->link[k];
+                    if (!o->active || o->agg != l->agg || o->pc != l->pc)
+                        continue;
+                    if (!link_transport_usable(o, l->pc, env)) continue;
+                    if (pkt_priority(o->transport) < chosen_prio) {
+                        chosen_prio = pkt_priority(o->transport);
+                        chosen = k;
+                    }
+                }
+            }
+            l->pstatus = (chosen == i) ? PKLS_ACTIVE : PKLS_STANDBY;
         } else if (l->dev >= 0) {
             /* raw export: active if the transport is executable and the
              * device present — exclusivity is guaranteed by

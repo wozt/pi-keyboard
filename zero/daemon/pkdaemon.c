@@ -127,13 +127,21 @@ static char uart_path_cfg[64] = "/dev/serial0";
 static char match_cfg[128] = "";
 static uint32_t baud_cfg = 2000000;
 static bool shortcut_enabled = true;
-/* pause+N (1..9): target pc selection — the shortcut acts on the
- * usb_owner property (where the pico's usb cable lands), never
- * on the graph contents. */
-static char sc_pc[9][64] = {
+/* pause+Fn (f1..f9): pc selection — moves the logical selection
+ * (active_pc) and the usb cable binding together.
+ * pause+N (1..9): protocol selection on the selected pc —
+ * 1=usb 2=udp 3=usbip-virt 4=bt 5=usbip-real, 6..9 reserved.
+ * pause+a: back to automatic priority. */
+static char sc_pc[12][64] = {
+    "pause+f1", "pause+f2", "pause+f3", "pause+f4", "pause+f5",
+    "pause+f6", "pause+f7", "pause+f8", "pause+f9", "pause+f10",
+    "pause+f11", "pause+f12",
+};
+static char sc_tr[9][64] = {
     "pause+1", "pause+2", "pause+3", "pause+4", "pause+5",
     "pause+6", "pause+7", "pause+8", "pause+9",
 };
+static char sc_trauto[64] = "pause+a";
 static char sc_cycle[64] = "pause+0";
 static char sc_btpair[64] = "pause+b";
 /* The persisted graph (aggregators, inputs, outputs) is the routing
@@ -217,11 +225,14 @@ static struct eng_out eng_out[ENG_MAX_OUT];
 static int    eng_out_count;
 static uint8_t eng_in_agg[PKD_MAX_INPUTS][PKFN_COUNT]; /* input → aggs par kind */
 static uint8_t eng_emitted[PKRT_MAX_PCS][PKRT_MAX_EPS + 1]; /* emitted kinds (ep -2 → idx 0) */
+static int8_t eng_manual_tr[PKRT_MAX_PCS]; /* per-pc protocol override, -1 = auto */
 static struct pkmodel eng_model;
 static bool   eng_valid;
 
 static void engine_recompile(void);
 static void engine_sync(void);
+static void config_save(void);
+static void graph_build_current(struct pkmodel *m, struct pkg_state *st);
 static void engine_flush_kind(int kind);
 static void engine_neutral(void);
 
@@ -247,7 +258,6 @@ static bool consumer_dirty;
 static uint8_t mouse_buttons;
 static int mouse_dx, mouse_dy, mouse_wheel;
 static bool mouse_dirty;
-static void emit_mouse_report(void);
 
 /* shortcut suppression: after a combo fires, swallow releases of keys
    that were part of it */
@@ -972,37 +982,105 @@ static bool combo_matches(const struct combo *c, uint8_t hid_key) {
     return true;
 }
 
-/* physical usb destination selection: the pico link can only
- * serve one pc at a time — the shortcut moves usb_owner, the graph
- * then decides which links go active or fall back. */
-static void select_usb_owner(int pc_index, const char *reason) {
+/* pc selection (Pause+Fn): the user controls one pc at a time — a
+ * purely logical choice (active_pc). It NEVER moves usb_owner: the
+ * pico usb cable is a physical fact, it stays on the machine it is
+ * plugged into — if that isn't the selected pc, usb-pico is simply
+ * unusable and the failover group picks the next transport.
+ * Held keys on the old destination are neutralized before switching,
+ * then the new transport gets a full state sync so held keys survive
+ * the hop. */
+static void select_pc(int pc_index, const char *reason) {
     if (pc_index < 0 || pc_index >= router.pc_count) return;
-    for (int i = 0; i < router.pc_count; i++) router.pc[i].usb_owner = 0;
-    router.pc[pc_index].usb_owner = 1;
-    fprintf(stderr, "pkdaemon: usb_owner -> %s (%s)\n", router.pc[pc_index].id, reason);
+    int old = -1;
+    for (int i = 0; i < router.pc_count; i++)
+        if (!strcmp(router.pc[i].id, router.active_pc)) old = i;
+    if (old >= 0 && old != pc_index) {
+        struct pkrt_pc *opc = &router.pc[old];
+        if (opc->cur >= -2) {
+            uint8_t m = eng_emitted[old][opc->cur + 1];
+            for (int k = 0; m && k < PKFN_COUNT; k++)
+                if (m & (1u << k)) emit_neutral_kind(old, opc->cur, k);
+        }
+    }
+    snprintf(router.active_pc, sizeof(router.active_pc), "%s",
+             router.pc[pc_index].id);
+    fprintf(stderr, "pkdaemon: selected pc -> %s (%s)\n",
+            router.pc[pc_index].id, reason);
     engine_recompile();
+    engine_sync();
+    config_save();
+}
+
+/* physical claim: the pico usb cable lives on exactly one pc —
+ * asserted by the companion's pico detection or manually (PCUSB).
+ * Logical selection is unaffected. */
+static void claim_usb_owner(int pc_index, const char *reason) {
+    if (pc_index < 0 || pc_index >= router.pc_count) return;
+    int dirty = !router.pc[pc_index].usb_owner;
+    for (int i = 0; i < router.pc_count; i++)
+        if (i != pc_index && router.pc[i].usb_owner) {
+            router.pc[i].usb_owner = 0;
+            dirty = 1;
+        }
+    router.pc[pc_index].usb_owner = 1;
+    if (!dirty) return;
+    fprintf(stderr, "pkdaemon: usb pico -> %s (%s)\n",
+            router.pc[pc_index].id, reason);
+    engine_recompile();
+    config_save();
+}
+
+/* protocol selection (Pause+1..9): manual transport override of the
+ * selected pc only — remembered per machine, restored when the pc is
+ * selected again; tr<0 returns that pc to auto priority. */
+static void select_transport(int transport, const char *reason) {
+    if (transport >= PKT_COUNT) return;   /* tr6..tr9: reserved slots */
+    int pi = -1;
+    for (int i = 0; i < router.pc_count; i++)
+        if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
+    if (pi < 0) {
+        fprintf(stderr, "pkdaemon: protocol ignored — no selected pc (%s)\n",
+                reason);
+        return;
+    }
+    eng_manual_tr[pi] = (int8_t)transport;
+    fprintf(stderr, "pkdaemon: %s protocol -> %s (%s)\n",
+            router.pc[pi].id,
+            transport < 0 ? "auto" : pkt_name(transport), reason);
+    engine_recompile();
+    engine_sync();
 }
 
 static void fire_combo_action(const char *action) {
-    if (action[0] == 'p' && action[1] == 'c' && action[2] >= '1' && action[2] <= '9'
+    if (action[0] == 'p' && action[1] == 'c') {
+        int n = atoi(action + 2);
+        if (n >= 1 && n <= 12) select_pc(n - 1, "shortcut");
+    }
+    else if (action[0] == 't' && action[1] == 'r' && action[2] >= '0' && action[2] <= '9'
         && !action[3])
-        select_usb_owner(action[2] - '1', "shortcut");
+        select_transport(action[2] - '1', "shortcut");
+    else if (!strcmp(action, "tr-auto"))
+        select_transport(-1, "shortcut");
     else if (!strcmp(action, "cycle-pc")) {
         int cur = -1;
         for (int i = 0; i < router.pc_count; i++)
-            if (router.pc[i].usb_owner) cur = i;
+            if (!strcmp(router.pc[i].id, router.active_pc)) cur = i;
         if (router.pc_count > 0)
-            select_usb_owner((cur + 1) % router.pc_count, "shortcut cycle");
+            select_pc((cur + 1) % router.pc_count, "shortcut cycle");
     }
     else if (!strcmp(action, "bt-pair")) bt_pairing_start();
     stat_shortcuts++;
 }
 
-static struct combo c_pc[9], c_cycle, c_btpair;
+static struct combo c_pc[12], c_tr[9], c_trauto, c_cycle, c_btpair;
 
 static void reload_combos(void) {
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < 12; i++) {
         c_pc[i].valid = sc_pc[i][0] ? parse_combo(sc_pc[i], &c_pc[i].mods, &c_pc[i].key) : false;
+        c_tr[i].valid = sc_tr[i][0] ? parse_combo(sc_tr[i], &c_tr[i].mods, &c_tr[i].key) : false;
+    }
+    c_trauto.valid = sc_trauto[0] ? parse_combo(sc_trauto, &c_trauto.mods, &c_trauto.key) : false;
     c_cycle.valid = sc_cycle[0] ? parse_combo(sc_cycle, &c_cycle.mods, &c_cycle.key) : false;
     c_btpair.valid = sc_btpair[0] ? parse_combo(sc_btpair, &c_btpair.mods, &c_btpair.key) : false;
 }
@@ -1020,11 +1098,18 @@ static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t m
     /* auto-repeat (value 2) of a swallowed key: swallow too */
     /* combo detection only on fresh key presses */
     const char *action = NULL;
-    static const char *const pc_actions[9] = {
-        "pc1", "pc2", "pc3", "pc4", "pc5", "pc6", "pc7", "pc8", "pc9"
+    static const char *const pc_actions[12] = {
+        "pc1", "pc2", "pc3", "pc4", "pc5", "pc6",
+        "pc7", "pc8", "pc9", "pc10", "pc11", "pc12"
     };
-    for (int i = 0; i < 9 && !action; i++)
+    static const char *const tr_actions[9] = {
+        "tr1", "tr2", "tr3", "tr4", "tr5", "tr6", "tr7", "tr8", "tr9"
+    };
+    for (int i = 0; i < 12 && !action; i++)
         if (c_pc[i].valid && combo_matches(&c_pc[i], hid)) action = pc_actions[i];
+    for (int i = 0; i < 9 && !action; i++)
+        if (c_tr[i].valid && combo_matches(&c_tr[i], hid)) action = tr_actions[i];
+    if (!action && c_trauto.valid && combo_matches(&c_trauto, hid)) action = "tr-auto";
     if (!action && c_cycle.valid && combo_matches(&c_cycle, hid)) action = "cycle-pc";
     else if (!action && c_btpair.valid && combo_matches(&c_btpair, hid)) action = "bt-pair";
     if (!action) return false;
@@ -1717,13 +1802,17 @@ static void router_sync_mode(void) {
     router.udp_enabled = udp_enabled ? 1 : 0;
 }
 
-/* default pc for legacy migration: usb owner, active. */
+/* default pc for legacy migration: it only claims the usb cable
+ * when no other pc was explicitly configured as owner. */
 static struct pkrt_pc *router_default_pc(void) {
     struct pkrt_pc *pc = pkrt_pc_find(&router, "default");
     if (!pc) {
         pc = pkrt_pc_add(&router, "default", "PC principal");
         if (pc) {
-            pc->usb_owner = 1;
+            int owned = 0;
+            for (int i = 0; i < router.pc_count; i++)
+                if (router.pc[i].usb_owner && router.pc + i != pc) owned = 1;
+            if (!owned) pc->usb_owner = 1;
             pc->broadcast = 1;
         }
     }
@@ -1929,8 +2018,13 @@ static void config_apply(const char *key, const char *val) {
             if (pc) pkrt_ep_add(pc, PKRT_BT_ZERO, sep + 1);
         }
     } else if (!strcmp(key, "pcusb")) {
+        /* exactly one physical cable — clear any stale claim first */
         struct pkrt_pc *pc = pkrt_pc_find(&router, val);
-        if (pc) pc->usb_owner = 1;
+        if (pc) {
+            for (int i = 0; i < router.pc_count; i++)
+                router.pc[i].usb_owner = 0;
+            pc->usb_owner = 1;
+        }
     } else if (!strcmp(key, "pcbroadcast")) {
         /* pcbroadcast=<id>|0|1 */
         char buf[64];
@@ -1953,9 +2047,10 @@ static void config_apply(const char *key, const char *val) {
         snprintf(uart_path_cfg, sizeof(uart_path_cfg), "%s", val);
     } else if (!strcmp(key, "baud")) {
         baud_cfg = (uint32_t)atoi(val);
-    } else if (!strncmp(key, "shortcut_pc", 11) &&
-               key[11] >= '1' && key[11] <= '9' && !key[12]) {
-        snprintf(sc_pc[key[11] - '1'], sizeof(sc_pc[0]), "%s", val);
+    } else if (!strncmp(key, "shortcut_pc", 11)) {
+        int n = atoi(key + 11);
+        if (n >= 1 && n <= 12)
+            snprintf(sc_pc[n - 1], sizeof(sc_pc[0]), "%s", val);
     } else if (!strcmp(key, "shortcut_wired")) {
         /* old mode shortcuts → pc 1/2/3 selection */
         snprintf(sc_pc[0], sizeof(sc_pc[0]), "%s", val);
@@ -1963,6 +2058,11 @@ static void config_apply(const char *key, const char *val) {
         snprintf(sc_pc[1], sizeof(sc_pc[1]), "%s", val);
     } else if (!strcmp(key, "shortcut_both")) {
         snprintf(sc_pc[2], sizeof(sc_pc[2]), "%s", val);
+    } else if (!strncmp(key, "shortcut_tr", 11) &&
+               key[11] >= '1' && key[11] <= '9' && !key[12]) {
+        snprintf(sc_tr[key[11] - '1'], sizeof(sc_tr[0]), "%s", val);
+    } else if (!strcmp(key, "shortcut_trauto")) {
+        snprintf(sc_trauto, sizeof(sc_trauto), "%s", val);
     } else if (!strcmp(key, "shortcut_cycle")) {
         snprintf(sc_cycle, sizeof(sc_cycle), "%s", val);
     } else if (!strcmp(key, "shortcut_btpair")) {
@@ -2030,8 +2130,11 @@ static void config_save(void) {
     fprintf(f, "shortcut_wired=%s\n", sc_pc[0]);
     fprintf(f, "shortcut_wireless=%s\n", sc_pc[1]);
     fprintf(f, "shortcut_both=%s\n", sc_pc[2]);
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < 12; i++)
         fprintf(f, "shortcut_pc%d=%s\n", i + 1, sc_pc[i]);
+    for (int i = 0; i < 9; i++)
+        fprintf(f, "shortcut_tr%d=%s\n", i + 1, sc_tr[i]);
+    fprintf(f, "shortcut_trauto=%s\n", sc_trauto);
     fprintf(f, "shortcut_cycle=%s\n", sc_cycle);
     fprintf(f, "shortcut_btpair=%s\n", sc_btpair);
     fprintf(f, "routemode=%s\n", router.mode == PKRT_BROADCAST ? "broadcast" : "single");
@@ -2231,7 +2334,7 @@ static void caps_update(void) {
             if (c && c->rep_pico) { claimant = i; n_claim++; }
         }
         if (owner_idx < 0 && n_claim == 1) {
-            select_usb_owner(claimant, "companion pico detection");
+            claim_usb_owner(claimant, "companion pico detection");
             config_save();
         }
     }
@@ -2269,19 +2372,31 @@ static void caps_update(void) {
                 int slot = ep_udp_slot[i][ep];
                 const struct udp_target *t =
                     (slot >= 0 && slot < udp_target_count) ? &udp_targets[slot] : NULL;
+                uint8_t proof = pc->ep_proof[ep];
                 if (!udp_enabled)
                     caps_set(c, PKT_UDP_ZERO, PKCS_UNCONFIGURED, "udp disabled globally");
-                else if (emitting_ep == ep)
-                    caps_set(c, PKT_UDP_ZERO, PKCS_ACTIVE, "stream flowing");
-                else if (t && t->ack_ever && now_us() - t->last_ack_us < 4000000ull)
-                    caps_set(c, PKT_UDP_ZERO, PKCS_AVAILABLE, "receiver acking");
-                else if (t && t->ack_ever)
-                    caps_set(c, PKT_UDP_ZERO, PKCS_DISCONNECTED, "acks interrupted");
-                else if (t)
-                    caps_set(c, PKT_UDP_ZERO, PKCS_DISCONNECTED,
-                             "no ack from receiver yet");
-                else
+                else if (!t)
                     caps_set(c, PKT_UDP_ZERO, PKCS_UNCONFIGURED, "endpoint without target");
+                else if (emitting_ep == ep) {
+                    /* actually emitting — acks are expected */
+                    if (proof == PKRT_PROOF_LOST)
+                        caps_set(c, PKT_UDP_ZERO, PKCS_DISCONNECTED,
+                                 "emitting but receiver stopped acking");
+                    else
+                        caps_set(c, PKT_UDP_ZERO, PKCS_ACTIVE, "stream flowing");
+                } else {
+                    /* standby: absence of acks is expected — a standby
+                     * endpoint is healthy, never "disconnected" */
+                    if (proof == PKRT_PROOF_LOST)
+                        caps_set(c, PKT_UDP_ZERO, PKCS_DISCONNECTED,
+                                 "receiver lost while streaming");
+                    else if (proof == PKRT_PROOF_ACKED)
+                        caps_set(c, PKT_UDP_ZERO, PKCS_AVAILABLE,
+                                 "standby — receiver alive");
+                    else
+                        caps_set(c, PKT_UDP_ZERO, PKCS_AVAILABLE,
+                                 "standby — waiting for traffic");
+                }
             } else if (c->rep_installed[PKT_UDP_ZERO]) {
                 caps_set(c, PKT_UDP_ZERO, PKCS_UNCONFIGURED,
                          c->rep_configured[PKT_UDP_ZERO]
@@ -2479,6 +2594,19 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     }
     st->caps = gc;
     st->caps_count = n_caps;
+    snprintf(st->active_pc, sizeof(st->active_pc), "%s", router.active_pc);
+    memset(st->agg_manual_tr, -1, sizeof(st->agg_manual_tr));
+    for (int a = 0; a < eng_model.agg_count && a < PKM_MAX_AGGS; a++)
+        for (int li = 0; li < eng_model.link_count; li++) {
+            const struct pklink *l = &eng_model.link[li];
+            if (!l->active || l->agg != a) continue;
+            for (int pi = 0; pi < router.pc_count; pi++)
+                if (!strcmp(router.pc[pi].id, eng_model.pc[l->pc].id)) {
+                    st->agg_manual_tr[a] = eng_manual_tr[pi];
+                    break;
+                }
+            break;
+        }
     pkg_build(m, gin, n_in, &router, st, &graph_cfg);
 }
 
@@ -2552,7 +2680,30 @@ static void engine_recompile(void) {
         .bt_connected = bt_host_connected ? 1 : 0,
         .usbip_virt_ready = 0,
         .usbip_real_ready = (uint8_t)(st.usbip_host && st.usbip_vudc),
+        .selected_pc = -1,
     };
+    memset(env.agg_manual_tr, -1, sizeof(env.agg_manual_tr));
+    /* an aggregator's override = the override stored on the pc it
+     * targets (one pc per agg — the failover group shares the pc) */
+    for (int a = 0; a < m->agg_count && a < PKM_MAX_AGGS; a++)
+        for (int li = 0; li < m->link_count; li++) {
+            const struct pklink *l = &m->link[li];
+            if (!l->active || l->agg != a) continue;
+            for (int pi = 0; pi < router.pc_count; pi++)
+                if (!strcmp(router.pc[pi].id, m->pc[l->pc].id)) {
+                    env.agg_manual_tr[a] = eng_manual_tr[pi];
+                    break;
+                }
+            break;
+        }
+    /* selected pc = the pc the user currently controls (active_pc;
+     * falls back to the usb owner, then to "everything may emit") */
+    for (int j = 0; j < m->pc_count; j++)
+        if (m->pc[j].active &&
+            ((router.active_pc[0] && !strcmp(m->pc[j].id, router.active_pc)) ||
+             (!router.active_pc[0] && router.pc_count &&
+              !strcmp(m->pc[j].id, router.pc[0].id))))
+            env.selected_pc = j;
     for (int i = 0; i < router.pc_count; i++)
         if (router.pc[i].usb_owner)
             for (int j = 0; j < m->pc_count; j++)
@@ -2593,27 +2744,35 @@ static void engine_recompile(void) {
             (l->pstatus == PKLS_ACTIVE || l->pstatus == PKLS_FALLBACK))
             l->pstatus = PKLS_UNAVAILABLE;
     }
-    /* pass 2: fallback promotion — if no primary link emits
-     * for an (aggregator, pc) pair, an executable fallback link
-     * takes over */
+    /* pass 2: when pass 1 degraded the chosen link (endpoint proofs
+     * lost), the best-priority usable standby of the same (agg, pc)
+     * takes over — standby ≠ disconnected */
     for (int li = 0; li < m->link_count; li++) {
         struct pklink *l = &m->link[li];
         if (!l->active || l->agg < 0 || l->pstatus != PKLS_STANDBY ||
             link_ep[li] == -3) continue;
-        /* fallback endpoint itself down → not promoted */
+        int pi = link_ep[li] >> 8;
         int epi = (link_ep[li] & 0xff) - 2;
-        if (epi >= 0 && router.pc[link_ep[li] >> 8].ep_proof[epi] == PKRT_PROOF_LOST) {
+        /* a link to a non-selected pc waits — it is never promoted:
+         * an aggregator controls exactly one pc at a time */
+        if (router.active_pc[0] && strcmp(router.pc[pi].id, router.active_pc))
+            continue;
+        if (epi >= 0 && router.pc[pi].ep_proof[epi] == PKRT_PROOF_LOST) {
             l->pstatus = PKLS_UNAVAILABLE; continue;
         }
-        int covered = 0;
+        int covered = 0, best = -1, best_prio = 99;
         for (int k = 0; k < m->link_count; k++) {
             const struct pklink *o = &m->link[k];
-            if (o->active && o->agg == l->agg && o->pc == l->pc &&
-                (o->pstatus == PKLS_ACTIVE || o->pstatus == PKLS_FALLBACK)) {
-                covered = 1; break;
+            if (!o->active || o->agg != l->agg || o->pc != l->pc) continue;
+            if (o->pstatus == PKLS_ACTIVE || o->pstatus == PKLS_FALLBACK)
+                covered = 1;
+            else if (o->pstatus == PKLS_STANDBY && link_ep[k] != -3 &&
+                     pkt_priority(o->transport) < best_prio) {
+                best_prio = pkt_priority(o->transport);
+                best = k;
             }
         }
-        if (!covered) l->pstatus = PKLS_FALLBACK;
+        if (!covered) l->pstatus = (li == best) ? PKLS_FALLBACK : PKLS_STANDBY;
     }
     /* pass 3: eng_out deduplicated by (pc, endpoint) */
     for (int li = 0; li < m->link_count; li++) {
@@ -3164,6 +3323,7 @@ static void control_handle_command(int fd, char *line) {
         for (int i = removed; i < router.pc_count; i++) {
             memcpy(ep_udp_slot[i], ep_udp_slot[i + 1], sizeof(ep_udp_slot[0]));
             memcpy(eng_emitted[i], eng_emitted[i + 1], sizeof(eng_emitted[0]));
+            eng_manual_tr[i] = eng_manual_tr[i + 1];
         }
         memset(ep_udp_slot[router.pc_count], 0xff, sizeof(ep_udp_slot[0]));
         memset(eng_emitted[router.pc_count], 0, sizeof(eng_emitted[0]));
@@ -3290,6 +3450,25 @@ static void control_handle_command(int fd, char *line) {
         engine_recompile();
         config_save();
         control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCSELECT ", 9)) {
+        /* moves the logical selection (what Pause+F1..F9 does):
+         * neutralizes held keys on the old pc, picks the best
+         * transport for the new one, syncs the hid state. */
+        struct pkrt_pc *pc = pkrt_pc_find(&router, line + 9);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        select_pc((int)(pc - router.pc), "api");
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCTR ", 5)) {
+        /* PCTR <auto|usb-pico|udp-zero|usbip-virt|bt-zero> —
+         * same override as Pause+1..9 / Pause+a */
+        int tr = -1;
+        for (int t = 0; t < PKT_COUNT; t++)
+            if (!strcmp(line + 5, pkt_name(t))) { tr = t; break; }
+        if (tr < 0 && strcmp(line + 5, "auto")) {
+            control_reply(fd, "ERR unknown transport\n"); return;
+        }
+        select_transport(tr, "api");
+        control_reply(fd, "OK\n");
     } else if (!strncmp(line, "GETCONF", 7)) {
         char buf[1536];
         int n = 0;
@@ -3300,8 +3479,11 @@ static void control_handle_command(int fd, char *line) {
                 n += snprintf(buf + n, sizeof(buf) - n, "udp_target=%s\n", udp_targets[i].hostport);
         n += snprintf(buf + n, sizeof(buf) - n, "match=%s\n", match_cfg);
         n += snprintf(buf + n, sizeof(buf) - n, "baud=%u\n", baud_cfg);
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < 12; i++)
             n += snprintf(buf + n, sizeof(buf) - n, "shortcut_pc%d=%s\n", i + 1, sc_pc[i]);
+        for (int i = 0; i < 9; i++)
+            n += snprintf(buf + n, sizeof(buf) - n, "shortcut_tr%d=%s\n", i + 1, sc_tr[i]);
+        n += snprintf(buf + n, sizeof(buf) - n, "shortcut_trauto=%s\n", sc_trauto);
         n += snprintf(buf + n, sizeof(buf) - n, "shortcut_cycle=%s\n", sc_cycle);
         n += snprintf(buf + n, sizeof(buf) - n, "shortcut_btpair=%s\n", sc_btpair);
         n += snprintf(buf + n, sizeof(buf) - n, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
@@ -3451,6 +3633,7 @@ int main(int argc, char **argv) {
 
     udp_session_init();
     pkrt_init(&router);
+    for (int i = 0; i < PKRT_MAX_PCS; i++) eng_manual_tr[i] = -1;
     for (int i = 0; i < PKRT_MAX_PCS; i++)
         for (int e = 0; e < PKRT_MAX_EPS; e++) ep_udp_slot[i][e] = -1;
     config_load(PKD_CONFIG_PATH);

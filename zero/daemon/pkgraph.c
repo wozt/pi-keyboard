@@ -401,13 +401,21 @@ void pkg_build(struct pkmodel *m,
         .bt_connected = (uint8_t)st->bt_ok,
         .usbip_virt_ready = (uint8_t)st->usbip_vudc,
         .usbip_real_ready = (uint8_t)st->usbip_host,
+        .selected_pc = -1,
     };
+    memcpy(env.agg_manual_tr, st->agg_manual_tr, sizeof(env.agg_manual_tr));
     for (int i = 0; i < router->pc_count; i++) {
         if (!router->pc[i].usb_owner) continue;
         for (int k = 0; k < m->pc_count; k++)
             if (!strcmp(m->pc[k].id, router->pc[i].id))
                 env.usb_owner_pc = k;
     }
+    if (st->active_pc[0])
+        for (int k = 0; k < m->pc_count; k++)
+            if (m->pc[k].active && !strcmp(m->pc[k].id, st->active_pc)) {
+                env.selected_pc = k;
+                break;
+            }
     pkm_project(m, &env);
 }
 
@@ -462,11 +470,15 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             const struct pkagg *a = &m->agg[i];
             if (!a->active) continue;
             jesc(esc, sizeof(esc), a->name);
+            int8_t mtr = (i < PKM_MAX_AGGS) ? st->agg_manual_tr[i] : -1;
             n += snprintf(buf + n, cap - n,
                           "%s{\"id\":\"%s\",\"name\":\"%s\",\"profile\":\"%s\","
-                          "\"enabled\":%d,\"runtime\":%d,\"inputs\":[",
+                          "\"enabled\":%d,\"runtime\":%d,"
+                          "\"sel_mode\":\"%s\",\"manual_tr\":\"%s\",\"inputs\":[",
                           first ? "" : ",", a->id, esc, pkagg_profile_name(a->profile),
-                          a->enabled, a->runtime);
+                          a->enabled, a->runtime,
+                          mtr >= 0 ? "manual" : "auto",
+                          mtr >= 0 ? pkt_name(mtr) : "");
             int input_first = 1;
             for (int k = 0; k < m->agg_input_count; k++) {
                 const struct pkagg_input *in = &m->agg_input[k];

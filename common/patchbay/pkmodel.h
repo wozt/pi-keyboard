@@ -252,7 +252,24 @@ struct pkm_env {
     uint8_t bt_connected;    /* bluetooth host actually connected */
     uint8_t usbip_virt_ready;/* hidg/usbip-vudc backend operational */
     uint8_t usbip_real_ready;/* usbipd -D + host module loaded */
+    int  selected_pc;        /* pc index the user currently controls,
+                                -1 = every wired pc may emit */
+    int8_t agg_manual_tr[PKM_MAX_AGGS]; /* per-agg manual transport
+                                override (PKT_* or -1 = auto priority) */
 };
+
+/* global transport failover priority — lower = preferred */
+static inline int pkt_priority(int transport)
+{
+    switch (transport) {
+    case PKT_USB_PICO:   return 0;
+    case PKT_UDP_ZERO:   return 1;
+    case PKT_USBIP_VIRT: return 2;
+    case PKT_USBIP_REAL: return 2;
+    case PKT_BT_ZERO:    return 3;
+    default:             return 9;
+    }
+}
 
 void pkm_project(struct pkmodel *m, const struct pkm_env *env);
 

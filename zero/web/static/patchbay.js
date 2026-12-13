@@ -89,6 +89,28 @@ function pbRender(){
   PB.linkedFns=new Set();
   (d.aggregators||[]).forEach(a=>(a.inputs||[]).forEach(i=>{if(i!=='*')PB.linkedFns.add(i)}));
   const fnVisible=f=>f.primary!==0||PB.linkedFns.has(f.id);
+
+  /* ---------- runtime highlighting ----------
+   * green : full path physical device → fn → agg → transport →
+   *         selected pc (active_pc from the daemon — real state)
+   * yellow: the transport actually emitting right now (link status
+   *         active/fallback on the selected path) — wins over green
+   * grey  : configured but unusable (link unavailable) */
+  const selPc=(d.router&&d.router.active_pc)||'';
+  PB.selPc=selPc;
+  const selLinks=(d.links||[]).filter(l=>l.pc===selPc);
+  const selAggs=new Set(selLinks.map(l=>l.src));
+  const liveTr=new Set(selLinks.filter(l=>l.status==='active'||l.status==='fallback')
+                               .map(l=>l.transport));
+  const selTr=new Set(selLinks.filter(l=>l.status!=='unavailable').map(l=>l.transport));
+  const aggHasTr=(aid,trs)=>trs.has(aid);
+  const devInPath=dev=>(dev.fns||[]).some(f=>{
+    for(const a of(d.aggregators||[])){
+      if(!selAggs.has(a.id))continue;
+      if((a.inputs||[]).includes('*')||(a.inputs||[]).includes(f.id))return true;
+    }return false;});
+  const fnInPath=(dev,f)=>devInPath(dev)&&((d.aggregators||[]).some(a=>
+    selAggs.has(a.id)&&((a.inputs||[]).includes('*')||(a.inputs||[]).includes(f.id))));
   let y=24;
   (d.devices||[]).forEach(dev=>{
     if(dev.cls==='hub')return;  /* hubs never shown — not routable */
@@ -99,7 +121,7 @@ function pbRender(){
     const raw=`<div class="pb-row"><span class="pb-fn">raw usb</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
     /* unreadable serial ids: display vid:pid instead */
     const idLabel=dev.id.startsWith('s:')&&dev.vid?`${dev.vid}:${dev.pid}`:dev.id;
-    mk('dev:'+dev.id,x,ny,205,'pb-dev',
+    mk('dev:'+dev.id,x,ny,205,'pb-dev'+(devInPath(dev)?' hl-sel':''),
       `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(idLabel)} · ${dev.cls}</div>${fns}${aux}${raw}`);
     y=ny+70+24*(shown.length+1+(hidden?1:0));
   });
@@ -118,7 +140,7 @@ function pbRender(){
       return`<div class="pb-row"><span class="pb-port in" data-port="agin:${a.id}@${key}"></span><span class="pb-fn">${esc(lbl)}</span></div>`;
     }).join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no input</span></div>';
     const addRow=`<div class="pb-row"><span class="pb-port in add" data-port="agin:${a.id}@+"></span><span class="pb-fn pb-dim">+ input</span></div>`;
-    mk('agg:'+a.id,x,ny,215,'pb-agg',
+    mk('agg:'+a.id,x,ny,215,'pb-agg'+(selAggs.has(a.id)?' hl-sel':''),
       `<div class="pb-title">▦ ${esc(a.name)}</div><div class="pb-sub">${a.profile}</div>`+
       rows+addRow+
       `<div class="pb-row right"><span class="pb-fn">logical HID output</span><span class="pb-port out" data-port="aggout:${a.id}"></span></div>`+
@@ -128,7 +150,8 @@ function pbRender(){
   y=40;
   (d.transports||[]).forEach(t=>{
     const[x,ny]=pbNodePos('tr:'+t.id,640,y);
-    mk('tr:'+t.id,x,ny,175,'pb-tr',
+    const trCls=liveTr.has(t.id)?' hl-live':selTr.has(t.id)?' hl-sel':(t.available?'':' hl-off');
+    mk('tr:'+t.id,x,ny,175,'pb-tr'+trCls,
       `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.id]};padding-left:7px">${TR_LABEL[t.id]||t.id}</div>`+
       `<div class="pb-sub">${t.available?'available':'unavailable'}</div>`+
       `<div class="pb-row"><span class="pb-port in" data-port="tin:${t.id}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${t.id}"></span></div>`);
@@ -158,7 +181,7 @@ function pbRender(){
       rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}</span>${pill}</div>`);
     }
     const meta=(pc.addr?' · '+esc(pc.addr):'')+(pc.os?' · '+esc(pc.os):'')+(pc.companion_online?' · ⬤':''  );
-    mk('pc:'+pc.id,x,ny,205,'pb-pc',
+    mk('pc:'+pc.id,x,ny,205,'pb-pc'+(pc.id===selPc?' hl-sel':''),
       `<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${meta}</div>`+
       (rows.join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no transport — probe from Machines</span></div>'));
     y=ny+80+24*rows.length;
@@ -181,13 +204,13 @@ function pbRender(){
         for(const dev of(d.devices||[]))for(const f of(dev.fns||[])){
           if(!fnVisible(f))continue;
           const cid=`in:${a.id}:*:${f.id}`;
-          const el=mkPath('#7f95b8','input wild'+(PB.selCables.has(cid)?' sel':''),cid);
+          const el=mkPath('#7f95b8','input wild'+(selAggs.has(a.id)?' hl-sel':'')+(PB.selCables.has(cid)?' sel':''),cid);
           PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:f.id,wild:true,
                           segs:[{el,from:'fn:'+f.id,to:`agin:${a.id}@*`}]});
         }
       }else{
         const cid=`in:${a.id}:${inp}`;
-        const el=mkPath('#7f95b8','input'+(PB.selCables.has(cid)?' sel':''),cid);
+        const el=mkPath('#7f95b8','input'+(selAggs.has(a.id)?' hl-sel':'')+(PB.selCables.has(cid)?' sel':''),cid);
         PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:inp,wild:false,
                         segs:[{el,from:'fn:'+inp,to:`agin:${a.id}@i${k}`}]});
       }
@@ -196,11 +219,14 @@ function pbRender(){
   (d.links||[]).forEach(l=>{
     const st=pbCableStatus(l);
     const selCls=PB.selCables.has(l.id)?' sel':'';
+    const hl=l.status==='unavailable'?' hl-off'
+      :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'
+      :l.pc===selPc?' hl-sel':'';
     const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
     const segs=[];
-    const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls,l.id);
+    const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
     segs.push({el:e1,from,to:'tin:'+l.transport});
-    const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls,l.id);
+    const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
     segs.push({el:e2,from:'tout:'+l.transport,to:`pcin:${l.pc}@${l.transport}`});
     PB.cables.push({id:l.id,kind:'output',agg:l.src,transport:l.transport,pc:l.pc,
                     status:l.status,backup:l.backup,target:l.target,segs});
@@ -215,6 +241,17 @@ function pbRender(){
     svg.appendChild(PB.dragCable.el);
     PB.tempCables.push({el:PB.dragCable.el,from:PB.dragCable.fromKey,to:PB.dragCable.to});
   }
+  /* ports: selected pc's reachable ports green; the emitting
+   * transport's in/out ports yellow (win over green) */
+  document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
+    const k=p.dataset.port||'';
+    p.classList.remove('hl-sel','hl-live');
+    if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add('hl-sel');
+    if(k.startsWith('tout:')&&selTr.has(k.slice(5)))p.classList.add('hl-sel');
+    if((k.startsWith('tout:')||k.startsWith('tin:'))&&liveTr.has(k.slice(5)))p.classList.add('hl-live');
+    if(k.startsWith('pcin:')&&liveTr.has(k.split('@')[1]||'')&&k.slice(5).split('@')[0]===selPc)
+      p.classList.add('hl-live');
+  });
   pbVPT();pbUpdateCables();
   /* don't clobber a form being edited in the inspector */
   const insp=document.getElementById('pb-inspector');
@@ -508,10 +545,27 @@ function pbShowInspector(){
         const lbl=fn==='*'?'all (wildcard)':esc((pbFunction(fn)||{}).kind?(PKFN_LABEL[pbFunction(fn).kind]):fn);
         return`<span class="pb-chip">${lbl}<button data-inpdel="${esc(fn)}">×</button></span>`;
       }).join('')||'<span class="hint">no input — drag a function to the input port</span>';
+      /* routing detail: selected pc, selection mode, emitting
+       * transport and the standby group — real engine state */
+      const myLinks=(d.links||[]).filter(l=>l.src===a.id);
+      const pcName=l=>((d.pcs||[]).find(p=>p.id===l.pc)||{}).name||l.pc;
+      const live=myLinks.find(l=>l.status==='active'||l.status==='fallback');
+      const standbys=myLinks.filter(l=>l!==live);
+      const mode=a.sel_mode==='manual'?`manual (${a.manual_tr})`:'auto (usb > udp > usbip > bt)';
+      const trRows=standbys.map(l=>{
+        const st=pbCableStatus(l);
+        return`<div class="kv"><span class="k">${TR_LABEL[l.transport]||l.transport}</span><span class="v">${st.label}</span></div>`;
+      }).join('');
       e.innerHTML=`<h3>HID aggregator</h3>
         <div class="kv"><span class="k">name</span><span class="v">${esc(a.name)}</span></div>
         <div class="kv"><span class="k">profile</span><span class="v">${a.profile}</span></div>
         <div class="kv"><span class="k">inputs</span><span class="v">${chips}</span></div>
+        <hr>
+        <div class="kv"><span class="k">selected pc</span><span class="v">${live?esc(pcName(live)):(PB.selPc||'none')}</span></div>
+        <div class="kv"><span class="k">mode</span><span class="v">${mode}</span></div>
+        <div class="kv"><span class="k">active transport</span><span class="v">${live?esc(TR_LABEL[live.transport]||live.transport):'none'}</span></div>
+        ${standbys.length?`<div class="pb-sub" style="margin-top:4px">failover group:</div>${trRows}`:''}
+        <hr>
         <button id="pb-del-agg" class="action danger">Delete aggregator</button>`;
       e.querySelectorAll('[data-inpdel]').forEach(b=>b.onclick=async()=>{
         const r=await api('/api/aggregation-link',{json:{op:'input-del',agg:a.id,fn:b.dataset.inpdel}});

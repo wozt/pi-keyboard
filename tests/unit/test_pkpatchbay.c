@@ -62,11 +62,12 @@ int main(void)
     rc = pkm_link_add(&m, -1, mouse_fn, PKT_UDP_ZERO, pc2, 0, "192.168.2.50:7210", reason, sizeof(reason));
     CK(rc == 1, "mouse→udp→pc2 linked");
 
-    /* broadcast: same function to 2 pcs — allowed logically */
+    /* one function → one pc: broadcast to a second pc is refused —
+     * multi-transport failover groups replace it */
     rc = pkm_link_add(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, "192.168.2.100:7210", reason, sizeof(reason));
-    CK(rc == 2, "logi:kbd→pc1 broadcast");
-    rc = pkm_link_add(&m, -1, lk, PKT_UDP_ZERO, pc2, 0, "192.168.2.50:7210", reason, sizeof(reason));
-    CK(rc == 3, "logi:kbd→pc2 broadcast");
+    CK(rc == 2, "logi:kbd→pc1");
+    rc = pkm_link_validate(&m, -1, lk, PKT_UDP_ZERO, pc2, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP_INJECT, "logi:kbd→pc2 refused (one pc per fn)");
 
     /* --- refus attendus --- */
     rc = pkm_link_validate(&m, key, -1, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
@@ -82,17 +83,23 @@ int main(void)
     rc = pkm_link_validate(&m, hub, -1, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
     CK(rc == PKL_ERR_HUB, "hub→real refused");
 
-    /* duplicate injection: two primaries fn→same pc */
+    /* failover group: same fn → same pc on another transport —
+     * allowed (the engine emits on one transport at a time) */
     rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
-    CK(rc == PKL_ERR_DUP_INJECT, "kbd already injected into pc1 via pico → refused");
-    /* the same pair as backup: allowed */
-    rc = pkm_link_add(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 1, "192.168.2.100:7210", reason, sizeof(reason));
-    CK(rc == 4, "kbd→udp→pc1 as backup ok");
+    CK(rc == PKL_OK, "kbd→udp→pc1 accepted (failover group)");
+    rc = pkm_link_add(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, "192.168.2.100:7210", reason, sizeof(reason));
+    CK(rc == 3, "kbd→udp→pc1 added");
+    /* double injection: same fn to a second pc — refused */
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc2, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP_INJECT, "kbd→pc2 refused (one pc per source)");
+    /* exact duplicate refused */
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP, "kbd→udp→pc1 twice → refused");
 
     /* exclusive real export */
     m.dev[xbox].captured = 0;
     rc = pkm_link_add(&m, xbox, -1, PKT_USBIP_REAL, pc1, 0, "usbip", reason, sizeof(reason));
-    CK(rc == 5, "xbox→real→pc1 exported");
+    CK(rc == 4, "xbox→real→pc1 exported");
     rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
     CK(rc == PKL_ERR_EXCLUSIVE, "xbox→real→pc2 refused (exclusive)");
 
@@ -126,7 +133,7 @@ int main(void)
 
     /* link removal */
     CK(m.link_count > 0, "links existants");
-    CK(pkm_link_del(&m, m.link[5].id) == 0, "del xbox real ok");
+    CK(pkm_link_del(&m, m.link[4].id) == 0, "del xbox real ok");
     rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
     CK(rc == PKL_OK, "xbox→real→pc2 freed after del");
 
@@ -142,9 +149,11 @@ int main(void)
     CK(rc == PKL_ERR_PROFILE, "gamepad→composite aggregator refused");
     rc = pkm_agg_link_add(&m, desk_i, PKT_USB_PICO, pc2, 0, "", 0, reason, sizeof(reason));
     CK(rc >= 0, "aggregator→pico accepted");
-    rc = pkm_agg_link_add(&m, desk_i, PKT_BT_ZERO, pc1, 1, "", 0, reason, sizeof(reason));
-    CK(rc >= 0, "aggregator→bluetooth fallback accepted");
-    rc = pkm_agg_link_validate(&m, desk_i, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    rc = pkm_agg_link_add(&m, desk_i, PKT_BT_ZERO, pc2, 1, "", 0, reason, sizeof(reason));
+    CK(rc >= 0, "aggregator→bt→same pc accepted (failover group)");
+    rc = pkm_agg_link_validate(&m, desk_i, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP_INJECT, "aggregator→second pc refused");
+    rc = pkm_agg_link_validate(&m, desk_i, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
     CK(rc == PKL_ERR_UNSUPPORTED, "aggregator→real usbip refused");
     CK(pkm_agg_del(&m, "desk") == 0, "aggregator deletion neutralizes its links");
 
@@ -169,35 +178,78 @@ int main(void)
     rc = pkm_agg_input_validate(&m2, agi, PKM_FN_WILDCARD, reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP, "double wildcard refused");
 
-    /* outputs: usb primary + udp fallback to pc1, udp primary to pc2 */
+    /* outputs: three transports toward the same pc = failover group;
+     * a link toward a different pc on the same agg is refused */
     rc = pkm_agg_link_add(&m2, agi, PKT_USB_PICO, p2a, 0, "", 0, reason, sizeof(reason));
     CK(rc >= 0, "agg→pico→pc1");
-    rc = pkm_agg_link_add(&m2, agi, PKT_UDP_ZERO, p2a, 1, "192.168.2.100:7210", 0, reason, sizeof(reason));
-    CK(rc >= 0, "agg→udp→pc1 fallback");
-    rc = pkm_agg_link_add(&m2, agi, PKT_UDP_ZERO, p2b, 0, "192.168.2.50:7210", 0, reason, sizeof(reason));
-    CK(rc >= 0, "agg→udp→pc2 primaire");
+    rc = pkm_agg_link_add(&m2, agi, PKT_UDP_ZERO, p2a, 0, "192.168.2.100:7210", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agg→udp→pc1 same pc accepted");
+    rc = pkm_agg_link_add(&m2, agi, PKT_BT_ZERO, p2a, 0, "", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agg→bt→pc1 same pc accepted");
+    rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2a, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP, "agg→udp→pc1 twice refused");
+    rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2b, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP_INJECT, "agg→pc2 refused (one pc per agg)");
+
+    /* a second aggregator may target the other pc independently */
+    struct pkagg *ag2 = pkm_agg_add(&m2, "salon", "Salon", PKAGG_HID_COMPOSITE, 1, 0);
+    int ag2i = (int)(ag2 - m2.agg);
+    rc = pkm_agg_input_add(&m2, ag2i, PKM_FN_WILDCARD, reason, sizeof(reason));
+    CK(rc >= 0, "agg2 wildcard accepted");
+    rc = pkm_agg_link_add(&m2, ag2i, PKT_UDP_ZERO, p2b, 0, "192.168.2.50:7210", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agg2→udp→pc2 accepted");
 
     struct pkm_env env = { .usb_owner_pc = p2a, .usb_healthy = 1,
                            .udp_enabled = 1, .bt_connected = 0,
-                           .usbip_virt_ready = 0, .usbip_real_ready = 0 };
+                           .usbip_virt_ready = 0, .usbip_real_ready = 0,
+                           .selected_pc = p2a };
+    memset(env.agg_manual_tr, -1, sizeof(env.agg_manual_tr));
     pkm_project(&m2, &env);
-    CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico→pc1 actif");
-    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp→pc1 fallback waiting");
-    CK(m2.link[2].pstatus == PKLS_ACTIVE, "udp→pc2 actif");
+    /* priority: usb wins, udp+bt wait, bt unusable anyway (not connected) */
+    CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico→pc1 active (best priority)");
+    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp→pc1 standby (healthy)");
+    CK(m2.link[2].pstatus == PKLS_UNAVAILABLE, "bt→pc1 unavailable (not connected)");
+    /* the non-selected pc's link waits — no emission to pc2 */
+    CK(m2.link[3].pstatus == PKLS_STANDBY, "agg2→pc2 waits (pc not selected)");
 
-    /* switch: usb down → the fallback takes over */
+    /* failover: usb down → udp takes over (best remaining priority) */
     env.usb_healthy = 0;
     pkm_project(&m2, &env);
     CK(m2.link[0].pstatus == PKLS_UNAVAILABLE, "pico cut = unavailable");
-    CK(m2.link[1].pstatus == PKLS_FALLBACK, "udp→pc1 as fallback");
+    CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp→pc1 takes over");
+    /* failback: usb returns → usb wins again */
     env.usb_healthy = 1;
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico back = active (failback)");
+    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp back to standby");
 
     /* usb plugged to the other pc: pc1's pico link drops, udp replaces */
     env.usb_owner_pc = p2b;
     pkm_project(&m2, &env);
-    CK(m2.link[0].pstatus == PKLS_UNAVAILABLE, "pico→pc1 impossible (usb ailleurs)");
-    CK(m2.link[1].pstatus == PKLS_FALLBACK, "udp→pc1 takes over");
+    CK(m2.link[0].pstatus == PKLS_UNAVAILABLE, "pico→pc1 impossible (usb elsewhere)");
+    CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp→pc1 takes over");
     env.usb_owner_pc = p2a;
+
+    /* manual protocol selection: force bt — unusable → auto wins */
+    env.agg_manual_tr[agi] = PKT_BT_ZERO;
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_ACTIVE, "manual bt unusable → auto pico");
+    /* manual udp: usb waits in standby even though usable */
+    env.agg_manual_tr[agi] = PKT_UDP_ZERO;
+    pkm_project(&m2, &env);
+    CK(m2.link[1].pstatus == PKLS_ACTIVE, "manual udp forced");
+    CK(m2.link[0].pstatus == PKLS_STANDBY, "pico usable but not chosen");
+    env.agg_manual_tr[agi] = -1;
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_ACTIVE, "auto restores pico");
+
+    /* pc switch: pc2 selected → its link emits, pc1's wait */
+    env.selected_pc = p2b;
+    env.usb_owner_pc = p2b;
+    pkm_project(&m2, &env);
+    CK(m2.link[3].pstatus == PKLS_ACTIVE, "agg2→pc2 active after selection");
+    CK(m2.link[0].pstatus == PKLS_STANDBY, "pc1 waits (not selected)");
+    env.selected_pc = p2a; env.usb_owner_pc = p2a;
 
     /* aggregator with no effective input → unavailable links */
     struct pkagg *empty = pkm_agg_add(&m2, "vide", "Vide", PKAGG_KEYBOARD, 1, 0);
@@ -206,7 +258,7 @@ int main(void)
                           reason, sizeof(reason));
     CK(rc >= 0, "empty agg→udp allowed at config");
     pkm_project(&m2, &env);
-    CK(m2.link[3].pstatus == PKLS_UNAVAILABLE, "agg without input → unavailable");
+    CK(m2.link[4].pstatus == PKLS_UNAVAILABLE, "agg without input → unavailable");
 
     /* disabled aggregator */
     m2.agg[ei].enabled = 0;

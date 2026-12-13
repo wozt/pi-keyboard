@@ -227,3 +227,21 @@ pre.probe-out { background:#10141d; border:1px solid #2a3040; border-radius:6px;
   padding:8px; font-size:11px; max-height:300px; overflow:auto; white-space:pre-wrap; }
 .fp-box { font-family:monospace; font-size:12px; background:#10141d;
   padding:8px; border-radius:6px; word-break:break-all; }
+
+/* runtime highlighting — green: selected path, yellow: emitting
+ * transport (wins over green), grey: unavailable. colors are doubled
+ * by text labels and line styles, never the only signal. */
+.pb-node.hl-sel { border-color:#4ecb8d; box-shadow:0 0 10px #4ecb8d44; }
+.pb-node.hl-live { border-color:#e8c547; box-shadow:0 0 12px #e8c54755; }
+.pb-node.hl-off { opacity:.65; }
+.pb-cable.hl-sel { stroke:#4ecb8d; }
+.pb-cable.hl-live { stroke:#e8c547; stroke-width:4.5;
+  filter:drop-shadow(0 0 4px #e8c54788); }
+.pb-cable.hl-off { stroke:#3a4256; stroke-dasharray:6 4; }
+.pb-port.hl-sel { border-color:#4ecb8d; background:#173a28; }
+.pb-port.hl-live { border-color:#fff; background:#e8c547;
+  box-shadow:0 0 7px #e8c547; }
+#pb-legend { display:flex; gap:14px; align-items:center; font-size:11px;
+  color:#9db4d8; padding:4px 10px; }
+#pb-legend .sw { display:inline-block; width:22px; height:3px;
+  vertical-align:middle; margin-right:5px; border-radius:2px; }

@@ -210,6 +210,12 @@ async function refreshConfig() {
     const el = document.getElementById('sc-pc' + i);
     if (el) el.value = cfg['shortcut_pc' + i] || '';
   }
+  for (let i = 1; i <= 4; i++) {
+    const el = document.getElementById('sc-tr' + i);
+    if (el) el.value = cfg['shortcut_tr' + i] || '';
+  }
+  const sctra = document.getElementById('sc-trauto');
+  if (sctra) sctra.value = cfg.shortcut_trauto || '';
   document.getElementById('sc-cycle').value = cfg.shortcut_cycle || '';
   const scbt = document.getElementById('sc-btpair');
   if (scbt) scbt.value = cfg.shortcut_btpair || '';
@@ -231,6 +237,11 @@ document.getElementById('sc-save').addEventListener('click', async () => {
     shortcut_pc1: document.getElementById('sc-pc1').value,
     shortcut_pc2: document.getElementById('sc-pc2').value,
     shortcut_pc3: document.getElementById('sc-pc3').value,
+    shortcut_tr1: document.getElementById('sc-tr1').value,
+    shortcut_tr2: document.getElementById('sc-tr2').value,
+    shortcut_tr3: document.getElementById('sc-tr3').value,
+    shortcut_tr4: document.getElementById('sc-tr4').value,
+    shortcut_trauto: document.getElementById('sc-trauto').value,
     shortcut_cycle: document.getElementById('sc-cycle').value,
     shortcut_btpair: document.getElementById('sc-btpair').value,
     shortcuts_enabled: document.getElementById('sc-enabled').value,
@@ -240,8 +251,11 @@ document.getElementById('sc-save').addEventListener('click', async () => {
 
 document.getElementById('sc-defaults').addEventListener('click', async () => {
   const r = await api('/api/config', { json: {
-    shortcut_pc1: 'pause+1', shortcut_pc2: 'pause+2',
-    shortcut_pc3: 'pause+3', shortcut_cycle: 'pause+0',
+    shortcut_pc1: 'pause+f1', shortcut_pc2: 'pause+f2',
+    shortcut_pc3: 'pause+f3', shortcut_tr1: 'pause+1',
+    shortcut_tr2: 'pause+2', shortcut_tr3: 'pause+3',
+    shortcut_tr4: 'pause+4', shortcut_trauto: 'pause+a',
+    shortcut_cycle: 'pause+0',
   }});
   document.getElementById('sc-result').textContent = 'defaults restored';
   refreshConfig();

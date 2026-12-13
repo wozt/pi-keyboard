@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0012">
+<link rel="stylesheet" href="/style.css?v=0013">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -53,6 +53,11 @@
         <i style="background:#b48efe"></i>bluetooth
         <i style="background:#e0a64e"></i>usb/ip virtual
         <i style="background:#e06c6c"></i>usb/ip real
+      </span>
+      <span id="pb-legend" class="pb-legend" style="margin-left:12px">
+        <span><span class="sw" style="background:#4ecb8d"></span>selected path</span>
+        <span><span class="sw" style="background:#e8c547"></span>active transport</span>
+        <span><span class="sw" style="background:#3a4256"></span>unavailable</span>
       </span>
     </div>
     <div id="pb-wrap">
@@ -171,11 +176,16 @@
         <tr><td>Select PC 2</td><td><input id="sc-pc2" size="18"></td></tr>
         <tr><td>Select PC 3</td><td><input id="sc-pc3" size="18"></td></tr>
         <tr><td>Cycle PCs</td><td><input id="sc-cycle" size="18"></td></tr>
+        <tr><td>Transport USB Pico</td><td><input id="sc-tr1" size="18"></td></tr>
+        <tr><td>Transport UDP</td><td><input id="sc-tr2" size="18"></td></tr>
+        <tr><td>Transport USB/IP</td><td><input id="sc-tr3" size="18"></td></tr>
+        <tr><td>Transport Bluetooth</td><td><input id="sc-tr4" size="18"></td></tr>
+        <tr><td>Transport auto</td><td><input id="sc-trauto" size="18"></td></tr>
         <tr><td>Bluetooth pairing</td><td><input id="sc-btpair" size="18"></td></tr>
         <tr><td>Shortcuts enabled</td><td><select id="sc-enabled"><option value="1">yes</option><option value="0">no</option></select></td></tr>
       </tbody>
     </table>
-    <p class="hint">Syntax: <code>pause+1</code>, <code>pause+a</code>, combinable modifiers ctrl/shift/alt/meta (<code>pause+shift+f1</code>). Digits accept both the top row and the numpad.</p>
+    <p class="hint">Defaults: <code>pause+f1..f9</code> select a PC, <code>pause+1..4</code> force a transport on the selected PC (1=usb, 2=udp, 3=usbip, 4=bt), <code>pause+a</code> returns to automatic, <code>pause+0</code> cycles PCs, <code>pause+b</code> pairs Bluetooth. Syntax: <code>pause+1</code>, <code>pause+a</code>, combinable modifiers ctrl/shift/alt/meta (<code>pause+shift+f1</code>).</p>
     <button id="sc-save" class="action">Save</button>
     <button id="sc-defaults">Defaults</button>
     <span id="sc-result"></span>
@@ -201,8 +211,8 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0012"></script>
-<script src="/patchbay.js?v=0012"></script>
+<script src="/app.js?v=0013"></script>
+<script src="/patchbay.js?v=0013"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

@@ -44,6 +44,8 @@ struct pkg_state {
     int usbip_vudc;           /* virtual udc present */
     const struct pkg_caps *caps;      /* per-pc capabilities, or NULL */
     int caps_count;
+    int8_t agg_manual_tr[PKM_MAX_AGGS]; /* protocol override, -1 = auto */
+    char active_pc[PKM_ID_LEN];         /* logically selected pc */
 };
 
 /* Declarative graph configuration persisted by the daemon — routing
