@@ -1193,22 +1193,36 @@ static int try_grab_device(const char *path, const char *match_substring) {
         char sdir[128], target[512];
         if (ev) {
             snprintf(sdir, sizeof(sdir), "/sys/class/input/%s/device", ev + 1);
-            ssize_t ln = readlink(sdir, target, sizeof(target) - 1);
-            if (ln > 0) {
-                target[ln] = 0;
-                /* .../usb1/1-1/1-1.4/1-1.4:1.0/input/inputN → "1-1.4" */
-                char *colon = strrchr(target, ':');
-                if (colon) {
-                    char *slash = colon;
-                    while (slash > target && *slash != '/') slash--;
-                    *colon = 0;
+            /* chemin canonique : le lien relatif ".../input0" ne suffit
+             * pas — realpath remonte jusqu'au composant "busid:iface" */
+            if (realpath(sdir, target)) {
+                /* .../usb1/1-1/1-1.1/1-1.1:1.0/0003:046D:C534.0006/input/…
+                 * le busid usb est le composant "<n>-<n…>:<iface>" —
+                 * le noeud hid "0003:vid:pid.x" ne doit pas gagner */
+                char *comp = NULL;
+                for (char *p = target; *p; p++) {
+                    if (*p != '/') continue;
+                    char *s = p + 1;
+                    char *end = strchr(s, '/');
+                    char *colon = strchr(s, ':');
+                    if (!colon || (end && colon > end)) continue;
+                    /* préfixe type "1-1.4" : commence par un chiffre,
+                     * contient '-' */
+                    if (s[0] < '0' || s[0] > '9') continue;
+                    int has_dash = 0;
+                    for (char *q = s; q < colon; q++)
+                        if (*q == '-') { has_dash = 1; break; }
+                    if (has_dash) { comp = s; break; }
+                }
+                if (comp) {
+                    *strchr(comp, ':') = 0;
                     snprintf(inputs[slot].busid, sizeof(inputs[slot].busid),
-                             "%s", slash + 1);
+                             "%s", comp);
                 }
             }
         }
         if (!inputs[slot].busid[0] && ev)
-            snprintf(inputs[slot].busid, sizeof(inputs[slot].busid), "ev:%s", ev + 1);
+            snprintf(inputs[slot].busid, sizeof(inputs[slot].busid), "%s", ev + 1);
     }
     return slot;
 }

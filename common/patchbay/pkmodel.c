@@ -128,11 +128,16 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
 
     /* matrice de capacités */
     if (support == PKS_UNSUPPORTED) {
+        if (d->cls == PKDEV_HUB) {
+            set_reason(reason, reason_len,
+                       "les hubs ne s'exportent pas — leurs enfants "
+                       "restent independants", 0, 0, 0);
+            return PKL_ERR_HUB;
+        }
         set_reason(reason, reason_len,
                    "%s ne peut pas utiliser %s — ce peripherique "
                    "necessite %s", d->name, pkt_name(transport),
                    "usb/ip reel");
-        if (d->cls == PKDEV_HUB) return PKL_ERR_HUB;
         return PKL_ERR_UNSUPPORTED;
     }
     if (support == PKS_PLANNED) {
