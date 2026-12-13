@@ -787,9 +787,14 @@ function pbNodeMenu(ev,nid){
   else if(kind==='tr')
     items.push({label:'Built-in transport box',fn:()=>{}});
   else if(kind==='dev'){
+    const dev=(PB.data?.devices||[]).find(v=>v.id===id);
     const exp=(PB.cables||[]).filter(c=>c.kind==='output'&&c.transport==='usbip-real'&&c.agg===id);
     for(const c of exp)
-      items.push({label:`Stop USB/IP export → ${c.pc}`,danger:true,
+      items.push({label:'Suspend USB/IP export (normal enumeration)',fn:async()=>{
+        const r=await api('/api/pc-cmd',{json:{cmd:'PCTR usbip-real'}});
+        pbReply(r,'export suspended — Pause+5 re-arms');pbRefresh();
+      }},
+      {label:`Stop USB/IP export → ${c.pc} (delete link)`,danger:true,
         fn:()=>{PB.selCables=new Set([c.id]);pbDeleteSelected();}});
     if(!exp.length)
       for(const p of (PB.data?.pcs||[]))
@@ -797,6 +802,11 @@ function pbNodeMenu(ev,nid){
           const r=await api('/api/link',{json:{op:'add',src:id,transport:'usbip-real',pc:p.id,target:'',backup:0}});
           pbReply(r,'export on '+p.id);pbRefresh();
         }});
+    if(dev?.busid)
+      items.push({label:'Re-enumerate (USB reset)',fn:async()=>{
+        const r=await api('/api/pc-cmd',{json:{cmd:'DEVRESET '+dev.busid}});
+        pbReply(r,'reset sent');pbRefresh();
+      }});
   }
   else if(kind==='agg')
     items.push({label:'Rename aggregator',fn:()=>pbAggRename(id)},

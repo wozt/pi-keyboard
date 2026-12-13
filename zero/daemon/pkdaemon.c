@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/usbdevice_fs.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -3927,6 +3928,35 @@ static void control_handle_command(int fd, char *line) {
         if (tr == PKT_USBIP_REAL) uvr_toggle("api");
         else select_transport(tr, "api");
         control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "DEVRESET ", 9)) {
+        /* DEVRESET <busid> — a real port reset: the same observable
+         * effect as a hardware mode change. the device disconnects
+         * and re-enumerates; an armed devout link re-claims it
+         * automatically afterwards */
+        char b[32];
+        snprintf(b, sizeof(b), "%s", line + 9);
+        b[strcspn(b, " \r\n")] = 0;
+        char dn[16] = {0}, bus[16] = {0}, p[128];
+        snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s/devnum", b);
+        FILE *f = fopen(p, "r");
+        if (f) { if (!fgets(dn, sizeof(dn), f)) dn[0] = 0; fclose(f); }
+        snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s/busnum", b);
+        f = fopen(p, "r");
+        if (f) { if (!fgets(bus, sizeof(bus), f)) bus[0] = 0; fclose(f); }
+        if (!dn[0] || !bus[0]) {
+            control_reply(fd, "ERR no such device\n"); return;
+        }
+        char devp[64];
+        snprintf(devp, sizeof(devp), "/dev/bus/usb/%03d/%03d",
+                 atoi(bus), atoi(dn));
+        int ufd = open(devp, O_WRONLY);
+        if (ufd < 0) {
+            control_reply(fd, "ERR cannot open device\n"); return;
+        }
+        int rc = ioctl(ufd, USBDEVFS_RESET, 0);
+        close(ufd);
+        fprintf(stderr, "pkdaemon: devreset %s rc=%d\n", b, rc);
+        control_reply(fd, rc ? "ERR reset failed\n" : "OK\n");
     } else if (!strncmp(line, "PCEPADD ", 8)) {
         /* PCEPADD <pc>|<transport>|<target> — spawn a transport
          * instance on a pc (udp, usbip-virt, usbip-real, bt). it

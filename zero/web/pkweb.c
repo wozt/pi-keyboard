@@ -761,7 +761,7 @@ static void route_api(request_t *r) {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
             "RELEASEALL", "RESYNC", "PCMETA ", "PCSECRET ", "PCSSHOK ",
             "PCSELECT ", "PCTR ", "PCEPADD ", "PCEPDEL ",
-            "PCCAP ", "PCSTATE",
+            "PCCAP ", "PCSTATE", "DEVRESET ",
             NULL
         };
         char cmd[200] = {0};
