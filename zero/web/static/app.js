@@ -118,8 +118,7 @@ function transportState(st) {
   const t = [];
   t.push(['USB (filaire)', 'opérationnel']);
   t.push(['UDP via Zero', st.udp_enabled === '1' ? 'opérationnel' : 'désactivé']);
-  t.push(['Wi-Fi Pico', 'indisponible']);
-  t.push(['Bluetooth', 'indisponible']);
+  t.push(['Bluetooth Zero', 'voir section pc & routage']);
   return t;
 }
 
@@ -193,6 +192,24 @@ async function refresh() {
   nstats.push(['udp_enabled', st.udp_enabled ?? '?']);
   document.querySelector('#net-stats tbody').innerHTML = nstats.map(([k, v]) =>
     `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+
+  // carte pico — pont usb hid filaire
+  const pbox = document.getElementById('pico-body');
+  if (pbox) {
+    const age = parseInt(st.pico_status_age_ms || '999999', 10);
+    const alive = age < 15000;
+    const rows = [
+      ['liaison uart', alive ? `<span class="pill pill-proven">connectée</span>`
+                             : `<span class="pill pill-error">sans réponse</span>`],
+      ['firmware', st.pico_fw || '?'],
+      ['uptime pico', st.pico_uptime_ms ? Math.round(st.pico_uptime_ms / 1000) + ' s' : '?'],
+      ['débit uart', st.pico_baud ? st.pico_baud + ' bauds' : '?'],
+      ['usb hid', st.pico_usb === '1' ? 'monté sur le pc' : 'non monté'],
+      ['led', st.pico_led === '1' ? 'opérationnelle' : 'indisponible'],
+    ];
+    pbox.innerHTML = rows.map(([k, v]) =>
+      `<div class="kv"><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
+  }
 }
 
 async function refreshConfig() {
@@ -488,8 +505,8 @@ if (btPairBtn) btPairBtn.addEventListener('click', async () => {
 
 
 /* ---------- transports réels dans la section modes ----------
- * usb filaire / udp zero / bluetooth zero avec leurs états effectifs,
- * udp pico / usbip / bt pico honnêtement marqués non implémentés */
+ * usb filaire (pico) / udp zero / bluetooth zero avec leurs états
+ * effectifs, usbip zero marqué à développer */
 function renderTransportCards(d) {
   const box = document.getElementById('tp-cards');
   if (!box) return;
@@ -500,12 +517,11 @@ function renderTransportCards(d) {
     name: 'USB filaire (Pico)', state: usbActive ? 'active' : usbOk ? 'available' : 'error',
     detail: usbOk ? 'liaison uart opérationnelle' : 'liaison uart en défaut', cur: usbActive,
   });
-  const udp = [], bt = [], udpPico = [];
+  const udp = [], bt = [];
   for (const pc of d.pcs) for (const e of pc.eps) {
     const isCur = pc.cur === e.idx;
     if (e.type === 'udp-zero') udp.push({ ...e, isCur, pc: pc.id });
     if (e.type === 'bt-zero') bt.push({ ...e, isCur, pc: pc.id });
-    if (e.type === 'udp-pico') udpPico.push({ ...e, isCur, pc: pc.id });
   }
   const bestUdp = udp.find(e => e.isCur) || udp[0];
   cards.push(bestUdp ? {
@@ -517,21 +533,7 @@ function renderTransportCards(d) {
     name: 'Bluetooth Zero', state: bestBt.isCur ? 'active' : !bestBt.enabled ? 'disabled' : bestBt.state,
     detail: bestBt.target, cur: bestBt.isCur,
   } : { name: 'Bluetooth Zero', state: 'disabled', detail: 'aucun endpoint — voir section bluetooth' });
-  const wst = window._picoWifi || {};
-  const bestUp = udpPico.find(e => e.isCur) || udpPico[0];
-  cards.push(bestUp ? {
-    name: 'UDP Pico', state: bestUp.isCur ? 'active' : !bestUp.enabled ? 'disabled' : bestUp.state,
-    detail: bestUp.target + (wst.state === 'up' ? ` — wifi ${wst.ip || ''}` : ' — wifi ' + (wst.state || 'inconnu')),
-    cur: bestUp.isCur,
-  } : {
-    name: 'UDP Pico',
-    state: wst.state === 'up' ? 'available' : 'disabled',
-    detail: udpPico.length === 0 && wst.state === 'up' ? 'wifi connecté — aucun endpoint configuré'
-      : 'aucun endpoint — voir section wi-fi pico',
-    ni: wst.state !== 'up',
-  });
-  for (const ni of ['USB/IP', 'Bluetooth Pico'])
-    cards.push({ name: ni, state: 'disabled', detail: 'non implémenté', ni: true });
+  cards.push({ name: 'USB/IP Zero', state: 'disabled', detail: 'à développer (0004-F)', ni: true });
   const lbl = { active: 'actif', proven: 'prouvé', available: 'disponible', degraded: 'dégradé', error: 'erreur', disabled: 'non implémenté' };
   box.innerHTML = cards.map(c =>
     `<div class="tp-card${c.cur ? ' active-tp' : ''}"><h3>${c.name}` +
@@ -540,48 +542,11 @@ function renderTransportCards(d) {
 }
 
 async function refreshTransports() {
-  const [r, w] = await Promise.all([api('/api/pcs'), api('/api/picowifi')]);
-  if (w && w.state) window._picoWifi = w;
-  if (!r.raw) { renderPicoWifi(); return; }
+  const r = await api('/api/pcs');
+  if (!r.raw) return;
   renderTransportCards(parsePcs(r.raw));
-  renderPicoWifi();
 }
 
-/* section wi-fi pico — état réel + contrôles */
-function renderPicoWifi() {
-  const box = document.getElementById('picowifi-body');
-  if (!box) return;
-  const w = window._picoWifi || {};
-  const stLbl = { up: ['connecté', 'proven'], connecting: ['connexion…', 'available'],
-    down: ['déconnecté', 'degraded'], error: ['erreur', 'error'], off: ['désactivé', 'dim'] };
-  const [txt, cls] = stLbl[w.state] || ['inconnu', 'dim'];
-  const rows = [
-    ['état du lien', `<span class="pill pill-${cls}">${txt}</span>`],
-  ];
-  if (w.state === 'up') {
-    rows.push(['adresse ip', w.ip || '—']);
-    rows.push(['signal', (w.rssi || '?') + ' dBm']);
-    rows.push(['paquets émis', String(w.tx || 0)]);
-    rows.push(['pertes', `anneau ${w.drop_ring || 0} · lien ${w.drop_link || 0} · erreurs ${w.errors || 0}`]);
-    rows.push(['reconnexions', String(w.reconnects || 0)]);
-  }
-  box.innerHTML = rows.map(([k, v]) =>
-    `<div class="kv"><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
-}
-
-window.picoWifiCtrl = async (on) => {
-  await api('/api/pc-cmd', { method: 'POST', body: JSON.stringify({ cmd: 'PICOWIFICTRL ' + (on ? '1' : '0') }) });
-  setTimeout(refreshTransports, 800);
-};
-window.picoWifiProvision = async () => {
-  const ssid = document.getElementById('pw-ssid').value.trim();
-  const pass = document.getElementById('pw-pass').value;
-  const msg = document.getElementById('pw-msg');
-  if (!ssid) { msg.textContent = 'ssid requis'; return; }
-  const r = await api('/api/picowifi', { method: 'POST', body: JSON.stringify({ ssid, pass }) });
-  msg.textContent = r && r.ok ? 'configuration poussée — connexion en cours…' : 'échec de la configuration';
-  if (r && r.ok) { document.getElementById('pw-pass').value = ''; setTimeout(refreshTransports, 1500); }
-};
 setInterval(refreshTransports, 5000);
 document.querySelector('[data-tab="modes"]').addEventListener('click', refreshTransports);
 refreshTransports();

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0004d1">
+<link rel="stylesheet" href="/style.css?v=0004r1">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -95,11 +95,10 @@
         <span id="bt-window" class="hint"></span>
       </div>
       <p class="hint">Raccourci clavier : <b>Pause/Attn + B</b> ouvre la même fenêtre d'association (60&nbsp;s). La fenêtre se referme automatiquement. Appareil à chercher côté hôte : <b>pi-keyboard</b>.</p>
-      <p class="hint">Association Bluetooth du Pico (Pause/Attn + N) : <b>non implémenté</b> — firmware Pico sans support BT pour l'instant.</p>
     </div>
 
     <h2>USB/IP</h2>
-    <p class="info-box"><b>Non implémenté.</b> L'export USB/IP (Zero puis Pico si réalisable) est prévu dans les étapes 0004-F/G — aucune fonction n'est disponible pour l'instant.</p>
+    <p class="info-box"><b>Non implémenté.</b> L'export USB/IP par le Zero est la prochaine étape (0004-F) — aucune fonction n'est disponible pour l'instant.</p>
   </section>
 
   <section id="tab-shortcuts" class="cadre"><h2 class="cadre-titre">Raccourcis clavier</h2>
@@ -140,21 +139,10 @@
     <span id="net-result"></span>
     <h2>Statistiques UDP</h2>
     <table id="net-stats"><tbody></tbody></table>
-    <h2>Wi-Fi natif du Pico (0004-D)</h2>
-    <div id="picowifi-body" class="kv-block"><p class="info-box">état en cours de lecture…</p></div>
-    <table class="sc-table"><tbody>
-      <tr><td>SSID</td><td><input id="pw-ssid" size="22" placeholder="nom du réseau" autocomplete="off"></td></tr>
-      <tr><td>Mot de passe</td><td><input id="pw-pass" type="password" size="22" placeholder="jamais stocké sur le zero" autocomplete="new-password"></td></tr>
-    </tbody></table>
-    <div class="btn-row">
-      <button class="action" onclick="picoWifiProvision()">Provisionner le Pico</button>
-      <button class="action" onclick="picoWifiCtrl(true)">Activer</button>
-      <button class="action" onclick="picoWifiCtrl(false)">Désactiver</button>
-    </div>
-    <span id="pw-msg"></span>
-    <p class="info-box">le mot de passe est transmis au pico qui le persiste dans
-    son propre flash — il n'est ni stocké ni lisible sur le zero. les destinataires
-    se configurent par pc dans la section « pc &amp; routage » (endpoint udp-pico).</p>
+    <h2>Pico 2 W — pont USB HID filaire</h2>
+    <div id="pico-body" class="kv-block"><p class="info-box">état en cours de lecture…</p></div>
+    <p class="info-box">Le Pico fait office de pont USB physique : il reçoit les rapports HID
+    par UART et les émet vers le PC en USB. Tous les transports réseau sont assurés par le Zero.</p>
   </section>
 
   <section id="tab-admin" class="cadre"><h2 class="cadre-titre">Maintenance</h2>
@@ -178,6 +166,6 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0004d1"></script>
+<script src="/app.js?v=0004r1"></script>
 </body>
 </html>
