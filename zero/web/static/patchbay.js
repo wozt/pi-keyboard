@@ -102,6 +102,10 @@ function pbRender(){
   const selSwitching=!!(d.router&&d.router.pc_switching);
   /* orange while the daemon is mid-swap; green once it settles */
   const selCls=selSwitching?' hl-pending':' hl-sel';
+  /* Pause+1..9 transport override: tr_pending is published while the
+   * swap runs — the target transport's box/cable flash orange, the
+   * refresh lands the emitting link in live yellow */
+  const trPend=(d.router&&d.router.tr_switching&&d.router.tr_pending)||'';
   PB.selPc=selPc;
   const selLinks=(d.links||[]).filter(l=>l.pc===selPc);
   const selAggs=new Set(selLinks.map(l=>l.src));
@@ -219,7 +223,8 @@ function pbRender(){
       const iid=t.pc+'@'+t.tr+'@'+t.target;
       const[x,ny]=pbNodePos('tr:'+iid,640,y);
       const k=t.pc+'|'+t.tr+'|'+t.target;
-      const trCls=liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
+      const trCls=(t.pc===selPc&&t.tr===trPend)?' hl-pending'
+        :liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
       const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
         `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}</div>`+
@@ -300,6 +305,7 @@ function pbRender(){
     const st=pbCableStatus(l);
     const userSel=PB.selCables.has(l.id)?' sel':'';
     const hl=l.status==='unavailable'?' hl-off'
+      :trPend&&l.pc===selPc&&l.transport===trPend?' hl-pending'
       :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'
       :l.pc===selPc?selCls:'';
     const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
@@ -332,6 +338,12 @@ function pbRender(){
     if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add(selCls.trim());
     /* tin:/tout: base ids are "<tr>", instance ids "<pc>@<tr>@<target>" */
     const tid=k.slice(5),inst=tid.includes('@');
+    const tp=tid.split('@');
+    if(trPend&&(
+      (k.startsWith('pcin:')&&tp[0]===selPc&&tp[1]===trPend)||
+      ((k.startsWith('tin:')||k.startsWith('tout:'))&&
+        (inst?tp[0]===selPc&&tp[1]===trPend:tid===trPend))))
+      p.classList.add('hl-pending');
     const selKey=inst?tid.split('@').join('|'):tid;
     const liveKey=selKey,selSet=inst?selInst:selTr,liveSet=inst?liveInst:liveTr;
     if(k.startsWith('tout:')&&selSet.has(selKey))p.classList.add(selCls.trim());
@@ -893,23 +905,31 @@ function pbInit(){
    * highlight pending-orange from the cached graph immediately, then
    * pull a full refresh which carries the real swap/link state (the
    * swap itself is near-instant, so the orange is a fixed flash) */
-  let lastSel=null,pendTimer=0;
+  let lastSel=null,lastTr='',pendTimer=0;
   setInterval(async()=>{
     if(document.hidden||!PB.data||PB.data.error||PB.dragCable||PB.rubber)return;
     try{
       const r=await api('/api/pc-cmd',{json:{cmd:'PCSTATE'}});
       const st=JSON.parse((r?.reply||'{}').trim());
       if(!st.active_pc)return;
-      const sel=st.active_pc,sw=!!st.pc_switching;
-      if(lastSel===null){lastSel=sel;return;}
-      if(sel===lastSel&&!sw)return;
-      lastSel=sel;
+      const sel=st.active_pc;
+      /* transport to flash: the requested one while tr_switching,
+       * the resolved emitting one otherwise (auto settles on it) */
+      const tr=st.tr_switching?(st.tr_pending||''):(st.cur_tr||'');
+      const trKey=sel+'|'+tr;
+      if(lastSel===null){lastSel=sel;lastTr=trKey;return;}
+      const sw=!!st.pc_switching||!!st.tr_switching;
+      if(sel===lastSel&&trKey===lastTr&&!sw)return;
+      const selChanged=sel!==lastSel;
+      lastSel=sel;lastTr=trKey;
       if(PB.data.router){
         PB.data.router.active_pc=sel;
-        PB.data.router.pc_switching=1;
+        PB.data.router.pc_switching=(selChanged||st.pc_switching)?1:0;
+        PB.data.router.tr_switching=tr?1:0;
+        PB.data.router.tr_pending=tr;
         pbRender();                        /* instant orange repaint */
         clearTimeout(pendTimer);
-        pendTimer=setTimeout(pbRefresh,450); /* settle → real states → green */
+        pendTimer=setTimeout(pbRefresh,450); /* settle → real states → green/yellow */
       }
     }catch(_){/* daemon offline — the 4s full poll reports it */}
   },500);

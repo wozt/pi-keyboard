@@ -534,6 +534,7 @@ static void udp_send_one(int slot, uint8_t type, const uint8_t *payload, size_t 
 }
 
 static uint64_t route_now_ms(void);
+static int pc_cur_transport(int pi);
 
 /* receive PKA2 acknowledgements on the slot's emission socket —
  * the receiver replies to the packets' source address, so acks
@@ -1013,6 +1014,7 @@ static void select_pc(int pc_index, const char *reason) {
     engine_recompile();
     engine_sync();
     router.pc_switching = 0;
+    router.tr_pending = pc_cur_transport(pc_index);
     config_save();
 }
 
@@ -1035,6 +1037,20 @@ static void claim_usb_owner(int pc_index, const char *reason) {
     config_save();
 }
 
+/* resolved emitting transport of a pc → PKT_* or -1 (cur: -2 usb
+ * cable, -1 nothing, else ep index) */
+static int pc_cur_transport(int pi) {
+    int cur = router.pc[pi].cur;
+    if (cur == -2) return PKT_USB_PICO;
+    if (cur < 0 || cur >= router.pc[pi].ep_count) return -1;
+    const struct pkrt_endpoint *e = &router.pc[pi].ep[cur];
+    if (e->type == PKRT_UDP_ZERO) return PKT_UDP_ZERO;
+    if (e->type == PKRT_USBIP)
+        return e->usbip_real ? PKT_USBIP_REAL : PKT_USBIP_VIRT;
+    if (e->type == PKRT_BT_ZERO) return PKT_BT_ZERO;
+    return -1;
+}
+
 /* protocol selection (Pause+1..9): manual transport override of the
  * selected pc only — remembered per machine, restored when the pc is
  * selected again; tr<0 returns that pc to auto priority. */
@@ -1049,11 +1065,17 @@ static void select_transport(int transport, const char *reason) {
         return;
     }
     eng_manual_tr[pi] = (int8_t)transport;
+    /* pending flag + target visible to the ui BEFORE the recompile —
+     * the transport's box/cable highlight orange until it emits */
+    router.tr_switching = 1;
+    router.tr_pending = transport;
     fprintf(stderr, "pkdaemon: %s protocol -> %s (%s)\n",
             router.pc[pi].id,
             transport < 0 ? "auto" : pkt_name(transport), reason);
     engine_recompile();
     engine_sync();
+    router.tr_pending = pc_cur_transport(pi);   /* auto resolves here */
+    router.tr_switching = 0;
 }
 
 static void fire_combo_action(const char *action) {
@@ -3121,16 +3143,27 @@ static void control_handle_command(int fd, char *line) {
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCSTATE", 7)) {
         /* PCSTATE — tiny selection snapshot for fast ui polling:
-         * {"active_pc":"id","pc_switching":0|1} */
-        char out[256], esc[PKRT_ID_LEN * 2];
+         * {"active_pc","pc_switching","tr_switching","tr_pending",
+         *  "cur_tr"} — tr_pending is the requested transport while
+         * tr_switching, the resolved emitting transport afterwards */
+        char out[320], esc[PKRT_ID_LEN * 2];
         const char *ap = router.active_pc;
         int n = 0;
         for (const char *c = ap; *c && n < (int)sizeof(esc) - 2; c++)
             if (*c >= 32 && *c != '"' && *c != '\\') esc[n++] = *c;
         esc[n] = 0;
+        int pi = -1;
+        for (int i = 0; i < router.pc_count; i++)
+            if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
+        int cur = pi >= 0 ? pc_cur_transport(pi) : -1;
         snprintf(out, sizeof(out),
-                 "{\"active_pc\":\"%s\",\"pc_switching\":%d}\n",
-                 esc, router.pc_switching ? 1 : 0);
+                 "{\"active_pc\":\"%s\",\"pc_switching\":%d,"
+                 "\"tr_switching\":%d,\"tr_pending\":\"%s\","
+                 "\"cur_tr\":\"%s\"}\n",
+                 esc, router.pc_switching ? 1 : 0,
+                 router.tr_switching ? 1 : 0,
+                 router.tr_pending >= 0 ? pkt_name(router.tr_pending) : "",
+                 cur >= 0 ? pkt_name(cur) : "");
         control_reply(fd, out);
     } else if (!strncmp(line, "PCLIST", 6)) {
         static char buf[3072];

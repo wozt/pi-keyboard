@@ -554,8 +554,11 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
      * field is still emitted for compat, it is now always "graph" */
     n += snprintf(buf + n, cap - n, "],\"router\":{\"mode\":\"graph\","
                   "\"active_pc\":\"%s\",\"usb_healthy\":%d,"
-                  "\"pc_switching\":%d,\"pcs\":[",
-                  r->active_pc, st->uart_ok, r->pc_switching);
+                  "\"pc_switching\":%d,\"tr_switching\":%d,"
+                  "\"tr_pending\":\"%s\",\"pcs\":[",
+                  r->active_pc, st->uart_ok, r->pc_switching,
+                  r->tr_switching,
+                  r->tr_pending >= 0 ? pkt_name(r->tr_pending) : "");
     for (int i = 0; i < r->pc_count; i++) {
         const struct pkrt_pc *rp = &r->pc[i];
         n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"cur\":%d,"
