@@ -171,3 +171,37 @@ Conséquences pour la machine à états :
 
 Versionnés : usbip-utils 2.0 des deux côtés (zero rpi 6.18, pc 6.12) —
 interopérable sans friction.
+
+## 9. Validation F3 — export virtuel de bout en bout (13 déc.)
+
+**Point d'architecture découvert** : `usbipd` a deux modes —
+`-D` (host : périphériques physiques bindés, port 3240) et
+`-e` (device : gadgets vudc, **port dédié** ex. `-t 3250`).
+Deux instances requises pour un service hybride.
+
+Gadget de test `pkkbd` (1 fonction `hid.usb0`, descripteur NKRO 17 o
+byte-pour-byte identique au firmware Pico, `protocol=0`/`subclass=0`,
+`report_length=17`, VID:PID `1209:0005`) bindé à `usbip-vudc.0` :
+
+```
+pc : usbip --tcp-port 3250 attach -r <zero> -d usbip-vudc.0
+   → Bus 007 Dev 017: ID 1209:0005, interfaces usbhid réelles
+zero: cat report17.bin > /dev/hidg0   # bitmap bit4 = usage 4 = 'a'
+pc : evdev → MSC_SCAN 0x70004 + EV_KEY KEY_A(0x1e) press, autorepeat,
+   release — décodage conforme, OS gère la répétition nativement
+```
+
+**Le mode virtuel B est prouvé : un vrai périphérique USB HID côté PC,
+transporté par USB/IP standard — pas un protocole propriétaire.**
+
+Pièges mesurés (à intégrer dans le daemon) :
+- `sh` (dash) n'interprète pas `\xNN` — toujours écrire les rapports en
+  binaire via `write()` C, jamais `printf` shell.
+- Un `write()` de taille ≠ `report_length` désynchronise la file
+  f_hid — toujours émettre exactement `report_length` octets.
+- Gadget impossible à débinder (`UDC`) pendant un attach actif —
+  ordre obligatoire : `detach` pc → `""` > UDC → modification → rebind.
+- `usbip detach` côté pc libère le port ; `usbip unbind` côté zero
+  restaure les pilotes locaux (retour arrière propre).
+- `usbip-vudc` crée `usbip-vudc.0` par défaut ; des instances
+  supplémentaires permettent les modes séparé/individuel.
