@@ -1,0 +1,139 @@
+/* test_pkpatchbay — non-régression du modèle patchbay (pkcap + pkmodel).
+ * compile: gcc -Icommon/patchbay test_pkpatchbay.c ../../common/patchbay/pkcap.c \
+ *          ../../common/patchbay/pkmodel.c -o test_pkpatchbay */
+#include "../../common/patchbay/pkmodel.h"
+#include <stdio.h>
+#include <string.h>
+
+static int checks, fails;
+#define CK(cond, msg) do { checks++; \
+    if (!(cond)) { fails++; printf("FAIL %d: %s\n", checks, msg); } } while (0)
+
+int main(void)
+{
+    struct pkmodel m;
+    char reason[PKM_REASON_LEN];
+    int kbd_fn, mouse_fn, pad_fn;
+    int rc;
+
+    pkm_init(&m);
+
+    /* --- inventaire : clavier evision, récepteur logitech composite,
+     * manette xbox, clé usb --- */
+    int evis = pkm_dev_add(&m, "evision", "1-1.1", PKDEV_HID, 0x320f, 0x505b,
+                           "RGB Keyboard") - m.dev;
+    int recv = pkm_dev_add(&m, "logi", "1-1.4", PKDEV_COMPOSITE, 0x046d, 0xc534,
+                           "Nano Receiver") - m.dev;
+    int xbox = pkm_dev_add(&m, "xbox", "1-1.2", PKDEV_PROPRIETARY, 0x045e, 0x0b12,
+                           "Xbox Controller") - m.dev;
+    int key  = pkm_dev_add(&m, "key", "1-1.3", PKDEV_STORAGE, 0x0781, 0x5567,
+                           "USB Disk") - m.dev;
+    int hub  = pkm_dev_add(&m, "hub", "1-1", PKDEV_HUB, 0x1a40, 0x0101,
+                           "USB2.0 Hub") - m.dev;
+    CK(m.dev_count == 5, "5 devices");
+
+    /* fonctions hid : evision=kbd(+consumer), logi=kbd+souris */
+    kbd_fn   = pkm_fn_add(&m, "evision:kbd", PKFN_KEYBOARD, evis, "clavier") - m.fn;
+    pkm_fn_add(&m, "evision:cons", PKFN_CONSUMER, evis, "multimedia");
+    int lk   = pkm_fn_add(&m, "logi:kbd", PKFN_KEYBOARD, recv, "clavier logi") - m.fn;
+    mouse_fn = pkm_fn_add(&m, "logi:mouse", PKFN_MOUSE, recv, "souris logi") - m.fn;
+    pad_fn   = pkm_fn_add(&m, "xbox:pad", PKFN_GAMEPAD, xbox, "manette") - m.fn;
+    CK(m.fn_count == 5, "5 functions");
+
+    int pc1 = pkm_pc_add(&m, "main", "PC principal", "192.168.2.100") - m.pc;
+    int pc2 = pkm_pc_add(&m, "laptop", "Portable", "192.168.2.50") - m.pc;
+    CK(m.pc_count == 2, "2 pcs");
+
+    /* --- matrice : acceptations --- */
+    CK(PKCAP_FN_OK(PKFN_KEYBOARD, PKT_USB_PICO), "kbd→pico ok");
+    CK(PKCAP_FN_OK(PKFN_KEYBOARD, PKT_UDP_ZERO), "kbd→udp ok");
+    CK(PKCAP_FN_OK(PKFN_KEYBOARD, PKT_BT_ZERO), "kbd→bt ok");
+    CK(PKCAP_FN_OK(PKFN_KEYBOARD, PKT_USBIP_VIRT), "kbd→usbip-virt ok");
+    CK(pkcap_fn_support(PKFN_KEYBOARD, PKT_USBIP_REAL) == PKS_TESTED, "kbd→real ok");
+    CK(pkcap_fn_support(PKFN_GAMEPAD, PKT_UDP_ZERO) == PKS_PLANNED, "pad→udp planned");
+    CK(pkcap_fn_support(PKFN_GAMEPAD, PKT_USBIP_REAL) == PKS_TESTED, "pad→real ok");
+    CK(pkcap_dev_support(PKDEV_STORAGE, PKT_UDP_ZERO) == PKS_UNSUPPORTED, "key→udp no");
+    CK(pkcap_dev_support(PKDEV_STORAGE, PKT_USBIP_REAL) == PKS_EXPERIMENTAL, "key→real exp");
+    CK(pkcap_dev_support(PKDEV_HUB, PKT_USBIP_REAL) == PKS_UNSUPPORTED, "hub→real no");
+
+    /* --- liaisons logiques --- */
+    rc = pkm_link_add(&m, -1, kbd_fn, PKT_USB_PICO, pc1, 0, "", reason, sizeof(reason));
+    CK(rc == 0, "kbd→pico→pc1 linké");
+    rc = pkm_link_add(&m, -1, mouse_fn, PKT_UDP_ZERO, pc2, 0, "192.168.2.50:7210", reason, sizeof(reason));
+    CK(rc == 1, "mouse→udp→pc2 linké");
+
+    /* diffusion : même fonction vers 2 pc — autorisée en logique */
+    rc = pkm_link_add(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, "192.168.2.100:7210", reason, sizeof(reason));
+    CK(rc == 2, "logi:kbd→pc1 diffusé");
+    rc = pkm_link_add(&m, -1, lk, PKT_UDP_ZERO, pc2, 0, "192.168.2.50:7210", reason, sizeof(reason));
+    CK(rc == 3, "logi:kbd→pc2 diffusé");
+
+    /* --- refus attendus --- */
+    rc = pkm_link_validate(&m, key, -1, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_UNSUPPORTED, "clé→udp refusé");
+    rc = pkm_link_validate(&m, key, -1, PKT_BT_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_UNSUPPORTED, "clé→bt refusé");
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_BADARG, "fn→real refusé (brut=périphérique entier)");
+    rc = pkm_link_validate(&m, evis, -1, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_BADARG, "dev→logique refusé");
+    rc = pkm_link_validate(&m, -1, pad_fn, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_PLANNED, "pad→udp refusé (planned)");
+    rc = pkm_link_validate(&m, hub, -1, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_HUB, "hub→real refusé");
+
+    /* duplicate injection : deux primaires fn→même pc */
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP_INJECT, "kbd déjà injecté dans pc1 via pico → refus");
+    /* la même paire en backup : autorisée */
+    rc = pkm_link_add(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 1, "192.168.2.100:7210", reason, sizeof(reason));
+    CK(rc == 4, "kbd→udp→pc1 en backup ok");
+
+    /* export réel exclusif */
+    m.dev[xbox].captured = 0;
+    rc = pkm_link_add(&m, xbox, -1, PKT_USBIP_REAL, pc1, 0, "usbip", reason, sizeof(reason));
+    CK(rc == 5, "xbox→real→pc1 exporté");
+    rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_EXCLUSIVE, "xbox→real→pc2 refusé (exclusif)");
+
+    /* export réel pendant capture locale → conflit */
+    m.dev[evis].captured = 1;
+    rc = pkm_link_validate(&m, evis, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_CAPTURE_CONFLICT, "evis réel pendant capture refusé");
+    m.dev[evis].captured = 0;
+    /* routes logiques actives → bascule requise */
+    rc = pkm_link_validate(&m, evis, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_CAPTURE_CONFLICT, "evis réel avec routes actives → bascule");
+
+    /* storage monté → refus */
+    m.dev[key].mounted = 1;
+    rc = pkm_link_validate(&m, key, -1, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_STORAGE_BUSY, "clé montée → refus");
+    m.dev[key].mounted = 0;
+    rc = pkm_link_validate(&m, key, -1, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_OK_EXPERIMENTAL, "clé démontée → ok experimental");
+
+    /* pc sans capacité transport */
+    m.pc[pc2].transports_mask &= ~(1u << PKT_BT_ZERO);
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_BT_ZERO, pc2, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_UNSUPPORTED, "pc2 sans bt refusé");
+
+    /* périphérique déconnecté */
+    m.dev[recv].connected = 0;
+    rc = pkm_link_validate(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    CK(rc == PKL_ERR_BADARG, "logi déconnecté refusé");
+    m.dev[recv].connected = 1;
+
+    /* suppression de liaison */
+    CK(m.link_count > 0, "links existants");
+    CK(pkm_link_del(&m, m.link[5].id) == 0, "del xbox real ok");
+    rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    CK(rc == PKL_OK, "xbox→real→pc2 libéré après del");
+
+    /* noms */
+    CK(!strcmp(pks_name(PKS_TESTED), "tested"), "pks_name");
+    CK(!strcmp(pku_state_name(PKU_ATTACHED), "attached"), "pku_state");
+
+    printf("%d verifications, %d echecs\n", checks, fails);
+    return fails ? 1 : 0;
+}
