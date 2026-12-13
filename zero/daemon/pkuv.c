@@ -248,7 +248,13 @@ static bool uv_build(const char *prod_name) {
 static bool uv_bind(void) {
     char p[PATH_MAX];
     pathg(p, sizeof(p), "/UDC");
-    if (wtext(p, UV_UDC)) {
+    /* the UDC write is not idempotent: EBUSY while already bound —
+     * only write when the gadget is free or held by another udc */
+    char cur[64] = {0};
+    FILE *f = fopen(p, "r");
+    if (f) { if (!fgets(cur, sizeof(cur), f)) cur[0] = 0; fclose(f); }
+    cur[strcspn(cur, "\n")] = 0;
+    if (strcmp(cur, UV_UDC) && wtext(p, UV_UDC)) {
         fprintf(stderr, "pkuv: UDC bind write failed: %s\n", strerror(errno));
         return false;
     }
