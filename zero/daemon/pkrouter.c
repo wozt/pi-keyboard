@@ -53,24 +53,17 @@ int pkrt_pc_del(struct pkrouter *r, const char *id) {
 int pkrt_ep_category(int type) {
     switch (type) {
         case PKRT_USB: return PKRT_CAT_USB;
-        case PKRT_UDP_ZERO:
-        case PKRT_UDP_PICO: return PKRT_CAT_UDP;
+        case PKRT_UDP_ZERO: return PKRT_CAT_UDP;
         case PKRT_USBIP: return PKRT_CAT_USBIP;
-        case PKRT_BT_ZERO:
-        case PKRT_BT_PICO: return PKRT_CAT_BT;
+        case PKRT_BT_ZERO: return PKRT_CAT_BT;
     }
     return 99;
 }
 
-/* ordre par défaut dans la catégorie : l'émetteur zero d'abord, le pico
- * ensuite — échangeable en configurant sub_prio sur les endpoints */
+/* ordre par défaut dans la catégorie — échangeable en configurant
+ * sub_prio sur les endpoints */
 int pkrt_ep_default_subprio(int type) {
-    switch (type) {
-        case PKRT_UDP_ZERO:
-        case PKRT_BT_ZERO: return 0;
-        case PKRT_UDP_PICO:
-        case PKRT_BT_PICO: return 8;
-    }
+    (void)type;
     return 0;
 }
 
@@ -122,11 +115,9 @@ static int transport_prio(const struct pkrouter *r, const struct pkrt_pc *pc,
     if (transport < 0 || transport >= pc->ep_count) return -1;
     const struct pkrt_endpoint *ep = &pc->ep[transport];
     if (!ep->enabled || !pc->ep_healthy[transport]) return -1;
-    if ((ep->type == PKRT_UDP_ZERO || ep->type == PKRT_UDP_PICO) && !r->udp_enabled) return -1;
+    if (ep->type == PKRT_UDP_ZERO && !r->udp_enabled) return -1;
     if (require_settled && now_ms - pc->ep_healthy_since[transport] < r->settle_ms) return -1;
-    /* score = catégorie (ordre global figé) puis sous-priorité configurable
-     * — udp zero et udp pico sont dans la MEME catégorie et leur ordre
-     * relatif ne dépend que de sub_prio, pas de la valeur de l'enum */
+    /* score = catégorie (ordre global figé) puis sous-priorité configurable */
     return pkrt_ep_category(ep->type) * 64 + ep->sub_prio;
 }
 

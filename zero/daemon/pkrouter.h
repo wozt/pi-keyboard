@@ -17,16 +17,15 @@
 #define PKRT_TARGET_LEN 96
 
 /* types de transport : la catégorie (usb/udp/usbip/bt) fixe l'ordre
- * global USB > UDP > USB/IP > BT ; l'émetteur (zero/pico) ne donne que
- * l'ordre par défaut à l'intérieur de la catégorie, échangeable par la
- * sous-priorité configurable de chaque endpoint. */
+ * global USB > UDP > USB/IP > BT ; la sous-priorité configurable de
+ * chaque endpoint permet d'échanger l'ordre à l'intérieur d'une même
+ * catégorie. tous les transports réseau sont émis par le zero — le pico
+ * n'est plus que le pont usb physique (transports pico: dead end). */
 enum pkrt_type {
     PKRT_USB = 0,      /* périphérique HID du Pico, physique et singulier */
     PKRT_UDP_ZERO = 1,
-    PKRT_UDP_PICO = 2,
-    PKRT_USBIP = 3,
-    PKRT_BT_ZERO = 4,
-    PKRT_BT_PICO = 5,
+    PKRT_USBIP = 2,
+    PKRT_BT_ZERO = 3,
     PKRT_TYPE_COUNT
 };
 

@@ -39,11 +39,9 @@ extern "C" {
 #define PK_MSG_HID_LED 0x12u
 #define PK_MSG_HID_MOUSE 0x13u
 #define PK_MSG_HID_LED_QUERY 0x14u
-#define PK_MSG_WIFI_CONFIG 0x15u
-#define PK_MSG_WIFI_CTRL 0x16u
-#define PK_MSG_WIFI_STATUS 0x17u
-#define PK_MSG_UDP_DESTS 0x18u
-#define PK_MSG_HID_UDP 0x19u
+/* 0x15..0x19 retirés — anciens messages du transport wi-fi natif du pico
+ * (0004-D dead end). ne pas réutiliser ces identifiants: un firmware
+ * ancien en circulation pourrait encore les interpréter. */
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u

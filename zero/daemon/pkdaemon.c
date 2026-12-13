@@ -472,7 +472,7 @@ static void udp_health_evaluate(void) {
     for (int pi = 0; pi < router.pc_count; pi++) {
         struct pkrt_pc *pc = &router.pc[pi];
         for (int e = 0; e < pc->ep_count; e++) {
-            if (pc->ep[e].type != PKRT_UDP_ZERO && pc->ep[e].type != PKRT_UDP_PICO) continue;
+            if (pc->ep[e].type != PKRT_UDP_ZERO) continue;
             int slot = ep_udp_slot[pi][e];
             if (slot < 0 || slot >= udp_target_count || !udp_targets[slot].valid) continue;
             struct udp_target *t = &udp_targets[slot];
@@ -589,134 +589,6 @@ static void bt_pairing_start(void) {
     }
 }
 
-/* ---------- udp pico (0004-D) ----------
- * le pico émet lui-même en udp v2 vers les pc. le daemon ne fait que
- * pousser la configuration (wifi, destinations) et router trame par
- * trame via des messages uart dédiés. chaque endpoint udp-pico occupe
- * un slot dans la table de destinations du pico — l'ordre de parcours
- * des endpoints est partagé entre l'émission et la configuration. */
-static uint8_t pico_wifi_state;      /* enum pk_wifi_state du firmware */
-static int8_t pico_wifi_rssi;
-static uint8_t pico_wifi_ip[4];
-static uint32_t pico_wifi_tx, pico_wifi_drop_ring, pico_wifi_drop_link;
-static uint32_t pico_wifi_errs, pico_wifi_reconnects, pico_wifi_generation;
-static int8_t pico_wifi_link;
-static uint8_t pico_wifi_core1_ok, pico_wifi_fw_enabled, pico_wifi_has_ssid;
-static int16_t pico_wifi_init_rc;
-static uint32_t pico_wifi_uptime_ms;
-static uint64_t pico_wifi_status_ms;  /* dernier état reçu */
-static bool pico_wifi_up(void) {
-    /* l'état doit être frais — une info vieille de plus de 10s sans
-     * réponse signifie un firmware ancien ou un uart défaillant */
-    return pico_wifi_state == 2 && pico_wifi_status_ms &&
-           route_now_ms() - pico_wifi_status_ms < 10000;
-}
-
-static char pico_ssid_cfg[48], pico_pass_cfg[80];
-static bool pico_wifi_enabled_cfg;
-
-/* slot de destination d'un endpoint udp-pico: index parmi les endpoints
- * udp-pico de tous les pc, dans l'ordre pc puis endpoint — le même ordre
- * que la construction de la table poussée au pico. -1 si hors table. */
-static int pico_dest_slot(int pc_index, int ep_index) {
-    int slot = 0;
-    for (int pi = 0; pi < router.pc_count; pi++) {
-        struct pkrt_pc *pc = &router.pc[pi];
-        for (int e = 0; e < pc->ep_count; e++) {
-            if (pc->ep[e].type != PKRT_UDP_PICO) continue;
-            if (pi == pc_index && e == ep_index) return slot < 4 ? slot : -1;
-            slot++;
-        }
-    }
-    return -1;
-}
-
-/* pousse la table de destinations au pico — n × [ip:4][port:2le] */
-static void pico_dests_push(void) {
-    uint8_t payload[24];
-    size_t n = 0;
-    for (int pi = 0; pi < router.pc_count && n < 4; pi++) {
-        struct pkrt_pc *pc = &router.pc[pi];
-        for (int e = 0; e < pc->ep_count && n < 4; e++) {
-            if (pc->ep[e].type != PKRT_UDP_PICO) continue;
-            /* target "host:port" — résolution ipv4 simple */
-            char host[64] = {0};
-            const char *colon = strchr(pc->ep[e].target, ':');
-            if (!colon) continue;
-            size_t hl = (size_t)(colon - pc->ep[e].target);
-            if (hl >= sizeof(host)) continue;
-            memcpy(host, pc->ep[e].target, hl);
-            struct in_addr a;
-            if (inet_pton(AF_INET, host, &a) != 1) continue;
-            int port = atoi(colon + 1);
-            if (port <= 0 || port > 65535) continue;
-            memcpy(payload + n * 6, &a.s_addr, 4);
-            payload[n * 6 + 4] = (uint8_t)port;
-            payload[n * 6 + 5] = (uint8_t)(port >> 8);
-            n++;
-        }
-    }
-    send_frame(PK_MSG_UDP_DESTS, payload, (uint16_t)(n * 6));
-}
-
-/* génération udp du pico: attribuée ici, jamais par le firmware (qui n'a
- * plus de stockage flash à chaud): strictement croissante pour pkrecv, y
- * compris quand le pico redémarre seul pendant que le daemon tourne. */
-static uint32_t pico_gen_sent;
-
-/* compteur dédié persistant: une écriture par attribution (démarrage du
- * daemon ou reboot du pico — événements rares) */
-static uint32_t pico_gen_next(void) {
-    const char *path = "/var/lib/pi-keyboard/pico-generation";
-    uint32_t gen = 0;
-    FILE *f = fopen(path, "r");
-    if (f) {
-        if (fscanf(f, "%u", &gen) != 1) gen = 0;
-        fclose(f);
-    }
-    gen++;
-    mkdir("/var/lib/pi-keyboard", 0755);
-    f = fopen(path, "w");
-    if (f) {
-        fprintf(f, "%u\n", gen);
-        fclose(f);
-    }
-    return gen;
-}
-
-static void pico_wifi_send_ctrl(void) {
-    uint8_t p[5];
-    p[0] = pico_wifi_enabled_cfg ? 1 : 0;
-    pico_gen_sent = pico_gen_next();
-    pk_put_u32le(p + 1, pico_gen_sent);
-    send_frame(PK_MSG_WIFI_CTRL, p, sizeof(p));
-}
-
-/* pousse la configuration wifi au pico — le mot de passe ne transite
- * que sur l'uart local, jamais dans les journaux ni les api */
-static void pico_wifi_push_config(void) {
-    if (!pico_ssid_cfg[0]) return;
-    /* [flags:1][ssid:32][pass:64] — 97 octets, forme dhcp; l'ip statique
-     * (forme 109) n'est pas encore exposée côté daemon */
-    uint8_t payload[97];
-    memset(payload, 0, sizeof(payload));
-    payload[0] = 0;
-    strncpy((char *)payload + 1, pico_ssid_cfg, 31);
-    strncpy((char *)payload + 33, pico_pass_cfg, 63);
-    send_frame(PK_MSG_WIFI_CONFIG, payload, sizeof(payload));
-    pico_wifi_send_ctrl();
-    pico_dests_push();
-}
-
-/* interrogation périodique de l'état — faible cadence, l'uart est partagé */
-static uint64_t last_wifi_query_ms;
-static void pico_wifi_query_pump(void) {
-    uint64_t now = route_now_ms();
-    if (now - last_wifi_query_ms < 2000) return;
-    last_wifi_query_ms = now;
-    send_frame(PK_MSG_WIFI_STATUS, NULL, 0);
-}
-
 /* ---------- abstraction des backends de transport ----------
  *
  * chaque type de transport a un backend enregistré ici. le routeur
@@ -748,22 +620,6 @@ static int backend_udp_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_
     return 0;
 }
 
-static int backend_udp_pico_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
-                                 const uint8_t *payload, size_t len) {
-    (void)uart_msg;
-    /* trame dédiée [udp_type][slot][rapport] — le firmware la paquetise
-     * en udp v2 vers le seul destinataire du slot, sans la sortir en usb.
-     * zéro duplication par construction, même en diffusion multi-pc. */
-    int slot = pico_dest_slot(pc_index, ep);
-    if (slot < 0 || len + 2 > 64) return -1;
-    uint8_t buf[66];
-    buf[0] = udp_type;
-    buf[1] = (uint8_t)slot;
-    memcpy(buf + 2, payload, len);
-    send_frame(PK_MSG_HID_UDP, buf, (uint16_t)(len + 2));
-    return 0;
-}
-
 static int backend_bt_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
                             const uint8_t *payload, size_t len) {
     (void)pc_index; (void)ep; (void)uart_msg;
@@ -780,10 +636,8 @@ static int backend_bt_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_t
 static const struct pk_backend pk_backends[] = {
     { -2,             "usb",      true,  backend_usb_emit },
     { PKRT_UDP_ZERO,  "udp-zero", true,  backend_udp_emit },
-    { PKRT_UDP_PICO,  "udp-pico", true,  backend_udp_pico_emit },
-    { PKRT_USBIP,     "usbip",    false, NULL },  /* 0004-F */
+    { PKRT_USBIP,     "usbip",    false, NULL },  /* 0004-F — à développer côté zero */
     { PKRT_BT_ZERO,   "bt-zero",  true,  backend_bt_emit },
-    { PKRT_BT_PICO,   "bt-pico",  false, NULL },  /* 0004-E */
 };
 
 static const struct pk_backend *backend_for(int transport_type) {
@@ -825,13 +679,6 @@ static void backend_health_enforce(void) {
              * base de la configuration */
             if (pc->ep[e].type == PKRT_BT_ZERO) {
                 bool healthy = bt_fd >= 0 && bt_host_connected;
-                pkrt_set_ep_health(pc, e, healthy, route_now_ms());
-                if (healthy) pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
-            }
-            /* udp-pico: la santé est celle du lien wi-fi embarqué —
-             * pas d'accusés applicatifs sur ce transport pour l'instant */
-            if (pc->ep[e].type == PKRT_UDP_PICO) {
-                bool healthy = pico_wifi_up();
                 pkrt_set_ep_health(pc, e, healthy, route_now_ms());
                 if (healthy) pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
             }
@@ -1456,11 +1303,40 @@ static void led_state_restore(void) {
     if (host_led_known) apply_leds_to_keyboards(host_led_state);
 }
 
+/* télémétrie du pont usb pico — remplie par les trames de statut
+ * périodiquement interrogées (GET_VERSION au démarrage, GET_STATUS
+ * toutes les 5 s). sert à la carte « pico » de l'interface web. */
+static char pico_fw_version[48];
+static uint32_t pico_uptime_ms;
+static uint32_t pico_baud_seen;
+static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok;
+static int16_t pico_cyw_rc = -1;
+static uint8_t pico_boot_validated;
+static uint64_t pico_status_ms;   /* dernier GET_STATUS reçu */
+
 static void on_frame(void *context, const pk_frame_t *frame) {
     wired_healthy = true;
     last_uart_rx_ms = route_now_ms();
     (void)context;
-    if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
+    if (frame->type == PK_MSG_GET_VERSION && frame->payload_len >= 16) {
+        memset(pico_fw_version, 0, sizeof(pico_fw_version));
+        size_t vl = frame->payload_len - 12;
+        if (vl >= sizeof(pico_fw_version)) vl = sizeof(pico_fw_version) - 1;
+        memcpy(pico_fw_version, frame->payload + 12, vl);
+        pico_uptime_ms = pk_get_u32le(frame->payload + 4);
+        pico_baud_seen = pk_get_u32le(frame->payload + 8);
+    } else if (frame->type == PK_MSG_GET_STATUS && frame->payload_len >= 12) {
+        pico_usb_mounted = frame->payload[0];
+        pico_hid_ready = frame->payload[1];
+        pico_uptime_ms = pk_get_u32le(frame->payload + 4);
+        pico_baud_seen = pk_get_u32le(frame->payload + 8);
+        if (frame->payload_len >= 25) pico_boot_validated = frame->payload[24];
+        if (frame->payload_len >= 30) {
+            pico_led_ok = frame->payload[27];
+            pico_cyw_rc = (int16_t)(frame->payload[28] | (frame->payload[29] << 8));
+        }
+        pico_status_ms = route_now_ms();
+    } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
         fw_hid_latency_max_us = pk_get_u32le(frame->payload + 28);
         fw_stats_fresh = true;
@@ -1470,36 +1346,6 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         stat_roundtrip_us_total += delta;
         if (delta > stat_roundtrip_us_max) stat_roundtrip_us_max = delta;
         lat_ring[lat_pos++ % PKD_LAT_SAMPLES] = delta;
-    } else if (frame->type == PK_MSG_WIFI_STATUS && frame->payload_len >= 34) {
-        pico_wifi_state = frame->payload[0];
-        pico_wifi_rssi = (int8_t)frame->payload[1];
-        memcpy(pico_wifi_ip, frame->payload + 2, 4);
-        pico_wifi_tx = pk_get_u32le(frame->payload + 6);
-        pico_wifi_drop_ring = pk_get_u32le(frame->payload + 10);
-        pico_wifi_drop_link = pk_get_u32le(frame->payload + 14);
-        pico_wifi_errs = pk_get_u32le(frame->payload + 18);
-        pico_wifi_reconnects = pk_get_u32le(frame->payload + 22);
-        pico_wifi_generation = pk_get_u32le(frame->payload + 26);
-        if (frame->payload_len >= 38) {
-            pico_wifi_link = (int8_t)frame->payload[34];
-            pico_wifi_core1_ok = frame->payload[35];
-            pico_wifi_fw_enabled = frame->payload[36];
-            pico_wifi_has_ssid = frame->payload[37];
-            pico_wifi_uptime_ms = pk_get_u32le(frame->payload + 30);
-        }
-        if (frame->payload_len >= 40) {
-            pico_wifi_init_rc = (int16_t)(frame->payload[38] | (frame->payload[39] << 8));
-        }
-        pico_wifi_status_ms = route_now_ms();
-        /* le pico a perdu sa configuration (reboot: tout est en ram) ou
-         * annonce une autre génération que celle attribuée: on repousse
-         * tout, au plus toutes les 5 s */
-        static uint64_t last_resync_ms;
-        if (pico_ssid_cfg[0] && pico_wifi_status_ms - last_resync_ms > 5000 &&
-            (pico_wifi_generation == 0 || pico_wifi_generation != pico_gen_sent)) {
-            last_resync_ms = pico_wifi_status_ms;
-            pico_wifi_push_config();
-        }
     } else if (frame->type == PK_MSG_HID_LED && frame->payload_len >= 1) {
         stat_led_frames++;
         uint8_t leds = frame->payload[0];
@@ -1734,22 +1580,6 @@ static void config_apply(const char *key, const char *val) {
         snprintf(sc_cycle, sizeof(sc_cycle), "%s", val);
     } else if (!strcmp(key, "shortcut_btpair")) {
         snprintf(sc_btpair, sizeof(sc_btpair), "%s", val);
-    } else if (!strcmp(key, "pcpicoudp")) {
-        /* pcpicoudp=<id>|<host:port> — endpoint udp natif du pico (0004-D) */
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s", val);
-        char *sep = strchr(buf, '|');
-        if (sep) {
-            *sep = 0;
-            struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
-            if (pc) pkrt_ep_add(pc, PKRT_UDP_PICO, sep + 1);
-        }
-    } else if (!strcmp(key, "pico_wifi_ssid")) {
-        snprintf(pico_ssid_cfg, sizeof(pico_ssid_cfg), "%s", val);
-    } else if (!strcmp(key, "pico_wifi_pass")) {
-        snprintf(pico_pass_cfg, sizeof(pico_pass_cfg), "%s", val);
-    } else if (!strcmp(key, "pico_wifi_enabled")) {
-        pico_wifi_enabled_cfg = !strcmp(val, "1") || !strcmp(val, "yes");
     } else if (!strcmp(key, "shortcuts_enabled")) {
         shortcut_enabled = !strcmp(val, "1") || !strcmp(val, "yes");
     }
@@ -1794,20 +1624,12 @@ static void config_save(void) {
             if (!pc->ep[e].enabled) continue;
             if (pc->ep[e].type == PKRT_UDP_ZERO)
                 fprintf(f, "pcudp=%s|%s|%d\n", pc->id, pc->ep[e].target, pc->ep[e].sub_prio);
-            else if (pc->ep[e].type == PKRT_UDP_PICO)
-                fprintf(f, "pcpicoudp=%s|%s\n", pc->id, pc->ep[e].target);
             else if (pc->ep[e].type == PKRT_BT_ZERO)
                 fprintf(f, "pcbt=%s|%s\n", pc->id, pc->ep[e].target);
         }
     }
     fprintf(f, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
-    /* le fichier contient le mot de passe wi-fi du pico: lecture root seule */
     fchmod(fileno(f), 0600);
-    if (pico_ssid_cfg[0]) {
-        fprintf(f, "pico_wifi_ssid=%s\n", pico_ssid_cfg);
-        fprintf(f, "pico_wifi_pass=%s\n", pico_pass_cfg);
-    }
-    fprintf(f, "pico_wifi_enabled=%d\n", pico_wifi_enabled_cfg ? 1 : 0);
     fclose(f);
     rename(tmp, config_path);
 }
@@ -1869,6 +1691,16 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "mode_switches=%llu\n", (unsigned long long)stat_mode_switches);
     n += snprintf(out + n, cap - n, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
     n += snprintf(out + n, cap - n, "wired_active=%d\n", wired_active() ? 1 : 0);
+    /* pont usb pico: télémétrie pour la carte web */
+    n += snprintf(out + n, cap - n, "pico_fw=%s\n", pico_fw_version[0] ? pico_fw_version : "?");
+    n += snprintf(out + n, cap - n, "pico_uptime_ms=%u\n", pico_uptime_ms);
+    n += snprintf(out + n, cap - n, "pico_baud=%u\n", pico_baud_seen);
+    n += snprintf(out + n, cap - n, "pico_usb=%d\n", pico_usb_mounted);
+    n += snprintf(out + n, cap - n, "pico_hid_ready=%d\n", pico_hid_ready);
+    n += snprintf(out + n, cap - n, "pico_led=%d\n", pico_led_ok);
+    n += snprintf(out + n, cap - n, "pico_boot_validated=%d\n", pico_boot_validated);
+    n += snprintf(out + n, cap - n, "pico_status_age_ms=%llu\n",
+                  (unsigned long long)(pico_status_ms ? route_now_ms() - pico_status_ms : 999999));
     n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);
     for (int di = 0; di < PKD_MAX_INPUTS; di++) {
@@ -1931,7 +1763,7 @@ static void control_handle_command(int fd, char *line) {
     } else if (!strncmp(line, "PCLIST", 6)) {
         static char buf[3072];
         static const char *const type_names[] = {
-            "usb", "udp-zero", "udp-pico", "usbip", "bt-zero", "bt-pico"
+            "usb", "udp-zero", "usbip", "bt-zero"
         };
         static const char *const state_names[] = {
             "disabled", "available", "proven", "active", "fallback", "degraded", "error"
@@ -2081,55 +1913,6 @@ static void control_handle_command(int fd, char *line) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
         pc->broadcast = atoi(sep + 1) ? 1 : 0;
-        config_save();
-        control_reply(fd, "OK\n");
-    } else if (!strncmp(line, "PICOWIFI ", 9)) {
-        /* PICOWIFI <ssid> <pass> — provisionne et pousse au pico.
-         * le mot de passe n'est jamais journalisé ni relu par les api */
-        char buf[160];
-        snprintf(buf, sizeof(buf), "%s", line + 9);
-        char *sp = strchr(buf, ' ');
-        if (!sp) { control_reply(fd, "ERR syntax\n"); return; }
-        *sp = 0;
-        snprintf(pico_ssid_cfg, sizeof(pico_ssid_cfg), "%s", buf);
-        snprintf(pico_pass_cfg, sizeof(pico_pass_cfg), "%s", sp + 1);
-        pico_wifi_push_config();
-        config_save();
-        control_reply(fd, "OK\n");
-    } else if (!strncmp(line, "PICOWIFICTRL ", 13)) {
-        pico_wifi_enabled_cfg = line[13] == '1';
-        pico_wifi_send_ctrl();
-        config_save();
-        control_reply(fd, "OK\n");
-    } else if (!strncmp(line, "PICOWIFISTATUS", 14)) {
-        char buf[320];
-        static const char *names[] = { "off", "connecting", "up", "down", "error" };
-        const char *sn = pico_wifi_state < 5 ? names[pico_wifi_state] : "?";
-        int n = snprintf(buf, sizeof(buf),
-            "state=%s rssi=%d ip=%u.%u.%u.%u tx=%u drop_ring=%u drop_link=%u errs=%u reconnects=%u generation=%u age_ms=%llu link=%d cyw43=%u init_rc=%d enabled=%u ssid=%u pico_uptime_ms=%u\n",
-            sn, pico_wifi_rssi,
-            pico_wifi_ip[0], pico_wifi_ip[1], pico_wifi_ip[2], pico_wifi_ip[3],
-            pico_wifi_tx, pico_wifi_drop_ring, pico_wifi_drop_link,
-            pico_wifi_errs, pico_wifi_reconnects, pico_wifi_generation,
-            (unsigned long long)(pico_wifi_status_ms ? route_now_ms() - pico_wifi_status_ms : 999999),
-            pico_wifi_link, pico_wifi_core1_ok, pico_wifi_init_rc, pico_wifi_fw_enabled, pico_wifi_has_ssid,
-            pico_wifi_uptime_ms);
-        (void)n;
-        control_reply(fd, buf);
-    } else if (!strncmp(line, "PCPICOUDP ", 10)) {
-        /* PCPICOUDP <id> <host:port> — ajoute un endpoint udp-pico */
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s", line + 10);
-        char *sp = strchr(buf, ' ');
-        if (!sp) { control_reply(fd, "ERR syntax\n"); return; }
-        *sp = 0;
-        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
-        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
-        if (pkrt_ep_add(pc, PKRT_UDP_PICO, sp + 1) < 0) {
-            control_reply(fd, "ERR endpoint\n");
-            return;
-        }
-        pico_dests_push();
         config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "GETCONF", 7)) {
@@ -2347,14 +2130,9 @@ int main(int argc, char **argv) {
      * HID_LED frame and is applied to the physical keyboards, restoring
      * caps/num/scroll correctly after a daemon restart. */
     send_frame(PK_MSG_HID_LED_QUERY, NULL, 0);
+    send_frame(PK_MSG_GET_VERSION, NULL, 0);
+    send_frame(PK_MSG_GET_STATUS, NULL, 0);
     txbuf_drain();
-
-    /* configuration wifi du pico si provisionnée — le firmware la
-     * persiste dans son flash, cette poussée ne sert qu'à (re)synchroniser */
-    if (pico_ssid_cfg[0]) {
-        pico_wifi_push_config();
-        txbuf_drain();
-    }
 
     epoll_fd = epoll_create1(0);
     if (epoll_fd < 0) {
@@ -2484,10 +2262,19 @@ int main(int argc, char **argv) {
             }
             if (dead) input_forget(epoll_fd, idx);
         }
+        /* télémétrie pico (carte web « pont usb »): statut léger toutes
+         * les 5 s — l'uart est partagé avec le chemin hid, cadence basse */
+        {
+            static uint64_t last_pico_status_ms;
+            uint64_t now_ms_q = route_now_ms();
+            if (now_ms_q - last_pico_status_ms > 5000) {
+                last_pico_status_ms = now_ms_q;
+                send_frame(PK_MSG_GET_STATUS, NULL, 0);
+            }
+        }
         heartbeat_pump();
         udp_health_evaluate();
         backend_health_enforce();
-        pico_wifi_query_pump();
         bt_client_connect();   /* no-op si connecté ou tentative récente */
         /* keyboards that never emit the Pause release event would otherwise
          * leave the modifier latched forever: expire it after 2s of silence.
@@ -2499,8 +2286,7 @@ int main(int argc, char **argv) {
         txbuf_drain();
 
         /* cause 3 incident-0001: le pico redémarre à 115200 sans prévenir.
-         * aucune trame reçue depuis 10s → renégociation complète du débit.
-         * la config wifi est repoussée par le resync du query pump. */
+         * aucune trame reçue depuis 10s → renégociation complète du débit. */
         static uint64_t last_resync_ms;
         if (route_now_ms() - last_uart_rx_ms > 10000 &&
             route_now_ms() - last_resync_ms > 15000) {
