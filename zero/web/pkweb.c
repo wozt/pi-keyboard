@@ -530,7 +530,7 @@ static void route_api(request_t *r) {
         static const char *allowed[] = {
             "udp_enabled", "udp_target", "match", "baud",
             "shortcut_wired", "shortcut_wireless", "shortcut_both", "shortcut_cycle",
-            "shortcuts_enabled", NULL
+            "shortcut_btpair", "shortcuts_enabled", NULL
         };
         char out[4096];
         size_t n = 0;

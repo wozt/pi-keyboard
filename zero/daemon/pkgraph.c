@@ -206,13 +206,14 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
                                   rp->name[0] ? rp->name : rp->id, "");
         if (!p) continue;
         p->online = 1;
-        p->transports_mask = 0;
+        /* usb-pico n'est pas une capacité du pc : le pont physique peut
+         * être rebranché vers n'importe quel destinataire (usb_owner) */
+        p->transports_mask = (1u << PKT_USB_PICO);
         for (int e = 0; e < rp->ep_count; e++) {
             int t = rp->ep[e].type;
             if (t >= 0 && t < PKRT_TYPE_COUNT && rp->ep[e].enabled)
                 p->transports_mask |= (1u << rt_to_pkt[t]);
         }
-        if (rp->usb_owner) p->transports_mask |= (1u << PKT_USB_PICO);
     }
     /* liaisons dérivées de l'état effectif du moteur : un câble par
      * (périphérique capturé, endpoint activé, pc) — la granularité par

@@ -164,7 +164,8 @@ async function refresh() {
     const m = st[k];
     devRows.push(m);
   });
-  document.querySelector('#dash-inputs tbody').innerHTML = devRows.length
+  const dashInputs = document.querySelector('#dash-inputs tbody');
+  if (dashInputs) dashInputs.innerHTML = devRows.length
     ? devRows.map(x => `<tr><td colspan="2">${x}</td></tr>`).join('')
     : '<tr><td colspan="2">aucun détail</td></tr>';
 
@@ -182,10 +183,11 @@ async function refresh() {
       return `<tr><td>${k}</td><td>${parts[1]}</td><td>${parts[2] === '1' ? 'souris' : 'clavier'}</td><td>${parts[3]}</td><td>${parts[4]}</td></tr>`;
     }).join('');
 
-  // modes tab
-  document.getElementById('cur-mode').textContent = st.mode || '?';
+  // profils de routage (boutons filaire/sans fil/simultané)
   document.querySelectorAll('.mode-btn').forEach(b =>
     b.classList.toggle('active', b.dataset.mode === st.mode));
+  const profilHint = document.getElementById('pb-profil-hint');
+  if (profilHint) profilHint.textContent = st.mode ? 'actif : ' + st.mode : '';
 
   // network stats
   const nstats = [];
@@ -219,6 +221,8 @@ async function refreshConfig() {
   document.getElementById('sc-wireless').value = cfg.shortcut_wireless || '';
   document.getElementById('sc-both').value = cfg.shortcut_both || '';
   document.getElementById('sc-cycle').value = cfg.shortcut_cycle || '';
+  const scbt = document.getElementById('sc-btpair');
+  if (scbt) scbt.value = cfg.shortcut_btpair || '';
   document.getElementById('sc-enabled').value = cfg.shortcuts_enabled || '1';
   document.getElementById('net-udp').value = cfg.udp_enabled || '0';
   document.getElementById('dev-match').value = cfg.match || '';
@@ -247,6 +251,7 @@ document.getElementById('sc-save').addEventListener('click', async () => {
     shortcut_wireless: document.getElementById('sc-wireless').value,
     shortcut_both: document.getElementById('sc-both').value,
     shortcut_cycle: document.getElementById('sc-cycle').value,
+    shortcut_btpair: document.getElementById('sc-btpair').value,
     shortcuts_enabled: document.getElementById('sc-enabled').value,
   }});
   document.getElementById('sc-result').textContent = Object.values(r).every(v => v === 'OK') ? 'enregistré' : JSON.stringify(r);
@@ -489,7 +494,8 @@ document.getElementById('rm-single').addEventListener('click', async () => {
 document.getElementById('rm-broadcast').addEventListener('click', async () => {
   await pcCmd('ROUTEMODE broadcast'); refreshPcs();
 });
-document.querySelector('[data-tab="pcs"]').addEventListener('click', refreshPcs);
+const machinesTab = document.querySelector('[data-tab="machines"]');
+if (machinesTab) machinesTab.addEventListener('click', refreshPcs);
 
 /* ---------- bluetooth ---------- */
 let btWindowTimer = null;

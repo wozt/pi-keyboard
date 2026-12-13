@@ -1787,6 +1787,53 @@ static void control_reply(int fd, const char *msg) {
     }
 }
 
+/* reconstruit le modèle patchbay depuis l'état courant (inputs evdev,
+ * inventaire sysfs, routeur, backends) — partagé par GRAPH/LINKVAL/LINKADD */
+static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
+    struct pkg_input gin[PKD_MAX_INPUTS];
+    int n_in = 0;
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd < 0) continue;
+        snprintf(gin[n_in].name, sizeof(gin[n_in].name), "%s", inputs[i].name);
+        snprintf(gin[n_in].busid, sizeof(gin[n_in].busid), "%s", inputs[i].busid);
+        gin[n_in].fns = inputs[i].fns;
+        n_in++;
+    }
+    memset(st, 0, sizeof(*st));
+    st->uart_ok = uart_fd >= 0 && wired_healthy;
+    st->bt_ok = bt_fd >= 0;
+    st->udp_enabled = udp_enabled ? 1 : 0;
+    st->usbip_host = access("/sys/bus/usb/drivers/usbip-host", F_OK) == 0;
+    DIR *ud = opendir("/sys/class/udc");
+    if (ud) {
+        struct dirent *e;
+        while ((e = readdir(ud)))
+            if (strstr(e->d_name, "usbip-vudc")) { st->usbip_vudc = 1; break; }
+        closedir(ud);
+    }
+    pkg_build(m, gin, n_in, &router, st);
+}
+
+/* résout src → (dev_idx, fn_idx), pc_id → pc_idx, transport → tr dans m */
+static int graph_resolve(const struct pkmodel *m, const char *src,
+                         int *dev_idx, int *fn_idx,
+                         const char *pc_id, int *pc_idx,
+                         const char *trname, int *tr) {
+    *dev_idx = *fn_idx = *pc_idx = *tr = -1;
+    for (int i = 0; i < m->dev_count; i++)
+        if (m->dev[i].active &&
+            (!strcmp(m->dev[i].id, src) || !strcmp(m->dev[i].busid, src))) {
+            *dev_idx = i; break;
+        }
+    for (int i = 0; i < m->fn_count; i++)
+        if (m->fn[i].active && !strcmp(m->fn[i].id, src)) { *fn_idx = i; break; }
+    for (int i = 0; i < m->pc_count; i++)
+        if (m->pc[i].active && !strcmp(m->pc[i].id, pc_id)) { *pc_idx = i; break; }
+    for (int t = 0; t < PKT_COUNT; t++)
+        if (!strcmp(pkt_name(t), trname)) *tr = t;
+    return (*dev_idx >= 0 || *fn_idx >= 0) && *pc_idx >= 0 && *tr >= 0 ? 0 : -1;
+}
+
 static void control_handle_command(int fd, char *line) {
     config_trim(line);
     if (!strncmp(line, "STATUS", 6)) {
@@ -1852,32 +1899,8 @@ static void control_handle_command(int fd, char *line) {
          * dérivées de l'état effectif du routeur, matrices de cap. */
         static char buf[24576];
         struct pkmodel m;
-        struct pkg_input gin[PKD_MAX_INPUTS];
-        int n_in = 0;
-        for (int i = 0; i < PKD_MAX_INPUTS; i++) {
-            if (inputs[i].fd < 0) continue;
-            snprintf(gin[n_in].name, sizeof(gin[n_in].name), "%s", inputs[i].name);
-            snprintf(gin[n_in].busid, sizeof(gin[n_in].busid), "%s", inputs[i].busid);
-            gin[n_in].fns = inputs[i].fns;
-            n_in++;
-        }
-        struct pkg_state st = {
-            .uart_ok = uart_fd >= 0 && wired_healthy,
-            .bt_ok = bt_fd >= 0,
-            .udp_enabled = udp_enabled ? 1 : 0,
-            .usbip_host = access("/sys/bus/usb/drivers/usbip-host", F_OK) == 0,
-            .usbip_vudc = 0,
-        };
-        {
-            DIR *ud = opendir("/sys/class/udc");
-            if (ud) {
-                struct dirent *e;
-                while ((e = readdir(ud)))
-                    if (strstr(e->d_name, "usbip-vudc")) { st.usbip_vudc = 1; break; }
-                closedir(ud);
-            }
-        }
-        pkg_build(&m, gin, n_in, &router, &st);
+        struct pkg_state st;
+        graph_build_current(&m, &st);
         if (pkg_json(&m, &router, &st, buf, sizeof(buf)) > 0)
             control_reply(fd, buf);
         else
@@ -1893,32 +1916,11 @@ static void control_handle_command(int fd, char *line) {
         if (!s2) { control_reply(fd, "ERR syntax\n"); return; }
         *s1 = 0; *s2 = 0; if (s3) *s3 = 0;
         struct pkmodel m;
-        struct pkg_input gin[PKD_MAX_INPUTS];
-        int n_in = 0;
-        for (int i = 0; i < PKD_MAX_INPUTS; i++) {
-            if (inputs[i].fd < 0) continue;
-            snprintf(gin[n_in].name, sizeof(gin[n_in].name), "%s", inputs[i].name);
-            snprintf(gin[n_in].busid, sizeof(gin[n_in].busid), "%s", inputs[i].busid);
-            gin[n_in].fns = inputs[i].fns;
-            n_in++;
-        }
-        struct pkg_state st = { .uart_ok = uart_fd >= 0, .bt_ok = bt_fd >= 0,
-                                .udp_enabled = udp_enabled ? 1 : 0 };
-        pkg_build(&m, gin, n_in, &router, &st);
-        /* résolution : srcid = id de device ou de fonction */
-        int dev_idx = -1, fn_idx = -1, pc_idx = -1, tr = -1;
-        for (int i = 0; i < m.dev_count; i++)
-            if (m.dev[i].active &&
-                (!strcmp(m.dev[i].id, buf) || !strcmp(m.dev[i].busid, buf))) {
-                dev_idx = i; break;
-            }
-        for (int i = 0; i < m.fn_count; i++)
-            if (m.fn[i].active && !strcmp(m.fn[i].id, buf)) { fn_idx = i; break; }
-        for (int i = 0; i < m.pc_count; i++)
-            if (m.pc[i].active && !strcmp(m.pc[i].id, s2 + 1)) { pc_idx = i; break; }
-        for (int t = 0; t < PKT_COUNT; t++)
-            if (!strcmp(pkt_name(t), s1 + 1)) tr = t;
-        if ((dev_idx < 0 && fn_idx < 0) || pc_idx < 0 || tr < 0) {
+        struct pkg_state st;
+        graph_build_current(&m, &st);
+        int dev_idx, fn_idx, pc_idx, tr;
+        if (graph_resolve(&m, buf, &dev_idx, &fn_idx, s2 + 1, &pc_idx,
+                          s1 + 1, &tr) < 0) {
             control_reply(fd, "ERR unknown src|transport|pc\n");
             return;
         }
@@ -1929,20 +1931,34 @@ static void control_handle_command(int fd, char *line) {
                  rc, pkl_rc_name(rc), reason);
         control_reply(fd, out);
     } else if (!strncmp(line, "LINKADD ", 8)) {
-        /* LINKADD <src>|<transport>|<pcid>|<target>|<backup> — applique
-         * une liaison validée en la traduisant dans le moteur actuel :
-         * endpoint udp/bt activé ou créé, usb-pico = usb_owner. */
+        /* LINKADD <src>|<transport>|<pcid>|<target>|<backup> — validation
+         * obligatoire via le modèle, puis traduction dans le moteur
+         * actuel : endpoint udp/bt activé ou créé, usb-pico = usb_owner. */
         char buf[400], reason[PKM_REASON_LEN] = {0};
         snprintf(buf, sizeof(buf), "%s", line + 8);
         char *f[5] = {0}; int nf = 0;
         char *p = buf;
         while (nf < 5 && p) { f[nf++] = p; p = strchr(p, '|'); if (p) *p++ = 0; }
         if (nf < 3) { control_reply(fd, "ERR syntax\n"); return; }
-        int tr = -1;
-        for (int t = 0; t < PKT_COUNT; t++)
-            if (!strcmp(pkt_name(t), f[1])) tr = t;
-        struct pkrt_pc *pc = pkrt_pc_find(&router, nf > 2 ? f[2] : "");
-        if (tr < 0 || !pc) { control_reply(fd, "ERR unknown\n"); return; }
+        struct pkmodel m;
+        struct pkg_state st;
+        graph_build_current(&m, &st);
+        int dev_idx, fn_idx, pc_idx, tr;
+        if (graph_resolve(&m, f[0], &dev_idx, &fn_idx, f[2], &pc_idx,
+                          f[1], &tr) < 0) {
+            control_reply(fd, "ERR unknown src|transport|pc\n");
+            return;
+        }
+        int rc = pkm_link_validate(&m, dev_idx, fn_idx, tr, pc_idx,
+                                   nf > 4 ? atoi(f[4]) : 0, reason, sizeof(reason));
+        if (rc != PKL_OK && rc != PKL_OK_EXPERIMENTAL) {
+            char out[300];
+            snprintf(out, sizeof(out), "ERR %s : %s\n", pkl_rc_name(rc), reason);
+            control_reply(fd, out);
+            return;
+        }
+        struct pkrt_pc *pc = pkrt_pc_find(&router, f[2]);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
         static const int pkt_to_rt[PKT_COUNT] = {
             PKRT_USB, PKRT_UDP_ZERO, PKRT_USBIP, PKRT_BT_ZERO, -1 };
         int rt = pkt_to_rt[tr];

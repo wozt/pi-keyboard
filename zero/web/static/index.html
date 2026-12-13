@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0005r1">
+<link rel="stylesheet" href="/style.css?v=0005r2">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -36,32 +36,18 @@
 </header>
 <nav>
   <button class="tab active" data-tab="patchbay">Routage</button>
-  <button class="tab" data-tab="dash">Tableau de bord</button>
-  <button class="tab" data-tab="modes">Modes</button>
-  <button class="tab" data-tab="pcs">PC &amp; Routage</button>
-  <button class="tab" data-tab="shortcuts">Raccourcis</button>
-  <button class="tab" data-tab="devices">Périphériques</button>
-  <button class="tab" data-tab="network">Réseau</button>
-  <button class="tab" data-tab="admin">Maintenance</button>
+  <button class="tab" data-tab="machines">Machines</button>
+  <button class="tab" data-tab="diag">Diagnostics</button>
+  <button class="tab" data-tab="admin">Administration</button>
 </nav>
 <main>
-  <section id="tab-patchbay" class="cadre patchbay"><h2 class="cadre-titre">Routage — patchbay</h2>
-    <div id="pb-wrap">
-      <div id="pb-canvas">
-        <div id="pb-view">
-          <svg id="pb-svg"></svg>
-          <div id="pb-node-layer"></div>
-        </div>
-        <div id="pb-toast"></div>
-      </div>
-      <aside id="pb-inspector">
-        <h3>patchbay</h3>
-        <p class="hint">chargement du graphe…</p>
-      </aside>
-    </div>
-    <div id="pb-bar">
-      <button id="pb-fit" class="mini">ajuster</button>
-      <button id="pb-reset" class="mini">réinitialiser la disposition</button>
+  <section id="tab-patchbay" class="cadre patchbay">
+    <div class="pb-head">
+      <span class="pb-profils">profil :</span>
+      <button class="mode-btn profil" data-mode="wired"><b>Filaire</b><span>USB uniquement</span></button>
+      <button class="mode-btn profil" data-mode="wireless"><b>Sans fil</b><span>réseau</span></button>
+      <button class="mode-btn profil" data-mode="both"><b>Simultané</b><span>usb + réseau</span></button>
+      <span class="hint" id="pb-profil-hint"></span>
       <span class="pb-legend">
         <i style="background:#4ecb8d"></i>usb pico
         <i style="background:#6ea8fe"></i>udp
@@ -70,39 +56,32 @@
         <i style="background:#e06c6c"></i>usb/ip réel
       </span>
     </div>
-  </section>
-
-  <section id="tab-dash" class="cadre"><h2 class="cadre-titre">Tableau de bord</h2>
-    <div class="grid" id="dash-cards"></div>
-    <h2>Périphériques capturés</h2>
-    <table id="dash-inputs"><tbody></tbody></table>
-    <h2>Latences capturées (capture Zero)</h2>
-    <table id="dash-lat"><tbody></tbody></table>
-  </section>
-
-  <section id="tab-modes" class="cadre"><h2 class="cadre-titre">Modes de sortie</h2>
-    <p>Le mode détermine où les événements sont envoyés. La bascule est immédiate et libère les touches sur les sorties désactivées.</p>
-    <div class="modes">
-      <button class="mode-btn" data-mode="wired"><b>Filaire</b><span>USB uniquement (Pico → PC)</span></button>
-      <button class="mode-btn" data-mode="wireless"><b>Sans fil</b><span>Transports réseau actifs</span></button>
-      <button class="mode-btn" data-mode="both"><b>Simultané</b><span>USB + sans fil</span></button>
+    <div id="pb-wrap">
+      <div id="pb-canvas">
+        <div id="pb-view">
+          <svg id="pb-svg"></svg>
+          <div id="pb-node-layer"></div>
+        </div>
+        <div id="pb-toast"></div>
+        <div id="pb-bar">
+          <button id="pb-fit" class="mini">ajuster</button>
+          <button id="pb-reset" class="mini">disposition auto</button>
+        </div>
+      </div>
+      <aside id="pb-inspector">
+        <h3>patchbay</h3>
+        <p class="hint">chargement du graphe…</p>
+      </aside>
     </div>
-    <p>Mode actif : <b id="cur-mode">?</b></p>
-    <h2>Transports</h2>
-    <div class="tp-cards" id="tp-cards"></div>
-    <p class="hint">Raccourcis clavier : <b>Pause/Attn + 1</b> filaire, <b>+ 2</b> sans fil, <b>+ 3</b> simultané, <b>+ 0</b> cycle.</p>
   </section>
 
-
-  <section id="tab-pcs" class="cadre"><h2 class="cadre-titre">PC &amp; routage multi-transports</h2>
-    <h2>Mode de routage</h2>
+  <section id="tab-machines" class="cadre"><h2 class="cadre-titre">Machines</h2>
+    <h2>PC destinataires</h2>
     <div class="modes">
       <button class="mode-btn" id="rm-single"><b>PC actif unique</b><span>un seul destinataire à la fois</span></button>
       <button class="mode-btn" id="rm-broadcast"><b>Diffusion multi-PC</b><span>les PC cochés reçoivent tous</span></button>
     </div>
-    <p>Mode : <b id="pcs-routemode">?</b> — PC actif : <b id="pcs-active">?</b></p>
-
-    <h2>PC destinataires</h2>
+    <p class="hint">Mode de routage : <b id="pcs-routemode">?</b> — PC actif : <b id="pcs-active">?</b></p>
     <div id="pcs-list"></div>
 
     <h2>Ajouter un PC</h2>
@@ -122,14 +101,41 @@
         <button id="bt-pair" class="action">Lancer l'association</button>
         <span id="bt-window" class="hint"></span>
       </div>
-      <p class="hint">Raccourci clavier : <b>Pause/Attn + B</b> ouvre la même fenêtre d'association (60&nbsp;s). La fenêtre se referme automatiquement. Appareil à chercher côté hôte : <b>pi-keyboard</b>.</p>
+      <p class="hint">Raccourci clavier : <b>Pause/Attn + B</b> ouvre la même fenêtre d'association (60&nbsp;s). Appareil à chercher côté hôte : <b>pi-keyboard</b>.</p>
     </div>
 
-    <h2>USB/IP</h2>
-    <p class="info-box"><b>Non implémenté.</b> L'export USB/IP par le Zero est la prochaine étape (0004-F) — aucune fonction n'est disponible pour l'instant.</p>
+    <h2>Transport UDP — cible par défaut</h2>
+    <table class="sc-table"><tbody>
+      <tr><td>UDP activé</td><td><select id="net-udp"><option value="1">oui</option><option value="0">non</option></select></td></tr>
+      <tr><td>Cible (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.2.100:7210"></td></tr>
+    </tbody></table>
+    <button id="net-save" class="action">Enregistrer</button>
+    <span id="net-result"></span>
   </section>
 
-  <section id="tab-shortcuts" class="cadre"><h2 class="cadre-titre">Raccourcis clavier</h2>
+  <section id="tab-diag" class="cadre"><h2 class="cadre-titre">Diagnostics</h2>
+    <div class="grid" id="dash-cards"></div>
+    <h2>Périphériques capturés par le daemon</h2>
+    <table id="dev-table"><thead><tr><th>Slot</th><th>Nom</th><th>Type</th><th>Événements</th><th>REL</th></tr></thead><tbody></tbody></table>
+    <h2>Filtre de capture</h2>
+    <p class="hint">Le filtre "match" limite la capture aux périphériques dont le nom contient la chaîne. Vide = tous les claviers/souris détectés.</p>
+    <input id="dev-match" size="24" placeholder="(vide = auto)">
+    <button id="dev-save" class="action">Enregistrer</button>
+    <span id="dev-result"></span>
+    <h2>Latences capturées (capture Zero)</h2>
+    <table id="dash-lat"><tbody></tbody></table>
+    <h2>Statistiques UDP</h2>
+    <table id="net-stats"><tbody></tbody></table>
+    <h2>Pico 2 W — pont USB HID filaire</h2>
+    <div id="pico-body" class="kv-block"><p class="info-box">état en cours de lecture…</p></div>
+    <p class="info-box">Le Pico fait office de pont USB physique : il reçoit les rapports HID
+    par UART et les émet vers le PC en USB. Tous les transports réseau sont assurés par le Zero.</p>
+    <h2>Journaux</h2>
+    <pre id="adm-logs" class="logs">(chargement…)</pre>
+  </section>
+
+  <section id="tab-admin" class="cadre"><h2 class="cadre-titre">Administration</h2>
+    <h2>Raccourcis clavier</h2>
     <div class="info-box">La touche <b>Pause/Attn</b> est notre touche Fn virtuelle : elle n'est jamais transmise aux destinataires, elle sert exclusivement de modificateur système.</div>
     <table class="sc-table">
       <thead><tr><th>Action</th><th>Combinaison</th></tr></thead>
@@ -138,6 +144,7 @@
         <tr><td>Mode sans fil</td><td><input id="sc-wireless" size="18"></td></tr>
         <tr><td>Mode simultané</td><td><input id="sc-both" size="18"></td></tr>
         <tr><td>Cycle des modes</td><td><input id="sc-cycle" size="18"></td></tr>
+        <tr><td>Association bluetooth</td><td><input id="sc-btpair" size="18"></td></tr>
         <tr><td>Raccourcis activés</td><td><select id="sc-enabled"><option value="1">oui</option><option value="0">non</option></select></td></tr>
       </tbody>
     </table>
@@ -145,35 +152,7 @@
     <button id="sc-save" class="action">Enregistrer</button>
     <button id="sc-defaults">Valeurs par défaut</button>
     <span id="sc-result"></span>
-  </section>
 
-  <section id="tab-devices" class="cadre"><h2 class="cadre-titre">Périphériques</h2>
-    <h2>Périphériques capturés par le daemon</h2>
-    <table id="dev-table"><thead><tr><th>Slot</th><th>Nom</th><th>Type</th><th>Événements</th><th>REL</th></tr></thead><tbody></tbody></table>
-    <h2>Filtre de capture</h2>
-    <p class="hint">Le filtre "match" limite la capture aux périphériques dont le nom contient la chaîne. Vide = tous les claviers/souris détectés.</p>
-    <input id="dev-match" size="24" placeholder="(vide = auto)">
-    <button id="dev-save" class="action">Enregistrer</button>
-    <span id="dev-result"></span>
-  </section>
-
-  <section id="tab-network" class="cadre"><h2 class="cadre-titre">Réseau</h2>
-    <h2>Transport UDP</h2>
-    <table class="sc-table"><tbody>
-      <tr><td>UDP activé</td><td><select id="net-udp"><option value="1">oui</option><option value="0">non</option></select></td></tr>
-      <tr><td>Cible (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.2.100:7210"></td></tr>
-    </tbody></table>
-    <button id="net-save" class="action">Enregistrer</button>
-    <span id="net-result"></span>
-    <h2>Statistiques UDP</h2>
-    <table id="net-stats"><tbody></tbody></table>
-    <h2>Pico 2 W — pont USB HID filaire</h2>
-    <div id="pico-body" class="kv-block"><p class="info-box">état en cours de lecture…</p></div>
-    <p class="info-box">Le Pico fait office de pont USB physique : il reçoit les rapports HID
-    par UART et les émet vers le PC en USB. Tous les transports réseau sont assurés par le Zero.</p>
-  </section>
-
-  <section id="tab-admin" class="cadre"><h2 class="cadre-titre">Maintenance</h2>
     <h2>Session</h2>
     <p><button id="adm-logout" class="action danger">Déconnexion</button></p>
     <h2>Changer le mot de passe</h2>
@@ -189,13 +168,11 @@
     <h2>Mise à jour firmware Pico</h2>
     <p><input type="file" id="fw-file"> <button id="fw-upload" class="action">Flasher</button></p>
     <pre id="fw-progress"></pre>
-    <h2>Journaux</h2>
-    <pre id="adm-logs" class="logs">(chargement…)</pre>
   </section>
 </main>
 </div>
-<script src="/app.js?v=0005r1"></script>
-<script src="/patchbay.js?v=0005r1"></script>
+<script src="/app.js?v=0005r2"></script>
+<script src="/patchbay.js?v=0005r2"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

@@ -106,18 +106,17 @@ function pbRender() {
     return el;
   };
 
-  /* --- périphériques (gauche) --- */
+  /* --- périphériques (gauche) : ports de sortie sur le bord droit --- */
   let y = 24;
   d.devices.forEach(dev => {
     const [x, ny] = pbNodePos('dev:' + dev.id, 24, y);
-    const fnRows = dev.fns.map(f => {
-      const st = pbFnSupport(f.kind, 'usb-pico');   // repère : inutilisé, affichage neutre
-      void st;
-      return `<div class="pb-row"><span class="pb-port out" data-port="fn:${f.id}" data-kind="${f.kind}"></span>` +
-             `<span class="pb-fn">${PKFN_LABEL[f.kind] || f.kind}</span></div>`;
-    }).join('');
-    const rawRow = `<div class="pb-row"><span class="pb-port out raw" data-port="dev:${dev.id}" data-cls="${dev.cls}"></span>` +
-                   `<span class="pb-fn">usb brut</span></div>`;
+    const fnRows = dev.fns.map(f =>
+      `<div class="pb-row"><span class="pb-fn">${PKFN_LABEL[f.kind] || f.kind}</span>` +
+      `<span class="pb-port out" data-port="fn:${f.id}" data-kind="${f.kind}" title="${f.kind}"></span></div>`
+    ).join('');
+    const rawRow = dev.cls === 'hub' ? '' :
+      `<div class="pb-row"><span class="pb-fn">usb brut</span>` +
+      `<span class="pb-port out raw" data-port="dev:${dev.id}" data-cls="${dev.cls}" title="export usb/ip réel"></span></div>`;
     const badges =
       (dev.captured ? '<span class="pill pill-available">capturé</span>' : '') +
       (dev.mounted ? '<span class="pill pill-degraded">monté</span>' : '') +
@@ -125,9 +124,8 @@ function pbRender() {
     mkNode('dev:' + dev.id, x, ny, 190, 'pb-dev',
       `<div class="pb-title">${DEV_ICON[dev.cls] || '?'} ${esc(dev.name)} ${badges}</div>` +
       `<div class="pb-sub">${dev.vid}:${dev.pid} · ${dev.busid} · ${dev.cls}</div>` +
-      fnRows + (dev.cls === 'hub' ? '' : rawRow));
-    portPts['fn-list:' + dev.id] = null;
-    y = ny + 60 + 26 * (dev.fns.length + 1);
+      fnRows + rawRow);
+    y = ny + 62 + 24 * (dev.fns.length + (dev.cls === 'hub' ? 0 : 1));
   });
 
   /* --- transports (centre) --- */
@@ -137,8 +135,9 @@ function pbRender() {
     mkNode('tr:' + tr.id, x, ny, 170, 'pb-tr',
       `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[tr.id]};padding-left:8px">${TR_LABEL[tr.id] || tr.id}</div>` +
       `<div class="pb-sub">${tr.available ? 'disponible' : 'indisponible'}</div>` +
-      `<div class="pb-row"><span class="pb-port in" data-port="tin:${tr.id}"></span><span class="pb-fn">entrée</span></div>` +
-      `<div class="pb-row right"><span class="pb-fn">sortie</span><span class="pb-port out" data-port="tout:${tr.id}"></span></div>`);
+      `<div class="pb-row"><span class="pb-port in" data-port="tin:${tr.id}" title="entrée"></span>` +
+      `<span class="pb-fn">entrée</span>` +
+      `<span class="pb-port out" data-port="tout:${tr.id}" title="sortie"></span></div>`);
     y = ny + 110;
   });
 
@@ -155,7 +154,8 @@ function pbRender() {
       `<div class="pb-title">▣ ${esc(pc.name)}</div>` +
       `<div class="pb-sub">${pc.id}${rp.usb_owner ? ' · usb ici' : ''}${rp.cur === -2 ? ' · usb actif' : ''}</div>` +
       eps +
-      `<div class="pb-row"><span class="pb-port in" data-port="pcin:${pc.id}"></span><span class="pb-fn">entrée</span></div>`);
+      `<div class="pb-row"><span class="pb-port in" data-port="pcin:${pc.id}" title="entrée"></span>` +
+      `<span class="pb-fn">entrée</span></div>`);
     y = ny + 96 + 18 * (rp.eps || []).length;
   });
 
@@ -279,6 +279,16 @@ async function pbDrop(src, dst) {
   const s = src.kind, t = dst.kind;
   /* fonction/device → entrée transport : demi-liaison */
   if ((s === 'fn' || s === 'dev') && t === 'tin') {
+    /* usb/ip réel exporte le périphérique entier : port brut requis.
+     * les transports logiques n'acceptent que des fonctions hid. */
+    if (dst.tr === 'usbip-real' && s !== 'dev') {
+      pbToast('usb/ip réel exporte le périphérique entier — utilisez le port « usb brut »');
+      return;
+    }
+    if (dst.tr !== 'usbip-real' && s !== 'fn') {
+      pbToast('un transport logique ne route que des fonctions hid');
+      return;
+    }
     const support = s === 'fn' ? pbFnSupport(src.kindName, dst.tr)
                                : pbDevSupport(src.cls, dst.tr);
     if (support < 3) {
@@ -286,7 +296,7 @@ async function pbDrop(src, dst) {
       return;
     }
     PB.pending = PB.pending.filter(p => !(p.fn === (src.fn || src.dev) && p.transport === dst.tr));
-    PB.pending.push({ fn: src.fn || src.dev, transport: dst.tr });
+    PB.pending.push({ fn: src.fn || src.dev, transport: dst.tr, dev: src.dev });
     pbToast('demi-liaison posée — reliez la sortie du transport à un pc');
     return;
   }
@@ -311,21 +321,59 @@ async function pbDrop(src, dst) {
   pbToast('ports incompatibles');
 }
 
+/* cible proposée par défaut pour un transport vers un pc :
+ * endpoint existant → config udp_target → "id:7210" pour udp,
+ * vide pour bt (adresse à saisir), sans objet pour usbip. */
+function pbDefaultTarget(transport, pc) {
+  const d = PB.data;
+  const rp = (d && d.router && d.router.pcs || []).find(x => x.id === pc);
+  if (rp) {
+    const want = transport === 'udp-zero' ? 1 : transport === 'bt-zero' ? 3 : -1;
+    const ep = (rp.eps || []).find(e => e.t === want && e.target);
+    if (ep) return ep.target;
+  }
+  if (transport === 'udp-zero')
+    return (PB.cfg && PB.cfg.udp_target) || pc + ':7210';
+  return '';
+}
+
 async function pbLink(op, src, transport, pc, target, backup) {
   const r = await api('/api/link', { json: { op, src, transport, pc,
     target: target || '', backup: backup ? '1' : '0' } });
   const reply = (r.reply || '').trim();
   if (op === 'add') {
     if (reply.startsWith('ERR')) {
-      /* endpoint udp absent → demander la cible */
       if (/target requis/.test(reply)) {
-        const tp = prompt('cible pour ce transport (ip:port udp / adresse bt) :');
-        if (tp) return pbLink(op, src, transport, pc, tp, backup);
+        pbShowTargetForm(src, transport, pc);
+      } else {
+        pbToast('refusé : ' + reply.slice(4));
       }
-      pbToast('refusé : ' + reply.slice(4));
     } else pbToast('liaison créée');
   }
   return r;
+}
+
+/* formulaire inspecteur : cible nécessaire pour créer l'endpoint —
+ * pré-rempli avec la meilleure valeur connue. */
+function pbShowTargetForm(src, transport, pc) {
+  const el = document.getElementById('pb-inspector');
+  const def = pbDefaultTarget(transport, pc);
+  const kind = transport === 'udp-zero' ? 'cible udp (ip:port)'
+             : transport === 'bt-zero' ? 'adresse bluetooth du pc'
+             : 'cible';
+  el.innerHTML = `<h3>endpoint requis</h3>
+    <p>liaison <b>${esc(src)}</b> → <b>${TR_LABEL[transport]}</b> → <b>${esc(pc)}</b></p>
+    <p class="hint">ce pc n'a pas encore d'endpoint ${TR_LABEL[transport]} — indiquez la cible :</p>
+    <input id="pb-target-in" size="26" value="${esc(def)}" placeholder="${kind}">
+    <button id="pb-target-ok" class="action">créer la liaison</button>`;
+  el.querySelector('#pb-target-ok').addEventListener('click', async () => {
+    const v = el.querySelector('#pb-target-in').value.trim();
+    if (!v) return;
+    const r = await pbLink('add', src, transport, pc, v);
+    const rep = (r && r.reply || '');
+    if (rep.startsWith('ERR')) pbToast('refusé : ' + rep.slice(4));
+    pbRefresh();
+  });
 }
 
 /* ---------- inspecteur ---------- */
@@ -430,6 +478,7 @@ async function pbRefresh() {
 
 function pbInit() {
   pbLoad();
+  api('/api/config').then(c => { PB.cfg = c; }).catch(() => {});
   const cv = document.getElementById('pb-canvas');
   cv.addEventListener('wheel', ev => {
     ev.preventDefault();
