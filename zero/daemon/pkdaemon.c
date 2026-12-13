@@ -1860,19 +1860,20 @@ static struct pkrt_pc *router_default_pc(void) {
 }
 
 /* attach a udp endpoint to the pc and create its execution slot */
-static void router_attach_udp(struct pkrt_pc *pc, const char *hostport) {
+static int router_attach_udp(struct pkrt_pc *pc, const char *hostport) {
     int pi = (int)(pc - router.pc);
     int ep = pkrt_ep_add(pc, PKRT_UDP_ZERO, hostport);
-    if (ep < 0) return;
+    if (ep < 0) return -1;
     /* existing udp slot with this host:port? */
     int slot = -1;
     for (int i = 0; i < udp_target_count; i++)
         if (udp_targets[i].valid && !strcmp(udp_targets[i].hostport, hostport)) slot = i;
     if (slot < 0) {
         slot = udp_target_count;
-        if (udp_target_add(hostport) != 0) return;
+        if (udp_target_add(hostport) != 0) return -1;
     }
     ep_udp_slot[pi][ep] = slot;
+    return ep;
 }
 
 static int graph_cfg_agg_index(const char *id) {
@@ -2065,7 +2066,9 @@ static void config_apply(const char *key, const char *val) {
                      (tr == PKT_USBIP_VIRT || tr == PKT_USBIP_REAL)
                          ? PKRT_USBIP : -1;
             if (pc && rt >= 0) {
-                int e = pkrt_ep_add(pc, rt, b + 1);
+                /* udp needs its target registered to actually emit */
+                int e = (rt == PKRT_UDP_ZERO) ? router_attach_udp(pc, b + 1)
+                                            : pkrt_ep_add(pc, rt, b + 1);
                 if (e >= 0 && tr == PKT_USBIP_REAL)
                     pc->ep[e].usbip_real = 1;
             }
@@ -2686,6 +2689,10 @@ static int ep_for_link(struct pkrt_pc *pc, int rt, const char *target) {
         if (pc->ep[e].type == rt &&
             (!target[0] || !strcmp(pc->ep[e].target, target))) {
             pc->ep[e].enabled = 1;
+            /* a pre-declared udp endpoint may miss its send slot */
+            if (rt == PKRT_UDP_ZERO && ep_udp_slot[pi][e] < 0 &&
+                pc->ep[e].target[0])
+                router_attach_udp(pc, pc->ep[e].target);
             return e;
         }
     if (rt == PKRT_UDP_ZERO) {
@@ -2697,7 +2704,6 @@ static int ep_for_link(struct pkrt_pc *pc, int rt, const char *target) {
     if (rt == PKRT_BT_ZERO)
         return pkrt_ep_add(pc, rt, target[0] ? target : "any");
     return -1;   /* logical usbip: no backend yet (step E) */
-    (void)pi;
 }
 
 /* recompiles the routing table from the graph: call after any
@@ -3554,7 +3560,9 @@ static void control_handle_command(int fd, char *line) {
                      ? PKRT_USBIP : -1;
         if (rt < 0) { control_reply(fd, "ERR transport must be udp-zero/bt-zero/usbip-*\n"); return; }
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
-        int e = pkrt_ep_add(pc, rt, b + 1);
+        /* udp needs its target registered to actually emit */
+        int e = (rt == PKRT_UDP_ZERO) ? router_attach_udp(pc, b + 1)
+                                    : pkrt_ep_add(pc, rt, b + 1);
         if (e < 0) {
             control_reply(fd, "ERR endpoint full\n"); return;
         }
