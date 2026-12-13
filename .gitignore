@@ -6,3 +6,6 @@ pico/build/
 .token-web.local
 linux-6.12.121/
 *.tar.gz
+*.tar.xz
+*.dsc
+zero/daemon/pkdaemon
