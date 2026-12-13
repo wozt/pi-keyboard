@@ -995,6 +995,11 @@ static void select_pc(int pc_index, const char *reason) {
     int old = -1;
     for (int i = 0; i < router.pc_count; i++)
         if (!strcmp(router.pc[i].id, router.active_pc)) old = i;
+    /* switching flag + new selection visible to the ui BEFORE the
+     * heavy work — the graph reports the target pc pending */
+    router.pc_switching = 1;
+    snprintf(router.active_pc, sizeof(router.active_pc), "%s",
+             router.pc[pc_index].id);
     if (old >= 0 && old != pc_index) {
         struct pkrt_pc *opc = &router.pc[old];
         if (opc->cur >= -2) {
@@ -1003,12 +1008,11 @@ static void select_pc(int pc_index, const char *reason) {
                 if (m & (1u << k)) emit_neutral_kind(old, opc->cur, k);
         }
     }
-    snprintf(router.active_pc, sizeof(router.active_pc), "%s",
-             router.pc[pc_index].id);
     fprintf(stderr, "pkdaemon: selected pc -> %s (%s)\n",
             router.pc[pc_index].id, reason);
     engine_recompile();
     engine_sync();
+    router.pc_switching = 0;
     config_save();
 }
 
@@ -3115,6 +3119,19 @@ static void control_handle_command(int fd, char *line) {
         engine_recompile();     /* the agg/aggout keys modify the graph */
         config_save();
         control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCSTATE", 7)) {
+        /* PCSTATE — tiny selection snapshot for fast ui polling:
+         * {"active_pc":"id","pc_switching":0|1} */
+        char out[256], esc[PKRT_ID_LEN * 2];
+        const char *ap = router.active_pc;
+        int n = 0;
+        for (const char *c = ap; *c && n < (int)sizeof(esc) - 2; c++)
+            if (*c >= 32 && *c != '"' && *c != '\\') esc[n++] = *c;
+        esc[n] = 0;
+        snprintf(out, sizeof(out),
+                 "{\"active_pc\":\"%s\",\"pc_switching\":%d}\n",
+                 esc, router.pc_switching ? 1 : 0);
+        control_reply(fd, out);
     } else if (!strncmp(line, "PCLIST", 6)) {
         static char buf[3072];
         static const char *const type_names[] = {

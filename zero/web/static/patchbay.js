@@ -99,6 +99,9 @@ function pbRender(){
    *         active/fallback on the selected path) — wins over green
    * grey  : configured but unusable (link unavailable) */
   const selPc=(d.router&&d.router.active_pc)||'';
+  const selSwitching=!!(d.router&&d.router.pc_switching);
+  /* orange while the daemon is mid-swap; green once it settles */
+  const selCls=selSwitching?' hl-pending':' hl-sel';
   PB.selPc=selPc;
   const selLinks=(d.links||[]).filter(l=>l.pc===selPc);
   const selAggs=new Set(selLinks.map(l=>l.src));
@@ -171,7 +174,7 @@ function pbRender(){
     const raw=`<div class="pb-row"><span class="pb-fn">raw usb</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
     /* unreadable serial ids: display vid:pid instead */
     const idLabel=dev.id.startsWith('s:')&&dev.vid?`${dev.vid}:${dev.pid}`:dev.id;
-    mk('dev:'+dev.id,x,ny,205,'pb-dev'+(devInPath(dev)?' hl-sel':''),
+    mk('dev:'+dev.id,x,ny,205,'pb-dev'+(devInPath(dev)?selCls:''),
       `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(idLabel)} · ${dev.cls}</div>${fns}${aux}${raw}`);
     y=ny+70+24*(shown.length+1+(hidden?1:0));
   });
@@ -190,7 +193,7 @@ function pbRender(){
       return`<div class="pb-row"><span class="pb-port in" data-port="agin:${a.id}@${key}"></span><span class="pb-fn">${esc(lbl)}</span></div>`;
     }).join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no input</span></div>';
     const addRow=`<div class="pb-row"><span class="pb-port in add" data-port="agin:${a.id}@+"></span><span class="pb-fn pb-dim">+ input</span></div>`;
-    mk('agg:'+a.id,x,ny,215,'pb-agg'+(selAggs.has(a.id)?' hl-sel':''),
+    mk('agg:'+a.id,x,ny,215,'pb-agg'+(selAggs.has(a.id)?selCls:''),
       `<div class="pb-title">▦ ${esc(a.name)}</div><div class="pb-sub">${a.profile}</div>`+
       rows+addRow+
       `<div class="pb-row right"><span class="pb-fn">logical HID output</span><span class="pb-port out" data-port="aggout:${a.id}"></span></div>`+
@@ -249,7 +252,7 @@ function pbRender(){
       rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}</span>${pill}</div>`);
     }
     const meta=(pc.addr?' · '+esc(pc.addr):'')+(pc.os?' · '+esc(pc.os):'')+(pc.companion_online?' · ⬤':''  );
-    mk('pc:'+pc.id,x,ny,205,'pb-pc'+(pc.id===selPc?' hl-sel':''),
+    mk('pc:'+pc.id,x,ny,205,'pb-pc'+(pc.id===selPc?selCls:''),
       `<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${meta}</div>`+
       (rows.join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no transport — probe from Machines</span></div>'));
     y=ny+80+24*rows.length;
@@ -281,13 +284,13 @@ function pbRender(){
         for(const dev of(d.devices||[]))for(const f of(dev.fns||[])){
           if(!fnVisible(f))continue;
           const cid=`in:${a.id}:*:${f.id}`;
-          const el=mkPath('#7f95b8','input wild'+(selAggs.has(a.id)?' hl-sel':'')+(PB.selCables.has(cid)?' sel':''),cid);
+          const el=mkPath('#7f95b8','input wild'+(selAggs.has(a.id)?selCls:'')+(PB.selCables.has(cid)?' sel':''),cid);
           PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:f.id,wild:true,
                           segs:[{el,from:'fn:'+f.id,to:`agin:${a.id}@*`}]});
         }
       }else{
         const cid=`in:${a.id}:${inp}`;
-        const el=mkPath('#7f95b8','input'+(selAggs.has(a.id)?' hl-sel':'')+(PB.selCables.has(cid)?' sel':''),cid);
+        const el=mkPath('#7f95b8','input'+(selAggs.has(a.id)?selCls:'')+(PB.selCables.has(cid)?' sel':''),cid);
         PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:inp,wild:false,
                         segs:[{el,from:'fn:'+inp,to:`agin:${a.id}@i${k}`}]});
       }
@@ -295,17 +298,17 @@ function pbRender(){
   });
   (d.links||[]).forEach(l=>{
     const st=pbCableStatus(l);
-    const selCls=PB.selCables.has(l.id)?' sel':'';
+    const userSel=PB.selCables.has(l.id)?' sel':'';
     const hl=l.status==='unavailable'?' hl-off'
       :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'
-      :l.pc===selPc?' hl-sel':'';
+      :l.pc===selPc?selCls:'';
     const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
     const iid=instIdOf(l.pc,l.transport,l.target);
     const segs=[];
     if(iid){
-      const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
+      const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+userSel+hl,l.id);
       segs.push({el:e1,from,to:'tin:'+iid});
-      const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
+      const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+userSel+hl,l.id);
       segs.push({el:e2,from:'tout:'+iid,to:`pcin:${l.pc}@${l.transport}`});
     }
     PB.cables.push({id:l.id,kind:'output',agg:l.src,transport:l.transport,pc:l.pc,
@@ -325,13 +328,13 @@ function pbRender(){
    * transport's in/out ports yellow (win over green) */
   document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
     const k=p.dataset.port||'';
-    p.classList.remove('hl-sel','hl-live');
-    if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add('hl-sel');
+    p.classList.remove('hl-sel','hl-live','hl-pending');
+    if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add(selCls.trim());
     /* tin:/tout: base ids are "<tr>", instance ids "<pc>@<tr>@<target>" */
     const tid=k.slice(5),inst=tid.includes('@');
     const selKey=inst?tid.split('@').join('|'):tid;
     const liveKey=selKey,selSet=inst?selInst:selTr,liveSet=inst?liveInst:liveTr;
-    if(k.startsWith('tout:')&&selSet.has(selKey))p.classList.add('hl-sel');
+    if(k.startsWith('tout:')&&selSet.has(selKey))p.classList.add(selCls.trim());
     if((k.startsWith('tout:')||k.startsWith('tin:'))&&liveSet.has(liveKey))p.classList.add('hl-live');
     if(k.startsWith('pcin:')&&liveTr.has(tid.split('@')[1]||'')&&tid.split('@')[0]===selPc)
       p.classList.add('hl-live');
@@ -885,5 +888,30 @@ function pbInit(){
   document.getElementById('pb-add-uvirt').onclick=()=>pbEpAdd('usbip-virt');
   document.getElementById('pb-add-ureal').onclick=()=>pbEpAdd('usbip-real');
   document.getElementById('pb-add-bt').onclick=()=>pbEpAdd('bt-zero');
+  /* fast selection poll: PCSTATE is a ~60-byte reply. On a shortcut
+   * the daemon flips active_pc right away — repaint the selection
+   * highlight pending-orange from the cached graph immediately, then
+   * pull a full refresh which carries the real swap/link state (the
+   * swap itself is near-instant, so the orange is a fixed flash) */
+  let lastSel=null,pendTimer=0;
+  setInterval(async()=>{
+    if(document.hidden||!PB.data||PB.data.error||PB.dragCable||PB.rubber)return;
+    try{
+      const r=await api('/api/pc-cmd',{json:{cmd:'PCSTATE'}});
+      const st=JSON.parse((r?.reply||'{}').trim());
+      if(!st.active_pc)return;
+      const sel=st.active_pc,sw=!!st.pc_switching;
+      if(lastSel===null){lastSel=sel;return;}
+      if(sel===lastSel&&!sw)return;
+      lastSel=sel;
+      if(PB.data.router){
+        PB.data.router.active_pc=sel;
+        PB.data.router.pc_switching=1;
+        pbRender();                        /* instant orange repaint */
+        clearTimeout(pendTimer);
+        pendTimer=setTimeout(pbRefresh,450); /* settle → real states → green */
+      }
+    }catch(_){/* daemon offline — the 4s full poll reports it */}
+  },500);
   pbRefresh();
 }

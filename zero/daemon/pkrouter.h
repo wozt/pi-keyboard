@@ -92,6 +92,8 @@ struct pkrouter {
     int pc_count;
     uint8_t mode;
     char active_pc[PKRT_ID_LEN];
+    uint8_t pc_switching;             /* 1 while select_pc is mid-swap —
+                                         the ui shows the target pc pending */
     uint32_t settle_ms;               /* promotion hysteresis, default 3000 */
     /* health of the singular USB path + global category enables */
     uint8_t usb_healthy;
