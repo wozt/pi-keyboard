@@ -26,28 +26,31 @@ static int read_hex_or_dec(const char *dir, const char *name)
 {
     char buf[32] = {0};
     if (read_attr(dir, name, buf, sizeof(buf)) < 0) return -1;
-    return (int)strtol(buf, NULL, 0);      /* "0x08" ou "08" */
+    return (int)strtol(buf, NULL, 16);     /* bDeviceClass est en hex */
 }
 
-/* true si une interface de <busid> annonce une classe hid (03) —
- * bDeviceClass==0 signifie « classe définie par interface » */
-static int dev_has_hid_interface(const char *busid)
+/* première classe d'interface non-hid pertinente de <busid> —
+ * bDeviceClass==0 signifie « classe définie par interface » :
+ * 03=hid, ff=propriétaire (manette xpad & co), etc. */
+static int dev_interface_class(const char *busid, int *has_hid)
 {
     char base[300];
     snprintf(base, sizeof(base), "/sys/bus/usb/devices/%s", busid);
     DIR *d = opendir(base);
-    if (!d) return 0;
+    if (!d) return -1;
     struct dirent *e;
-    int hid = 0;
+    int cls_out = -1;
+    *has_hid = 0;
     while ((e = readdir(d))) {
         if (!strchr(e->d_name, ':')) continue;
         char ifdir[360], cls[16] = {0};
         snprintf(ifdir, sizeof(ifdir), "%s/%s", base, e->d_name);
-        if (read_attr(ifdir, "bInterfaceClass", cls, sizeof(cls)) == 0 &&
-            !strcmp(cls, "03")) { hid = 1; break; }
+        if (read_attr(ifdir, "bInterfaceClass", cls, sizeof(cls)) < 0) continue;
+        if (!strcmp(cls, "03")) { *has_hid = 1; continue; }
+        if (cls_out < 0) cls_out = (int)strtol(cls, NULL, 16);
     }
     closedir(d);
-    return hid;
+    return cls_out;
 }
 
 /* un volume bloc de ce périphérique est-il monté localement ? */
@@ -92,9 +95,16 @@ static int classify_device(const char *dir)
     case 0x07: return PKDEV_PRINTER;
     case 0x02: return PKDEV_NET;
     case 0xff: return PKDEV_PROPRIETARY;
-    case 0x00: case 0xef:
-        return dev_has_hid_interface(dir + strlen("/sys/bus/usb/devices/"))
-               ? PKDEV_COMPOSITE : PKDEV_OTHER;
+    case 0x00: case 0xef: {
+        int has_hid = 0;
+        int ic = dev_interface_class(dir + strlen("/sys/bus/usb/devices/"), &has_hid);
+        if (has_hid) return PKDEV_COMPOSITE;
+        if (ic == 0xff) return PKDEV_PROPRIETARY;
+        if (ic == 0x08) return PKDEV_STORAGE;
+        if (ic == 0x0e) return PKDEV_VIDEO;
+        if (ic == 0x01) return PKDEV_AUDIO;
+        return PKDEV_OTHER;
+    }
     default:   return PKDEV_OTHER;
     }
 }
@@ -162,6 +172,9 @@ static void attach_captured(struct pkmodel *m,
             snprintf(id, sizeof(id), "ev:%s", in->busid);
             d = pkm_dev_add(m, id, in->busid, PKDEV_HID, 0, 0, in->name);
             if (!d) continue;
+        } else if (!strcmp(d->name, d->busid)) {
+            /* pas de chaîne product en sysfs : prendre le nom evdev */
+            snprintf(d->name, sizeof(d->name), "%s", in->name);
         }
         d->captured = 1;
         int di = (int)(d - m->dev);
