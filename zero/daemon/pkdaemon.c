@@ -1233,7 +1233,9 @@ static int try_grab_device(const char *path, const char *match_substring) {
                                PKD_HAS_KEY(KEY_PLAYPAUSE) ||
                                PKD_HAS_KEY(KEY_SLEEP) ||
                                PKD_HAS_KEY(KEY_WAKEUP);
-    bool has_buttons = PKD_HAS_KEY(BTN_LEFT);
+    bool has_buttons = PKD_HAS_KEY(BTN_LEFT) ||
+                       PKD_HAS_KEY(BTN_GAMEPAD) ||
+                       PKD_HAS_KEY(BTN_JOYSTICK);
     #undef PKD_HAS_KEY
     if (!looks_like_keyboard && !has_buttons) {
         close(fd);

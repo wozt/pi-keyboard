@@ -91,14 +91,17 @@ function pbRender(){
   const fnVisible=f=>f.primary!==0||PB.linkedFns.has(f.id);
   let y=24;
   (d.devices||[]).forEach(dev=>{
+    if(dev.cls==='hub')return;  /* hubs never shown — not routable */
     const[x,ny]=pbNodePos('dev:'+dev.id,24,y);
     const shown=(dev.fns||[]).filter(fnVisible),hidden=(dev.fns||[]).length-shown.length;
     const fns=shown.map(f=>`<div class="pb-row"><span class="pb-fn">${PKFN_LABEL[f.kind]||f.kind}</span><span class="pb-port out" data-port="fn:${f.id}"></span></div>`).join('');
     const aux=hidden?`<div class="pb-sub">+${hidden} fonction${hidden>1?'s':''} auxiliaire${hidden>1?'s':''} (non primaire${hidden>1?'s':''})</div>`:'';
-    const raw=dev.cls==='hub'?'':`<div class="pb-row"><span class="pb-fn">usb brut</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
+    const raw=`<div class="pb-row"><span class="pb-fn">usb brut</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
+    /* unreadable serial ids: display vid:pid instead */
+    const idLabel=dev.id.startsWith('s:')&&dev.vid?`${dev.vid}:${dev.pid}`:dev.id;
     mk('dev:'+dev.id,x,ny,205,'pb-dev',
-      `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(dev.id)} · ${dev.cls}</div>${fns}${aux}${raw}`);
-    y=ny+70+24*(shown.length+(dev.cls==='hub'?0:1)+(hidden?1:0));
+      `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(idLabel)} · ${dev.cls}</div>${fns}${aux}${raw}`);
+    y=ny+70+24*(shown.length+1+(hidden?1:0));
   });
   y=24;
   (d.aggregators||[]).forEach(a=>{

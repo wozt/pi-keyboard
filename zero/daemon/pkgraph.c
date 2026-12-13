@@ -142,6 +142,8 @@ static void usb_scan(struct pkmodel *m)
                      vid[0] ? vid : "?", pid[0] ? pid : "?", e->d_name);
 
         int cls = classify_device(dir);
+        /* hubs are not routable sources: out of the graph */
+        if (cls == PKDEV_HUB) continue;
         struct pkdevice *pd = pkm_dev_add(m, id, e->d_name, cls,
                                         (uint16_t)strtol(vid, NULL, 16),
                                         (uint16_t)strtol(pid, NULL, 16),
@@ -157,6 +159,11 @@ static void usb_scan(struct pkmodel *m)
 static void attach_captured(struct pkmodel *m,
                             const struct pkg_input *inputs, int n)
 {
+    /* per-device displayed-name quality: 0 = sysfs label,
+     * 1 = evdev name of a primary node, 2 = evdev name of the primary
+     * keyboard node (the most descriptive, e.g. "Microsoft Xbox Series
+     * S|X Controller" rather than sysfs's generic "Controller") */
+    uint8_t name_src[PKM_MAX_DEVS] = {0};
     for (int i = 0; i < n; i++) {
         const struct pkg_input *in = &inputs[i];
         if (!in->busid[0]) continue;
@@ -172,12 +179,22 @@ static void attach_captured(struct pkmodel *m,
             snprintf(id, sizeof(id), "ev:%s", in->busid);
             d = pkm_dev_add(m, id, in->busid, PKDEV_HID, 0, 0, in->name);
             if (!d) continue;
-        } else if (!strcmp(d->name, d->busid)) {
+        }
+        int di = (int)(d - m->dev);
+        if (in->fns_primary) {
+            int q = (in->fns_primary & (1u << PKFN_KEYBOARD)) ? 2 : 1;
+            if (di < PKM_MAX_DEVS && q > name_src[di] &&
+                strncmp(d->name, in->name, sizeof(d->name))) {
+                snprintf(d->name, sizeof(d->name), "%s", in->name);
+                name_src[di] = (uint8_t)q;
+            }
+        } else if (!strcmp(d->name, d->busid) &&
+                   strncmp(d->name, in->name, sizeof(d->name))) {
             /* pas de chaîne product en sysfs : prendre le nom evdev */
             snprintf(d->name, sizeof(d->name), "%s", in->name);
         }
         d->captured = 1;
-        int di = (int)(d - m->dev);
+        di = (int)(d - m->dev);
         for (int kind = 0; kind < PKFN_COUNT; kind++) {
             if (!(in->fns & (1u << kind))) continue;
             char fid[PKM_ID_LEN];
