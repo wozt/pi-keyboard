@@ -138,3 +138,36 @@ modprobe usbip-core usbip-host usbip-vudc libcomposite usb_f_hid
 Le daemon gérera configfs + bind via whitelist interne (jamais de shell
 depuis le web). Retour arrière : `usbip unbind` / suppression du gadget
 configfs + `rmmod` — aucun changement persistant noyau.
+
+## 8. Validation F2 — export réel de bout en bout (13 déc.)
+
+Test réel exécuté sur la manette Xbox (`045e:0b12`, périphérique de
+test non critique) :
+
+```
+zero : apt install usbip && usbipd -D
+zero : usbip bind -b 1-1.2          # xpad libéré, usbip-host claim
+pc   : usbip attach -r <zero> -b 1-1.2
+```
+
+Résultat mesuré côté PC : `Bus 007 Dev 013: ID 045e:0b12`, pilote
+**xpad natif**, `js1` + `event258`, `Phys=usb-vhci_hcd.0-1` — vrai
+périphérique USB avec toutes les interfaces originales.
+
+Cycle inverse : `usbip detach -p 00` + `usbip unbind -b 1-1.2` →
+reset → xpad reclaim → périphérique local restauré. **Rollback natif.**
+
+**Piège identifié — fenêtre post-bind** : après `usbip bind`,
+usbip-host effectue un reset ~1,3 s plus tard ; sans attach tenant
+le périphérique, la re-énumération retombe sur les pilotes locaux.
+Conséquences pour la machine à états :
+- `bind` et l'invitation d'attach doivent être coordonnés — l'état
+  `EXPORTED` sans `ATTACHED` rapide retombe implicitement en local
+  (comportement sûr : jamais de périphérique orphelin exporté).
+- Le daemon devra surveiller `driver==usbip-host` + `stub up` dans
+  dmesg/udev plutôt que de se fier à `usbip bind` seul.
+- `usbip list -r` ne liste un périphérique que pendant qu'il est
+  effectivement claimé par usbip-host.
+
+Versionnés : usbip-utils 2.0 des deux côtés (zero rpi 6.18, pc 6.12) —
+interopérable sans friction.
