@@ -36,7 +36,8 @@ enum pkdev_class {
     PKDEV_SERIAL,
     PKDEV_NET,
     PKDEV_PROPRIETARY,    /* protocole propriétaire (xpad & co) */
-    PKDEV_OTHER
+    PKDEV_OTHER,
+    PKDEV_COUNT
 };
 
 /* transports — 4 logiques (rapports hid reconstruits) + 1 brut.

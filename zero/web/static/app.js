@@ -13,6 +13,7 @@ function showScreen(id) {
 function enterApp() {
   showScreen('screen-app');
   refresh(); refreshConfig(); refreshLogs(); refreshPcs();
+  if (typeof pbRefresh === 'function') pbRefresh();
 }
 
 async function boot() {
@@ -312,6 +313,11 @@ boot();
 setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none') refresh();
 }, 2500);
+setInterval(() => {
+  if (document.getElementById('screen-app').style.display !== 'none' &&
+      typeof pbRefresh === 'function' &&
+      !PB.dragCable) pbRefresh();
+}, 4000);
 setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none') refreshLogs();
 }, 8000);

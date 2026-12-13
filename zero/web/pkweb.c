@@ -567,6 +567,64 @@ static void route_api(request_t *r) {
     }
 
 
+    if (!strcmp(path, "/api/graph")) {
+        /* graphe patchbay : le daemon émet directement du json */
+        char kv[25600];
+        if (daemon_cmd("GRAPH", kv, sizeof(kv)) < 0) {
+            send_json(r->fd, 200, "{\"_daemon\":\"offline\"}");
+            return;
+        }
+        if (kv[0] == '{') send_json(r->fd, 200, kv);
+        else {
+            char esc[512];
+            json_escape(esc, sizeof(esc), kv, strlen(kv));
+            char resp[600];
+            snprintf(resp, sizeof(resp), "{\"error\":\"%s\"}", esc);
+            send_json(r->fd, 200, resp);
+        }
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/link")) {
+        /* validation/création de liaisons du patchbay — commandes dédiées */
+        char op[16] = {0}, src[96] = {0}, tr[24] = {0}, pc[48] = {0};
+        char target[128] = {0};
+        json_get_string(r->body, "op", op, sizeof(op));
+        json_get_string(r->body, "src", src, sizeof(src));
+        json_get_string(r->body, "transport", tr, sizeof(tr));
+        json_get_string(r->body, "pc", pc, sizeof(pc));
+        json_get_string(r->body, "target", target, sizeof(target));
+        int backup = 0; { char b[8] = {0};
+            if (json_get_string(r->body, "backup", b, sizeof(b))) backup = atoi(b); }
+        /* whitelist stricte + caractères propres (le socket est ligne-par-ligne) */
+        bool ok = !strcmp(op, "validate") || !strcmp(op, "add") || !strcmp(op, "del");
+        const char *fields[] = { src, tr, pc, target };
+        for (int i = 0; i < 4 && ok; i++)
+            for (const char *c = fields[i]; *c; c++)
+                if ((unsigned char)*c < 32 || *c == '|' || *c == '"') ok = false;
+        if (!ok || !src[0] || !tr[0] || !pc[0]) {
+            send_json(r->fd, 400, "{\"error\":\"rejected\"}");
+            return;
+        }
+        char cmd[400], reply[1024];
+        if (!strcmp(op, "validate"))
+            snprintf(cmd, sizeof(cmd), "LINKVAL %s|%s|%s|%d", src, tr, pc, backup);
+        else if (!strcmp(op, "add"))
+            snprintf(cmd, sizeof(cmd), "LINKADD %s|%s|%s|%s|%d", src, tr, pc, target, backup);
+        else
+            snprintf(cmd, sizeof(cmd), "LINKDEL %s|%s|%s", src, tr, pc);
+        if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) {
+            send_json(r->fd, 200, "{\"reply\":\"daemon offline\"}");
+            return;
+        }
+        char esc[2200];
+        json_escape(esc, sizeof(esc), reply, strlen(reply));
+        char resp[2400];
+        snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc);
+        send_json(r->fd, 200, resp);
+        return;
+    }
+
     if (!strcmp(path, "/api/pcs")) {
         /* liste brute du moteur de routage, passée au frontend qui sait
          * la parser (format lignes key=value du daemon) */

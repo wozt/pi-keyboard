@@ -40,6 +40,8 @@
 #include "pk_protocol.h"
 #include "pk_keymap.h"
 #include "pkrouter.h"
+#include "pkgraph.h"
+#include "../../common/patchbay/pkcap.h"
 
 #define PKD_MAX_INPUTS 8
 #define PKD_UART_TXBUF 2048
@@ -76,6 +78,8 @@ struct input_dev {
     int fd;
     char name[256];
     bool is_mouse;
+    char busid[64];          /* "1-1.4" — résolu via sysfs à la capture */
+    uint8_t fns;             /* masque de bits enum pkfn_kind (pkcap) */
     unsigned long ev_count;
     unsigned long rel_count;
 };
@@ -1166,6 +1170,46 @@ static int try_grab_device(const char *path, const char *match_substring) {
     inputs[slot].fd = fd;
     inputs[slot].is_mouse = is_mouse;
     strncpy(inputs[slot].name, name, sizeof(inputs[slot].name) - 1);
+    /* capacités hid → masque pkfn_kind (patchbay) */
+    #define PKD_HAS_KEY(k) (keybits[(k) / (8 * sizeof(long))] & (1ul << ((k) % (8 * sizeof(long)))))
+    uint8_t fns = 0;
+    if (looks_like_keyboard) fns |= (1u << PKFN_KEYBOARD);
+    if (PKD_HAS_KEY(KEY_VOLUMEUP) || PKD_HAS_KEY(KEY_PLAYPAUSE) ||
+        PKD_HAS_KEY(KEY_MUTE) || PKD_HAS_KEY(KEY_NEXTSONG))
+        fns |= (1u << PKFN_CONSUMER);
+    if (is_mouse) fns |= (1u << PKFN_MOUSE);
+    {
+        unsigned long absbits[(ABS_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
+        if ((ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) > 0 &&
+             (absbits[ABS_X / (8 * sizeof(long))] & (1ul << (ABS_X % (8 * sizeof(long)))))) ||
+            PKD_HAS_KEY(BTN_GAMEPAD) || PKD_HAS_KEY(BTN_JOYSTICK))
+            fns |= (1u << PKFN_GAMEPAD);
+    }
+    #undef PKD_HAS_KEY
+    inputs[slot].fns = fns;
+    /* identité stable : chemin usb physique via sysfs (jamais eventN) */
+    {
+        const char *ev = strrchr(path, '/');
+        char sdir[128], target[512];
+        if (ev) {
+            snprintf(sdir, sizeof(sdir), "/sys/class/input/%s/device", ev + 1);
+            ssize_t ln = readlink(sdir, target, sizeof(target) - 1);
+            if (ln > 0) {
+                target[ln] = 0;
+                /* .../usb1/1-1/1-1.4/1-1.4:1.0/input/inputN → "1-1.4" */
+                char *colon = strrchr(target, ':');
+                if (colon) {
+                    char *slash = colon;
+                    while (slash > target && *slash != '/') slash--;
+                    *colon = 0;
+                    snprintf(inputs[slot].busid, sizeof(inputs[slot].busid),
+                             "%s", slash + 1);
+                }
+            }
+        }
+        if (!inputs[slot].busid[0] && ev)
+            snprintf(inputs[slot].busid, sizeof(inputs[slot].busid), "ev:%s", ev + 1);
+    }
     return slot;
 }
 
@@ -1788,6 +1832,159 @@ static void control_handle_command(int fd, char *line) {
             }
         }
         control_reply(fd, buf);
+    } else if (!strncmp(line, "GRAPH", 5)) {
+        /* graphe patchbay complet en json : périphériques (inventaire
+         * sysfs + captures evdev), fonctions, transports, pc, liaisons
+         * dérivées de l'état effectif du routeur, matrices de cap. */
+        static char buf[24576];
+        struct pkmodel m;
+        struct pkg_input gin[PKD_MAX_INPUTS];
+        int n_in = 0;
+        for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+            if (inputs[i].fd < 0) continue;
+            snprintf(gin[n_in].name, sizeof(gin[n_in].name), "%s", inputs[i].name);
+            snprintf(gin[n_in].busid, sizeof(gin[n_in].busid), "%s", inputs[i].busid);
+            gin[n_in].fns = inputs[i].fns;
+            n_in++;
+        }
+        struct pkg_state st = {
+            .uart_ok = uart_fd >= 0 && wired_healthy,
+            .bt_ok = bt_fd >= 0,
+            .udp_enabled = udp_enabled ? 1 : 0,
+            .usbip_host = access("/sys/bus/usb/drivers/usbip-host", F_OK) == 0,
+            .usbip_vudc = 0,
+        };
+        {
+            DIR *ud = opendir("/sys/class/udc");
+            if (ud) {
+                struct dirent *e;
+                while ((e = readdir(ud)))
+                    if (strstr(e->d_name, "usbip-vudc")) { st.usbip_vudc = 1; break; }
+                closedir(ud);
+            }
+        }
+        pkg_build(&m, gin, n_in, &router, &st);
+        if (pkg_json(&m, &router, &st, buf, sizeof(buf)) > 0)
+            control_reply(fd, buf);
+        else
+            control_reply(fd, "{\"error\":\"graph too large\"}");
+        control_reply(fd, "\n");
+    } else if (!strncmp(line, "LINKVAL ", 8)) {
+        /* LINKVAL <srcid>|<transport>|<pcid>[|backup] — validation pure */
+        char buf[256], reason[PKM_REASON_LEN] = {0};
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *s1 = strchr(buf, '|');
+        char *s2 = s1 ? strchr(s1 + 1, '|') : NULL;
+        char *s3 = s2 ? strchr(s2 + 1, '|') : NULL;
+        if (!s2) { control_reply(fd, "ERR syntax\n"); return; }
+        *s1 = 0; *s2 = 0; if (s3) *s3 = 0;
+        struct pkmodel m;
+        struct pkg_input gin[PKD_MAX_INPUTS];
+        int n_in = 0;
+        for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+            if (inputs[i].fd < 0) continue;
+            snprintf(gin[n_in].name, sizeof(gin[n_in].name), "%s", inputs[i].name);
+            snprintf(gin[n_in].busid, sizeof(gin[n_in].busid), "%s", inputs[i].busid);
+            gin[n_in].fns = inputs[i].fns;
+            n_in++;
+        }
+        struct pkg_state st = { .uart_ok = uart_fd >= 0, .bt_ok = bt_fd >= 0,
+                                .udp_enabled = udp_enabled ? 1 : 0 };
+        pkg_build(&m, gin, n_in, &router, &st);
+        /* résolution : srcid = id de device ou de fonction */
+        int dev_idx = -1, fn_idx = -1, pc_idx = -1, tr = -1;
+        for (int i = 0; i < m.dev_count; i++)
+            if (m.dev[i].active &&
+                (!strcmp(m.dev[i].id, buf) || !strcmp(m.dev[i].busid, buf))) {
+                dev_idx = i; break;
+            }
+        for (int i = 0; i < m.fn_count; i++)
+            if (m.fn[i].active && !strcmp(m.fn[i].id, buf)) { fn_idx = i; break; }
+        for (int i = 0; i < m.pc_count; i++)
+            if (m.pc[i].active && !strcmp(m.pc[i].id, s2 + 1)) { pc_idx = i; break; }
+        for (int t = 0; t < PKT_COUNT; t++)
+            if (!strcmp(pkt_name(t), s1 + 1)) tr = t;
+        if ((dev_idx < 0 && fn_idx < 0) || pc_idx < 0 || tr < 0) {
+            control_reply(fd, "ERR unknown src|transport|pc\n");
+            return;
+        }
+        int rc = pkm_link_validate(&m, dev_idx, fn_idx, tr, pc_idx,
+                                   s3 ? atoi(s3 + 1) : 0, reason, sizeof(reason));
+        char out[256];
+        snprintf(out, sizeof(out), "rc=%d name=%s reason=%s\n",
+                 rc, pkl_rc_name(rc), reason);
+        control_reply(fd, out);
+    } else if (!strncmp(line, "LINKADD ", 8)) {
+        /* LINKADD <src>|<transport>|<pcid>|<target>|<backup> — applique
+         * une liaison validée en la traduisant dans le moteur actuel :
+         * endpoint udp/bt activé ou créé, usb-pico = usb_owner. */
+        char buf[400], reason[PKM_REASON_LEN] = {0};
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *f[5] = {0}; int nf = 0;
+        char *p = buf;
+        while (nf < 5 && p) { f[nf++] = p; p = strchr(p, '|'); if (p) *p++ = 0; }
+        if (nf < 3) { control_reply(fd, "ERR syntax\n"); return; }
+        int tr = -1;
+        for (int t = 0; t < PKT_COUNT; t++)
+            if (!strcmp(pkt_name(t), f[1])) tr = t;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, nf > 2 ? f[2] : "");
+        if (tr < 0 || !pc) { control_reply(fd, "ERR unknown\n"); return; }
+        static const int pkt_to_rt[PKT_COUNT] = {
+            PKRT_USB, PKRT_UDP_ZERO, PKRT_USBIP, PKRT_BT_ZERO, -1 };
+        int rt = pkt_to_rt[tr];
+        if (rt < 0) {   /* usbip réel : machine à états, étape E */
+            control_reply(fd, "ERR usbip-real pas encore applique (etape E)\n");
+            return;
+        }
+        if (rt == PKRT_USB) {
+            pc->usb_owner = 1;
+        } else {
+            int e = -1;
+            for (int i = 0; i < pc->ep_count; i++)
+                if (pc->ep[i].type == rt) { e = i; break; }
+            if (e < 0) {
+                if (nf < 4 || !f[3][0]) {
+                    control_reply(fd, "ERR endpoint absent, target requis\n");
+                    return;
+                }
+                e = pkrt_ep_add(pc, rt, f[3]);
+                if (e < 0) { control_reply(fd, "ERR ep full\n"); return; }
+            }
+            pc->ep[e].enabled = 1;
+            if (nf >= 4 && f[3][0])
+                snprintf(pc->ep[e].target, sizeof(pc->ep[e].target), "%s", f[3]);
+        }
+        release_all();
+        config_save();
+        snprintf(reason, sizeof(reason), "OK liaison appliquee\n");
+        control_reply(fd, reason);
+    } else if (!strncmp(line, "LINKDEL ", 8)) {
+        /* LINKDEL <src>|<transport>|<pcid> — désactive l'endpoint */
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *s1 = strchr(buf, '|');
+        char *s2 = s1 ? strchr(s1 + 1, '|') : NULL;
+        if (!s2) { control_reply(fd, "ERR syntax\n"); return; }
+        *s1 = 0; *s2 = 0;
+        int tr = -1;
+        for (int t = 0; t < PKT_COUNT; t++)
+            if (!strcmp(pkt_name(t), s1 + 1)) tr = t;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, s2 + 1);
+        if (tr < 0 || !pc) { control_reply(fd, "ERR unknown\n"); return; }
+        static const int pkt_to_rt[PKT_COUNT] = {
+            PKRT_USB, PKRT_UDP_ZERO, PKRT_USBIP, PKRT_BT_ZERO, -1 };
+        int rt = pkt_to_rt[tr];
+        if (rt == PKRT_USB) {
+            pc->usb_owner = 0;
+        } else {
+            int done = 0;
+            for (int i = 0; i < pc->ep_count; i++)
+                if (pc->ep[i].type == rt) { pc->ep[i].enabled = 0; done = 1; }
+            if (!done) { control_reply(fd, "ERR no such link\n"); return; }
+        }
+        release_all();
+        config_save();
+        control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCDEL ", 6)) {
         /* neutraliser avant suppression si ce pc recevait du trafic */
         struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
