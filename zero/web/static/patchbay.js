@@ -82,7 +82,9 @@ function pbRender(){
     e.style.cssText=`left:${x}px;top:${y}px;width:${w}px`;
     e.dataset.nid=id;e.innerHTML=html;layer.appendChild(e);
     e.querySelectorAll('.pb-port').forEach(p=>p.addEventListener('pointerdown',ev=>pbPortDown(ev,p)));
-    e.addEventListener('pointerdown',ev=>{if(ev.target.closest('.pb-port'))return;pbNodeDown(ev,e)});
+    e.querySelectorAll('.pb-ep-add').forEach(b=>b.addEventListener('pointerdown',ev=>{ev.stopPropagation();pbEpAdd(b.dataset.epadd)}));
+    e.querySelectorAll('.pb-ep-del').forEach(b=>b.addEventListener('pointerdown',ev=>{ev.stopPropagation();pbEpDel(b.dataset.epdel)}));
+    e.addEventListener('pointerdown',ev=>{if(ev.target.closest('.pb-port')||ev.target.closest('button'))return;pbNodeDown(ev,e)});
   };
   /* explicitly wired functions stay visible even when non-primary
    * (the wildcard does not reveal an auxiliary function) */
@@ -103,7 +105,50 @@ function pbRender(){
   const liveTr=new Set(selLinks.filter(l=>l.status==='active'||l.status==='fallback')
                                .map(l=>l.transport));
   const selTr=new Set(selLinks.filter(l=>l.status!=='unavailable').map(l=>l.transport));
-  const aggHasTr=(aid,trs)=>trs.has(aid);
+  /* transport instances: one box per (pc, transport, target) —
+   * udp/usbip may exist several times on the same pc, usb-pico and
+   * bt stay singular. sources: real endpoints (router) + links */
+  PB.instances=[];
+  const seenInst=new Set();
+  /* singleton transports (usb-pico cable, bt host link) are unique
+   * per pc — the target does not distinguish them */
+  const SINGLE={ 'usb-pico':1,'bt-zero':1 };
+  const addInst=(pc,tr,target,ep)=>{
+    const key=pc+'|'+tr+'|'+(target||'');
+    if(seenInst.has(key))return;seenInst.add(key);
+    PB.instances.push({pc,tr,target:target||'',ep,epOk:!ep||ep.en===1});
+  };
+  ((d.router&&d.router.pcs)||[]).forEach(rp=>
+    (rp.eps||[]).forEach(e=>{if(e.tr&&e.tr!=='?')addInst(rp.id,e.tr,e.target,e)}));
+  (d.links||[]).forEach(l=>addInst(l.pc,l.transport,l.target));
+  /* boxes for not-yet-wired singletons: present whenever the pc
+   * could own them, so the first link can be drawn */
+  (d.pcs||[]).forEach(pc=>{
+    const ok=t=>['unconfigured','disconnected','available','active']
+        .includes(((pc.caps||{})[t]||{}).s);
+    if(ok('usb-pico')&&!PB.instances.some(x=>x.pc===pc.id&&x.tr==='usb-pico'))
+      addInst(pc.id,'usb-pico','');
+    if(ok('bt-zero')&&!PB.instances.some(x=>x.pc===pc.id&&x.tr==='bt-zero'))
+      addInst(pc.id,'bt-zero','');
+  });
+  /* instance lookup for a cable end: exact match, or the pc's only
+   * box of a singleton transport (bt eps carry "any"/mac targets
+   * that links don't repeat) */
+  const instIdOf=(pc,tr,target)=>{
+    if(SINGLE[tr]){
+      const x=PB.instances.find(i=>i.pc===pc&&i.tr===tr);
+      return x?pc+'@'+tr+'@'+x.target:null;
+    }
+    const key=pc+'|'+tr+'|'+(target||'');
+    return seenInst.has(key)?pc+'@'+tr+'@'+(target||''):null;
+  };
+  PB.instances.sort((a,b)=>(a.pc+a.tr+a.target).localeCompare(b.pc+b.tr+b.target));
+  const instKey=l=>{const i=instIdOf(l.pc,l.transport,l.target);
+    return i?i.split('@').join('|'):null};
+  const liveInst=new Set(selLinks.filter(l=>l.status==='active'||l.status==='fallback')
+    .map(instKey).filter(Boolean));
+  const selInst=new Set(selLinks.filter(l=>l.status!=='unavailable')
+    .map(instKey).filter(Boolean));
   const devInPath=dev=>(dev.fns||[]).some(f=>{
     for(const a of(d.aggregators||[])){
       if(!selAggs.has(a.id))continue;
@@ -148,13 +193,17 @@ function pbRender(){
     y=ny+84+24*((a.inputs||[]).length+2);
   });
   y=40;
-  (d.transports||[]).forEach(t=>{
-    const[x,ny]=pbNodePos('tr:'+t.id,640,y);
-    const trCls=liveTr.has(t.id)?' hl-live':selTr.has(t.id)?' hl-sel':(t.available?'':' hl-off');
-    mk('tr:'+t.id,x,ny,175,'pb-tr'+trCls,
-      `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.id]};padding-left:7px">${TR_LABEL[t.id]||t.id}</div>`+
-      `<div class="pb-sub">${t.available?'available':'unavailable'}</div>`+
-      `<div class="pb-row"><span class="pb-port in" data-port="tin:${t.id}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${t.id}"></span></div>`);
+  PB.instances.forEach(t=>{
+    const iid=t.pc+'@'+t.tr+'@'+t.target;
+    const[x,ny]=pbNodePos('tr:'+iid,640,y);
+    const k=t.pc+'|'+t.tr+'|'+t.target;
+    const trCls=liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
+    const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
+    mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
+      `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}`+
+      `<button class="pb-ep-del" data-epdel="${esc(iid)}" title="remove this instance">×</button></div>`+
+      `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${t.ep&&!t.epOk?' · disabled':''}</div>`+
+      `<div class="pb-row"><span class="pb-port in" data-port="tin:${iid}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${iid}"></span></div>`);
     y=ny+110;
   });
   y=24;
@@ -181,9 +230,16 @@ function pbRender(){
       rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}</span>${pill}</div>`);
     }
     const meta=(pc.addr?' · '+esc(pc.addr):'')+(pc.os?' · '+esc(pc.os):'')+(pc.companion_online?' · ⬤':''  );
+    /* spawn buttons: udp / usbip virtual / usbip real are
+     * multi-instance transports — usb-pico and bt stay physical
+     * singletons (one cable, one host link). shown even if the
+     * backend is down: the endpoint is config, not runtime */
+    const spawn=['udp-zero','usbip-virt','usbip-real']
+      .map(t=>`<button class="pb-ep-add" data-epadd="${pc.id}@${t}" title="add a ${TR_LABEL[t]} instance">+${t==='udp-zero'?'udp':t==='usbip-virt'?'usbip-real':'usbip-virt'}</button>`).join(' ');
     mk('pc:'+pc.id,x,ny,205,'pb-pc'+(pc.id===selPc?' hl-sel':''),
       `<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${meta}</div>`+
-      (rows.join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no transport — probe from Machines</span></div>'));
+      (rows.join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no transport — probe from Machines</span></div>')+
+      `<div class="pb-row" style="justify-content:flex-end;gap:4px;padding-right:6px">${spawn}</div>`);
     y=ny+80+24*rows.length;
   });
   pbMeasurePorts();
@@ -223,19 +279,18 @@ function pbRender(){
       :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'
       :l.pc===selPc?' hl-sel':'';
     const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
+    const iid=instIdOf(l.pc,l.transport,l.target);
     const segs=[];
-    const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
-    segs.push({el:e1,from,to:'tin:'+l.transport});
-    const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
-    segs.push({el:e2,from:'tout:'+l.transport,to:`pcin:${l.pc}@${l.transport}`});
+    if(iid){
+      const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
+      segs.push({el:e1,from,to:'tin:'+iid});
+      const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls+hl,l.id);
+      segs.push({el:e2,from:'tout:'+iid,to:`pcin:${l.pc}@${l.transport}`});
+    }
     PB.cables.push({id:l.id,kind:'output',agg:l.src,transport:l.transport,pc:l.pc,
                     status:l.status,backup:l.backup,target:l.target,segs});
   });
-  /* temporary cable: being dragged or first half of a pending link */
-  if(PB.pending){
-    const el=mkPath(PB_COLORS[PB.pending.transport]||'#888','pending','');
-    PB.tempCables.push({el,from:'aggout:'+PB.pending.agg,to:'tin:'+PB.pending.transport});
-  }
+  /* temporary cable: being dragged */
   if(PB.dragCable&&PB.dragCable.el&&!PB.dragCable.el.parentNode){
     /* the drag survives a refresh: reattach the provisional cable */
     svg.appendChild(PB.dragCable.el);
@@ -247,9 +302,11 @@ function pbRender(){
     const k=p.dataset.port||'';
     p.classList.remove('hl-sel','hl-live');
     if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add('hl-sel');
-    if(k.startsWith('tout:')&&selTr.has(k.slice(5)))p.classList.add('hl-sel');
-    if((k.startsWith('tout:')||k.startsWith('tin:'))&&liveTr.has(k.slice(5)))p.classList.add('hl-live');
-    if(k.startsWith('pcin:')&&liveTr.has(k.split('@')[1]||'')&&k.slice(5).split('@')[0]===selPc)
+    /* tin:/tout: ids are "<pc>@<tr>@<target>" — tr is field 1 */
+    const trOf=k.slice(5).split('@')[1]||'';
+    if(k.startsWith('tout:')&&selInst.has(k.slice(5).split('@').join('|')))p.classList.add('hl-sel');
+    if((k.startsWith('tout:')||k.startsWith('tin:'))&&liveInst.has(k.slice(5).split('@').join('|')))p.classList.add('hl-live');
+    if(k.startsWith('pcin:')&&liveTr.has(trOf)&&k.slice(5).split('@')[0]===selPc)
       p.classList.add('hl-live');
   });
   pbVPT();pbUpdateCables();
@@ -314,7 +371,7 @@ async function pbDeleteSelected(){
     const c=pbCableById(cid);if(!c)continue;
     const r=c.kind==='input'
       ?await api('/api/aggregation-link',{json:{op:'input-del',agg:c.agg,fn:c.fnKey}})
-      :await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc}});
+      :await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}});
     ((r?.reply||'').startsWith('OK')?ok++:fail++);
   }
   PB.selCables.clear();
@@ -372,16 +429,20 @@ function pbPort(p){const s=p.dataset.port,i=s.indexOf(':');return{kind:s.slice(0
 
 /* compatible ports highlighted during a drag — works both ways */
 const PB_ACCEPT={
-  fn:['agin'],dev:['tin'],agin:['fn'],aggout:['tin'],tin:['aggout'],tout:['pcin'],pcin:['tout'],
+  fn:['agin'],dev:['tin'],agin:['fn'],aggout:['tin'],tin:['aggout'],
 };
-const PB_IN2OUT={agin:'fn',tin:'aggout',pcin:'tout'}; /* in-kind -> expected out-kind */
+const PB_IN2OUT={agin:'fn',tin:'aggout'}; /* in-kind -> expected out-kind */
 function pbHotPorts(kind,on,srcId){
   document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
     const k=pbPort(p).kind;
     let hot=!!on&&(PB_ACCEPT[kind]||[]).includes(k);
-    /* a transport output only reaches the pc port of the same transport */
-    if(hot&&kind==='tout'&&k==='pcin')
-      hot=p.dataset.port.endsWith('@'+srcId);
+    /* an aggregator output only reaches instance boxes that can
+     * take it: not usbip-real (physical device only) */
+    if(hot&&kind==='aggout'&&k==='tin')
+      hot=p.dataset.port.split('@')[1]!=='usbip-real';
+    /* a raw device only reaches an usbip-real box */
+    if(hot&&kind==='dev'&&k==='tin')
+      hot=p.dataset.port.split('@')[1]==='usbip-real';
     p.classList.toggle('hot',hot);
   });
 }
@@ -445,41 +506,63 @@ async function pbDrop(src,dst,g){
     pbReply(r,'input added');pbRefresh();return;
   }
   if(src.kind==='aggout'&&dst.kind==='tin'){
-    if(dst.id==='usbip-real')return pbToast('USB/IP real takes a physical device, never an aggregator.');
-    PB.pending={agg:src.id,transport:dst.id};
-    pbToast('Now wire the transport output to the PC. Esc to cancel.');
-    pbRender();return;
-  }
-  if(src.kind==='tout'&&dst.kind==='pcin'){
-    /* dst.id = "<pc>@<transport>" — the port is per-transport */
-    const[dpc,dtr]=dst.id.split('@');
-    if(dtr!==src.id)return pbToast(`${TR_LABEL[src.id]||src.id} output only reaches a ${TR_LABEL[src.id]||src.id} port.`);
-    /* the port must be in a usable state — the daemon validates too */
+    /* dst.id = "<pc>@<transport>@<target>" — the instance box
+     * carries everything, one gesture creates the whole link */
+    const[dpc,dtr,dtarget]=dst.id.split('@');
+    if(dtr==='usbip-real')return pbToast('USB/IP real takes a physical device, never an aggregator.');
     const pc=(PB.data.pcs||[]).find(p=>p.id===dpc);
     const cap=(pc?.caps||{})[dtr]||{s:'unknown'};
     if(!['unconfigured','disconnected','available','active'].includes(cap.s))
       return pbToast(`${TR_LABEL[dtr]||dtr} on ${pc?.name||dpc}: ${cap.why||cap.s} — probe/fix it in the Machines tab.`);
-    if(!(PB.pending&&PB.pending.transport===src.id))
-      return pbToast('First wire an aggregator output to this transport.');
-    /* default target: the pc's declared addr or the global udp target */
-    const target=src.id==='udp-zero'
-      ?(pc?.addr?pc.addr+':7210':(PB.cfg?.udp_target||''))
-      :'';
-    const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:PB.pending.agg,transport:src.id,pc:dpc,target,backup:'0'}});
-    PB.pending=null;pbReply(r,'route enabled');pbRefresh();return;
+    const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:src.id,transport:dtr,pc:dpc,target:dtarget||'',backup:'0'}});
+    pbReply(r,'route enabled');pbRefresh();return;
+  }
+  if(src.kind==='tout'&&dst.kind==='pcin'){
+    /* the pc side of an instance box is implied — nothing to wire */
+    return pbToast('The box already knows its PC — wire the aggregator to its input instead.');
   }
   if((src.kind==='fn'||src.kind==='dev')&&dst.kind==='tin')
-    return pbToast(dst.id==='usbip-real'
+    return pbToast(dst.id.split('@')[1]==='usbip-real'
       ?'USB/IP real export: backend not integrated yet.'
       :'A function goes through an aggregator first (input port on the left), then the aggregator wires to the transport.');
-  if(src.kind==='fn'&&dst.kind==='tin')return;
   if(src.kind==='aggout'&&dst.kind==='pcin')
-    return pbToast('An aggregator links to a transport; the transport reaches the PC.');
+    return pbToast('An aggregator links to a transport box; the box reaches the PC.');
   if(src.kind==='tout'&&dst.kind==='agin')
     return pbToast('Reversed: data flows hardware → aggregator → transport → PC.');
   pbToast(`Invalid connection: ${src.kind} → ${dst.kind}. Flow: hardware → aggregator → transport → PC.`);
 }
 function pbReply(r,ok){const s=(r?.reply||'').trim();pbToast(s.startsWith('OK')?ok:'refused: '+(s||'daemon offline'))}
+
+/* ---------- transport instances (spawn / delete boxes) ---------- */
+
+async function pbEpAdd(spec){
+  const[pc,tr]=spec.split('@');
+  const p=(PB.data.pcs||[]).find(x=>x.id===pc);
+  let target='';
+  if(tr==='udp-zero'){
+    target=prompt(`Target host:port for the new UDP instance on ${p?.name||pc}:`,p?.addr?p.addr+':7210':'');
+    if(target===null)return;
+    if(!target.trim())return pbToast('UDP needs a host:port target.');
+  }else if(tr==='usbip-real'){
+    target=prompt('Bus-id of the device to export (e.g. 1-1.2):','');
+    if(target===null)return;
+    if(!target.trim())return pbToast('USB/IP real needs a device bus-id.');
+  }else{
+    target=prompt(`Peer hint for this ${TR_LABEL[tr]||tr} instance (optional):`,p?.addr||'');
+    if(target===null)return;
+  }
+  const r=await api('/api/pc-cmd',{json:{cmd:`PCEPADD ${pc}|${tr}|${target.trim()}`}});
+  pbReply(r,'instance added');pbRefresh();
+}
+async function pbEpDel(iid){
+  const[pc,tr,target]=iid.split('@');
+  const linked=PB.cables.filter(c=>c.kind==='output'&&c.pc===pc&&c.transport===tr&&(c.target||'')===(target||''));
+  if(!confirm(`Remove ${TR_LABEL[tr]||tr}${target?' → '+target:''} on ${pc}?`+
+              (linked.length?`\n${linked.length} cable${linked.length>1?'s':''} attached — they will be deleted too.`:
+              '\nNo cable attached.')))return;
+  const r=await api('/api/pc-cmd',{json:{cmd:`PCEPDEL ${pc}|${tr}|${target||''}`}});
+  pbReply(r,'instance removed');pbRefresh();
+}
 
 /* ---------- inspector ---------- */
 
@@ -584,7 +667,17 @@ function pbShowInspector(){
       return;
     }
     if(kind==='tr'){
-      e.innerHTML=`<h3>${TR_LABEL[id]||id}</h3><p class="hint">Physical or network transport. Availability reflects real backend state.</p>`;
+      /* id = "<pc>@<transport>@<target>" — an instance box */
+      const[ipc,itr,itgt]=id.split('@');
+      const pc=(d.pcs||[]).find(p=>p.id===ipc);
+      const linked=PB.cables.filter(c=>c.kind==='output'&&c.pc===ipc&&c.transport===itr&&(c.target||'')===(itgt||''));
+      e.innerHTML=`<h3>${TR_LABEL[itr]||itr}</h3>
+        <div class="kv"><span class="k">pc</span><span class="v">${esc(pc?.name||ipc)}</span></div>
+        ${itgt?`<div class="kv"><span class="k">target</span><span class="v">${esc(itgt)}</span></div>`:''}
+        <div class="kv"><span class="k">cables</span><span class="v">${linked.length}</span></div>
+        <p class="hint">Wire an aggregator output to this box's input to create a link.</p>
+        <button id="pb-del-ep" class="action danger">Delete instance</button>`;
+      e.querySelector('#pb-del-ep').onclick=()=>pbEpDel(id);
       return;
     }
   }

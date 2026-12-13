@@ -83,6 +83,22 @@ int pkrt_ep_add(struct pkrt_pc *pc, int type, const char *target) {
     return i;
 }
 
+/* removes an endpoint and compacts the ep-indexed parallel arrays —
+ * callers holding ep-indexed state (udp slots, emitted masks) must
+ * shift it the same way */
+int pkrt_ep_del(struct pkrt_pc *pc, int ep) {
+    if (ep < 0 || ep >= pc->ep_count) return -1;
+    int n = --pc->ep_count - ep;
+    memmove(&pc->ep[ep], &pc->ep[ep + 1], (size_t)n * sizeof(pc->ep[0]));
+    memmove(&pc->ep_healthy[ep], &pc->ep_healthy[ep + 1],
+            (size_t)n * sizeof(pc->ep_healthy[0]));
+    memmove(&pc->ep_healthy_since[ep], &pc->ep_healthy_since[ep + 1],
+            (size_t)n * sizeof(pc->ep_healthy_since[0]));
+    memmove(&pc->ep_proof[ep], &pc->ep_proof[ep + 1],
+            (size_t)n * sizeof(pc->ep_proof[0]));
+    return 0;
+}
+
 void pkrt_set_ep_proof(struct pkrt_pc *pc, int ep, int proof) {
     if (ep < 0 || ep >= pc->ep_count) return;
     pc->ep_proof[ep] = (uint8_t)proof;

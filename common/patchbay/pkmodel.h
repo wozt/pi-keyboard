@@ -207,6 +207,7 @@ struct pkpc     *pkm_pc_add(struct pkmodel *m, const char *id,
  * if non-NULL. */
 int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
                       int transport, int pc_idx, int backup,
+                      const char *target,
                       char *reason, int reason_len);
 
 /* creates the link if validated (PKL_OK / PKL_OK_EXPERIMENTAL). */
@@ -217,7 +218,8 @@ int pkm_link_del(struct pkmodel *m, const char *link_id);
 
 /* Aggregator → logical HID transport → PC link. */
 int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
-                          int pc_idx, int backup, char *reason, int reason_len);
+                          int pc_idx, int backup, const char *target,
+                          char *reason, int reason_len);
 int pkm_agg_link_add(struct pkmodel *m, int agg_idx, int transport, int pc_idx,
                      int backup, const char *target, int runtime,
                      char *reason, int reason_len);

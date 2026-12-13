@@ -1941,7 +1941,8 @@ static int graph_cfg_add_output(const char *agg, const char *tr, const char *pc,
     for (int i = 0; i < graph_cfg.output_count; i++)
         if (!strcmp(graph_cfg.output[i].agg_id, agg) &&
             !strcmp(graph_cfg.output[i].transport, tr) &&
-            !strcmp(graph_cfg.output[i].pc_id, pc)) return 0;
+            !strcmp(graph_cfg.output[i].pc_id, pc) &&
+            !strcmp(graph_cfg.output[i].target, target ? target : "")) return 0;
     if (graph_cfg.output_count >= PKM_MAX_LINKS) return -1;
     struct pkg_agg_output_def *d = &graph_cfg.output[graph_cfg.output_count++];
     snprintf(d->agg_id, sizeof(d->agg_id), "%s", agg);
@@ -2044,6 +2045,29 @@ static void config_apply(const char *key, const char *val) {
                     int ep = pkrt_ep_add(pc, PKRT_UDP_ZERO, sep + 1);
                     if (ep >= 0) pc->ep[ep].sub_prio = (uint8_t)subprio;
                 }
+            }
+        }
+    } else if (!strcmp(key, "pcep")) {
+        /* pcep=<id>|<transport>|<target> — one transport instance on a
+         * pc; udp/usbip-virt/usbip-real may exist several times,
+         * usb-pico/bt stay unique by construction */
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (a && b) {
+            *a = *b = 0;
+            int tr = -1;
+            for (int t = 0; t < PKT_COUNT; t++)
+                if (!strcmp(pkt_name(t), a + 1)) { tr = t; break; }
+            struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+            int rt = (tr == PKT_UDP_ZERO) ? PKRT_UDP_ZERO :
+                     (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO :
+                     (tr == PKT_USBIP_VIRT || tr == PKT_USBIP_REAL)
+                         ? PKRT_USBIP : -1;
+            if (pc && rt >= 0) {
+                int e = pkrt_ep_add(pc, rt, b + 1);
+                if (e >= 0 && tr == PKT_USBIP_REAL)
+                    pc->ep[e].usbip_real = 1;
             }
         }
     } else if (!strcmp(key, "pcbt")) {
@@ -2162,10 +2186,14 @@ static void config_save(void) {
         fprintf(f, "pcbroadcast=%s|%d\n", pc->id, pc->broadcast ? 1 : 0);
         for (int e = 0; e < pc->ep_count; e++) {
             if (!pc->ep[e].enabled) continue;
-            if (pc->ep[e].type == PKRT_UDP_ZERO)
-                fprintf(f, "pcudp=%s|%s|%d\n", pc->id, pc->ep[e].target, pc->ep[e].sub_prio);
-            else if (pc->ep[e].type == PKRT_BT_ZERO)
-                fprintf(f, "pcbt=%s|%s\n", pc->id, pc->ep[e].target);
+            int tr = pc->ep[e].type == PKRT_UDP_ZERO ? PKT_UDP_ZERO :
+                     pc->ep[e].type == PKRT_BT_ZERO ? PKT_BT_ZERO :
+                     pc->ep[e].type == PKRT_USBIP
+                         ? (pc->ep[e].usbip_real ? PKT_USBIP_REAL
+                                                 : PKT_USBIP_VIRT) : -1;
+            if (tr >= 0)
+                fprintf(f, "pcep=%s|%s|%s\n", pc->id, pkt_name(tr),
+                        pc->ep[e].target);
         }
     }
     fprintf(f, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
@@ -3197,7 +3225,7 @@ static void control_handle_command(int fd, char *line) {
         for (int i = 0; i < PKT_COUNT; i++) if (!strcmp(pkt_name(i), f[1])) tr = i;
         char reason[PKM_REASON_LEN];
         int rc = a && pi >= 0 && tr >= 0 ? pkm_agg_link_validate(&m, (int)(a - m.agg), tr,
-                                      pi, atoi(f[4]), reason, sizeof(reason)) : PKL_ERR_BADARG;
+                                      pi, atoi(f[4]), f[3], reason, sizeof(reason)) : PKL_ERR_BADARG;
         if (rc != PKL_OK && rc != PKL_OK_EXPERIMENTAL) {
             if (!reason[0]) snprintf(reason, sizeof(reason), "aggregator, transport or pc unknown");
             char out[160]; snprintf(out, sizeof(out), "ERR %s : %s\n", pkl_rc_name(rc), reason);
@@ -3206,15 +3234,22 @@ static void control_handle_command(int fd, char *line) {
             control_reply(fd, "ERR unable to save output\n");
         } else { engine_recompile(); config_save(); control_reply(fd, "OK link routed\n"); }
     } else if (!strncmp(line, "AGGOUTDEL ", 10)) {
-        char buf[PKM_ID_LEN * 2 + 32];
+        /* AGGOUTDEL <agg>|<transport>|<pc>[|<target>] — the target
+         * disambiguates several instances of the same transport on
+         * one pc; omitted = first match (back-compat) */
+        char buf[PKM_ID_LEN * 2 + PKRT_TARGET_LEN + 32];
         snprintf(buf, sizeof(buf), "%s", line + 10);
-        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
-        if (!a || !b) { control_reply(fd, "ERR syntax\n"); return; }
-        *a = *b = 0;
+        char *f[4] = {0}; int nf = 0;
+        char *p = buf;
+        while (nf < 4 && p) { f[nf++] = p; p = strchr(p, '|'); if (p) *p++ = 0; }
+        if (nf < 3) { control_reply(fd, "ERR syntax\n"); return; }
         int found = -1;
         for (int i = 0; i < graph_cfg.output_count; i++)
-            if (!strcmp(graph_cfg.output[i].agg_id, buf) && !strcmp(graph_cfg.output[i].transport, a + 1) &&
-                !strcmp(graph_cfg.output[i].pc_id, b + 1)) { found = i; break; }
+            if (!strcmp(graph_cfg.output[i].agg_id, f[0]) &&
+                !strcmp(graph_cfg.output[i].transport, f[1]) &&
+                !strcmp(graph_cfg.output[i].pc_id, f[2]) &&
+                (nf < 4 || !strcmp(graph_cfg.output[i].target, f[3])))
+                { found = i; break; }
         if (found < 0) control_reply(fd, "ERR unknown link\n");
         else {
             memmove(&graph_cfg.output[found], &graph_cfg.output[found + 1],
@@ -3263,7 +3298,8 @@ static void control_handle_command(int fd, char *line) {
             return;
         }
         int rc = pkm_link_validate(&m, dev_idx, fn_idx, tr, pc_idx,
-                                   s3 ? atoi(s3 + 1) : 0, reason, sizeof(reason));
+                                   s3 ? atoi(s3 + 1) : 0, NULL,
+                                   reason, sizeof(reason));
         char out[256];
         snprintf(out, sizeof(out), "rc=%d name=%s reason=%s\n",
                  rc, pkl_rc_name(rc), reason);
@@ -3293,7 +3329,8 @@ static void control_handle_command(int fd, char *line) {
             return;
         }
         int rc = pkm_link_validate(&m, dev_idx, -1, tr, pc_idx,
-                                   nf > 4 ? atoi(f[4]) : 0, reason, sizeof(reason));
+                                   nf > 4 ? atoi(f[4]) : 0, f[3],
+                                   reason, sizeof(reason));
         if (rc != PKL_OK && rc != PKL_OK_EXPERIMENTAL) {
             char out[300];
             snprintf(out, sizeof(out), "ERR %s : %s\n", pkl_rc_name(rc), reason);
@@ -3483,6 +3520,84 @@ static void control_handle_command(int fd, char *line) {
             control_reply(fd, "ERR unknown transport\n"); return;
         }
         select_transport(tr, "api");
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCEPADD ", 8)) {
+        /* PCEPADD <pc>|<transport>|<target> — spawn a transport
+         * instance on a pc (udp, usbip-virt, usbip-real, bt). it
+         * becomes a connectable patchbay box; a link must still wire
+         * it to emit */
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (!a || !b) { control_reply(fd, "ERR syntax\n"); return; }
+        *a = *b = 0;
+        int tr = -1;
+        for (int t = 0; t < PKT_COUNT; t++)
+            if (!strcmp(pkt_name(t), a + 1)) { tr = t; break; }
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        int rt = (tr == PKT_UDP_ZERO) ? PKRT_UDP_ZERO :
+                 (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO :
+                 (tr == PKT_USBIP_VIRT || tr == PKT_USBIP_REAL)
+                     ? PKRT_USBIP : -1;
+        if (rt < 0) { control_reply(fd, "ERR transport must be udp-zero/bt-zero/usbip-*\n"); return; }
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        int e = pkrt_ep_add(pc, rt, b + 1);
+        if (e < 0) {
+            control_reply(fd, "ERR endpoint full\n"); return;
+        }
+        if (tr == PKT_USBIP_REAL) pc->ep[e].usbip_real = 1;
+        engine_recompile(); config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCEPDEL ", 8)) {
+        /* PCEPDEL <pc>|<transport>|<target> — remove a transport
+         * instance; cables that referenced it stay but become
+         * unavailable (suspended, not deleted) */
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (!a || !b) { control_reply(fd, "ERR syntax\n"); return; }
+        *a = *b = 0;
+        int tr = -1;
+        for (int t = 0; t < PKT_COUNT; t++)
+            if (!strcmp(pkt_name(t), a + 1)) { tr = t; break; }
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        if (!pc || tr < 0) { control_reply(fd, "ERR unknown pc or transport\n"); return; }
+        int rt = (tr == PKT_UDP_ZERO) ? PKRT_UDP_ZERO :
+                 (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO : PKRT_USBIP;
+        int pi = (int)(pc - router.pc), ep = -1;
+        for (int e = 0; e < pc->ep_count; e++)
+            if (pc->ep[e].type == rt && !strcmp(pc->ep[e].target, b + 1)) {
+                ep = e; break;
+            }
+        if (ep < 0) { control_reply(fd, "ERR unknown endpoint\n"); return; }
+        /* neutralize whatever was emitted on it before removal */
+        uint8_t m = eng_emitted[pi][ep + 1];
+        for (int k = 0; m && k < PKFN_COUNT; k++)
+            if (m & (1u << k)) emit_neutral_kind(pi, ep, k);
+        pkrt_ep_del(pc, ep);
+        /* shift ep-indexed runtime tables */
+        for (int e = ep; e < pc->ep_count; e++) {
+            ep_udp_slot[pi][e] = ep_udp_slot[pi][e + 1];
+            memcpy(&eng_emitted[pi][e + 1], &eng_emitted[pi][e + 2],
+                   sizeof(eng_emitted[pi][0]));
+        }
+        ep_udp_slot[pi][pc->ep_count] = -1;
+        memset(&eng_emitted[pi][pc->ep_count + 1], 0,
+               sizeof(eng_emitted[pi][0]));
+        /* links referencing this instance die with it — otherwise
+         * ep_for_link would silently resurrect the endpoint at the
+         * next recompile */
+        for (int i = graph_cfg.output_count - 1; i >= 0; i--) {
+            struct pkg_agg_output_def *o = &graph_cfg.output[i];
+            if (!strcmp(o->pc_id, pc->id) &&
+                !strcmp(o->transport, pkt_name(tr)) &&
+                !strcmp(o->target, b + 1)) {
+                memmove(o, o + 1,
+                        (size_t)(graph_cfg.output_count - i - 1) * sizeof(*o));
+                graph_cfg.output_count--;
+            }
+        }
+        engine_recompile(); config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "GETCONF", 7)) {
         char buf[1536];

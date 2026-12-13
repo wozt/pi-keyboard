@@ -61,6 +61,7 @@ struct pkrt_endpoint {
     uint8_t type;                     /* enum pkrt_type */
     uint8_t enabled;
     uint8_t sub_prio;                 /* order within the category, 0 = first */
+    uint8_t usbip_real;               /* type == PKRT_USBIP: 1 = real device export */
     char target[PKRT_TARGET_LEN];     /* host:port udp, adresse bt… */
 };
 
@@ -111,6 +112,7 @@ struct pkrt_pc *pkrt_pc_find(struct pkrouter *r, const char *id);
  * must translate its own pc-indexed structures (e.g. udp slots) */
 int pkrt_pc_del(struct pkrouter *r, const char *id);
 int pkrt_ep_add(struct pkrt_pc *pc, int type, const char *target);
+int pkrt_ep_del(struct pkrt_pc *pc, int ep);
 void pkrt_set_usb_health(struct pkrouter *r, bool healthy, uint64_t now_ms);
 void pkrt_set_ep_health(struct pkrt_pc *pc, int ep, bool healthy, uint64_t now_ms);
 void pkrt_set_ep_proof(struct pkrt_pc *pc, int ep, int proof);

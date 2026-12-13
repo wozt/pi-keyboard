@@ -672,7 +672,7 @@ static void route_api(request_t *r) {
         if (input) snprintf(cmd, sizeof(cmd), "AGGINPUTADD %s|%s", agg, fn);
         else if (indel) snprintf(cmd, sizeof(cmd), "AGGINPUTDEL %s|%s", agg, fn);
         else if (output) snprintf(cmd, sizeof(cmd), "AGGOUTADD %s|%s|%s|%s|%d", agg, tr, pc, target, atoi(backup));
-        else snprintf(cmd, sizeof(cmd), "AGGOUTDEL %s|%s|%s", agg, tr, pc);
+        else snprintf(cmd, sizeof(cmd), "AGGOUTDEL %s|%s|%s|%s", agg, tr, pc, target);
         if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) snprintf(reply, sizeof(reply), "daemon offline");
         char esc[1100], resp[1200]; json_escape(esc, sizeof(esc), reply, strlen(reply));
         snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc); send_json(r->fd, 200, resp);
@@ -757,7 +757,7 @@ static void route_api(request_t *r) {
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
             "RELEASEALL", "RESYNC", "PCMETA ", "PCSECRET ", "PCSSHOK ",
-            "PCSELECT ", "PCTR ",
+            "PCSELECT ", "PCTR ", "PCEPADD ", "PCEPDEL ",
             "PCCAP ",
             NULL
         };

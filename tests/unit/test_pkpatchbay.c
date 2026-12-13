@@ -66,75 +66,80 @@ int main(void)
      * multi-transport failover groups replace it */
     rc = pkm_link_add(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, "192.168.2.100:7210", reason, sizeof(reason));
     CK(rc == 2, "logi:kbd→pc1");
-    rc = pkm_link_validate(&m, -1, lk, PKT_UDP_ZERO, pc2, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, -1, lk, PKT_UDP_ZERO, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP_INJECT, "logi:kbd→pc2 refused (one pc per fn)");
 
     /* --- refus attendus --- */
-    rc = pkm_link_validate(&m, key, -1, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, key, -1, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_UNSUPPORTED, "stick→udp refused");
-    rc = pkm_link_validate(&m, key, -1, PKT_BT_ZERO, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, key, -1, PKT_BT_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_UNSUPPORTED, "stick→bt refused");
-    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_USBIP_REAL, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_BADARG, "fn→real refused (raw=whole device)");
-    rc = pkm_link_validate(&m, evis, -1, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, evis, -1, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_BADARG, "dev→logical refused");
-    rc = pkm_link_validate(&m, -1, pad_fn, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, -1, pad_fn, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_PLANNED, "pad→udp refused (planned)");
-    rc = pkm_link_validate(&m, hub, -1, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, hub, -1, PKT_USBIP_REAL, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_HUB, "hub→real refused");
 
     /* failover group: same fn → same pc on another transport —
      * allowed (the engine emits on one transport at a time) */
-    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_OK, "kbd→udp→pc1 accepted (failover group)");
     rc = pkm_link_add(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, "192.168.2.100:7210", reason, sizeof(reason));
     CK(rc == 3, "kbd→udp→pc1 added");
     /* double injection: same fn to a second pc — refused */
-    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc2, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP_INJECT, "kbd→pc2 refused (one pc per source)");
-    /* exact duplicate refused */
-    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    /* exact duplicate refused — same transport+pc+target */
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0,
+                           "192.168.2.100:7210", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP, "kbd→udp→pc1 twice → refused");
+    /* same transport + pc, different target = another instance → allowed */
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0,
+                           "192.168.2.100:7211", reason, sizeof(reason));
+    CK(rc == PKL_OK, "kbd→udp→pc1 other port = instance ok");
 
     /* exclusive real export */
     m.dev[xbox].captured = 0;
     rc = pkm_link_add(&m, xbox, -1, PKT_USBIP_REAL, pc1, 0, "usbip", reason, sizeof(reason));
     CK(rc == 4, "xbox→real→pc1 exported");
-    rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_EXCLUSIVE, "xbox→real→pc2 refused (exclusive)");
 
     /* real export during local capture → conflict */
     m.dev[evis].captured = 1;
-    rc = pkm_link_validate(&m, evis, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, evis, -1, PKT_USBIP_REAL, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_CAPTURE_CONFLICT, "evis real during capture refused");
     m.dev[evis].captured = 0;
     /* active logical routes → switch required */
-    rc = pkm_link_validate(&m, evis, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, evis, -1, PKT_USBIP_REAL, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_CAPTURE_CONFLICT, "evis real with active routes → switch");
 
     /* mounted storage → refused */
     m.dev[key].mounted = 1;
-    rc = pkm_link_validate(&m, key, -1, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, key, -1, PKT_USBIP_REAL, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_STORAGE_BUSY, "mounted stick → refused");
     m.dev[key].mounted = 0;
-    rc = pkm_link_validate(&m, key, -1, PKT_USBIP_REAL, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, key, -1, PKT_USBIP_REAL, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_OK_EXPERIMENTAL, "unmounted stick → ok experimental");
 
     /* pc without transport capability */
     m.pc[pc2].transports_mask &= ~(1u << PKT_BT_ZERO);
-    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_BT_ZERO, pc2, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, -1, kbd_fn, PKT_BT_ZERO, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_UNSUPPORTED, "pc2 without bt refused");
 
     /* disconnected device */
     m.dev[recv].connected = 0;
-    rc = pkm_link_validate(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_BADARG, "disconnected logi refused");
     m.dev[recv].connected = 1;
 
     /* link removal */
     CK(m.link_count > 0, "links existants");
     CK(pkm_link_del(&m, m.link[4].id) == 0, "del xbox real ok");
-    rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    rc = pkm_link_validate(&m, xbox, -1, PKT_USBIP_REAL, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_OK, "xbox→real→pc2 freed after del");
 
     /* --- HID aggregators: independent layer between hardware and transport --- */
@@ -151,9 +156,9 @@ int main(void)
     CK(rc >= 0, "aggregator→pico accepted");
     rc = pkm_agg_link_add(&m, desk_i, PKT_BT_ZERO, pc2, 1, "", 0, reason, sizeof(reason));
     CK(rc >= 0, "aggregator→bt→same pc accepted (failover group)");
-    rc = pkm_agg_link_validate(&m, desk_i, PKT_UDP_ZERO, pc1, 0, reason, sizeof(reason));
+    rc = pkm_agg_link_validate(&m, desk_i, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP_INJECT, "aggregator→second pc refused");
-    rc = pkm_agg_link_validate(&m, desk_i, PKT_USBIP_REAL, pc2, 0, reason, sizeof(reason));
+    rc = pkm_agg_link_validate(&m, desk_i, PKT_USBIP_REAL, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_UNSUPPORTED, "aggregator→real usbip refused");
     CK(pkm_agg_del(&m, "desk") == 0, "aggregator deletion neutralizes its links");
 
@@ -186,9 +191,13 @@ int main(void)
     CK(rc >= 0, "agg→udp→pc1 same pc accepted");
     rc = pkm_agg_link_add(&m2, agi, PKT_BT_ZERO, p2a, 0, "", 0, reason, sizeof(reason));
     CK(rc >= 0, "agg→bt→pc1 same pc accepted");
-    rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2a, 0, reason, sizeof(reason));
+    rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2a, 0,
+                               "192.168.2.100:7210", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP, "agg→udp→pc1 twice refused");
-    rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2b, 0, reason, sizeof(reason));
+    rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2a, 0,
+                               "192.168.2.100:7211", reason, sizeof(reason));
+    CK(rc == PKL_OK, "agg→udp→pc1 other port = instance ok");
+    rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2b, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP_INJECT, "agg→pc2 refused (one pc per agg)");
 
     /* a second aggregator may target the other pc independently */

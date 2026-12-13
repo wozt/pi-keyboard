@@ -193,6 +193,7 @@ struct pkpc *pkm_pc_add(struct pkmodel *m, const char *id,
 
 int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
                       int transport, int pc_idx, int backup,
+                      const char *target,
                       char *reason, int reason_len)
 {
     const struct pkdevice *d;
@@ -282,9 +283,11 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
         const struct pklink *l = &m->link[i];
         if (!l->active) continue;
 
-        /* same link */
+        /* same link — a different target means another instance of the
+         * same transport (e.g. a second udp endpoint): allowed */
         if (l->dev == dev_idx && l->fn == fn_idx &&
-            l->transport == transport && l->pc == pc_idx) {
+            l->transport == transport && l->pc == pc_idx &&
+            !strcmp(l->target, target ? target : "")) {
             set_reason(reason, reason_len, "link already exists", 0, 0, 0);
             return PKL_ERR_DUP;
         }
@@ -349,7 +352,7 @@ int pkm_link_add(struct pkmodel *m, int dev_idx, int fn_idx,
 {
     struct pklink *l;
     int rc = pkm_link_validate(m, dev_idx, fn_idx, transport, pc_idx,
-                             backup, reason, reason_len);
+                             backup, target, reason, reason_len);
     if (rc != PKL_OK && rc != PKL_OK_EXPERIMENTAL) return rc;
     if (m->link_count >= PKM_MAX_LINKS) return PKL_ERR_FULL;
 
@@ -375,7 +378,8 @@ int pkm_link_add(struct pkmodel *m, int dev_idx, int fn_idx,
 }
 
 int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
-                          int pc_idx, int backup, char *reason, int reason_len)
+                          int pc_idx, int backup, const char *target,
+                          char *reason, int reason_len)
 {
     if (!m || agg_idx < 0 || agg_idx >= m->agg_count || !m->agg[agg_idx].active ||
         transport < 0 || transport >= PKT_COUNT || pc_idx < 0 ||
@@ -406,7 +410,8 @@ int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
     for (int i = 0; i < m->link_count; i++) {
         const struct pklink *l = &m->link[i];
         if (!l->active || l->agg != agg_idx) continue;
-        if (l->transport == transport && l->pc == pc_idx) {
+        if (l->transport == transport && l->pc == pc_idx &&
+            !strcmp(l->target, target ? target : "")) {
             set_reason(reason, reason_len, "link already exists", 0, 0, 0);
             return PKL_ERR_DUP;
         }
@@ -429,7 +434,7 @@ int pkm_agg_link_add(struct pkmodel *m, int agg_idx, int transport, int pc_idx,
                      char *reason, int reason_len)
 {
     int rc = pkm_agg_link_validate(m, agg_idx, transport, pc_idx, backup,
-                                   reason, reason_len);
+                                   target, reason, reason_len);
     if (rc != PKL_OK) return rc;
     if (m->link_count >= PKM_MAX_LINKS) return PKL_ERR_FULL;
     struct pklink *l = &m->link[m->link_count];

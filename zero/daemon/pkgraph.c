@@ -562,10 +562,15 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                       i ? "," : "", rp->id, rp->cur, rp->usb_owner);
         for (int e = 0; e < rp->ep_count; e++) {
             int t = rp->ep[e].type;
+            const char *tn = t == PKRT_UDP_ZERO ? "udp-zero" :
+                             t == PKRT_BT_ZERO ? "bt-zero" :
+                             t == PKRT_USBIP ? (rp->ep[e].usbip_real
+                                                ? "usbip-real" : "usbip-virt")
+                                           : "?";
             jesc(esc, sizeof(esc), rp->ep[e].target);
-            n += snprintf(buf + n, cap - n, "%s{\"t\":%d,\"en\":%d,"
+            n += snprintf(buf + n, cap - n, "%s{\"t\":%d,\"tr\":\"%s\",\"en\":%d,"
                           "\"prio\":%d,\"st\":%d,\"target\":\"%s\"}",
-                          e ? "," : "", t, rp->ep[e].enabled,
+                          e ? "," : "", t, tn, rp->ep[e].enabled,
                           rp->ep[e].sub_prio,
                           rp->ep[e].enabled ? rp->ep_healthy[e] : 0, esc);
         }
