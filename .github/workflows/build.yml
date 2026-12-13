@@ -1,0 +1,59 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pico:
+    name: Pico bootloader + firmware A/B (RP2350)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain (Pico SDK 2.3.1 + picotool 2.3.1, epingle)
+        run: ./tools/build/install-deps-debian.sh
+
+      - name: Build propre — bootloader + firmwares A/B
+        run: CLEAN_BUILD=1 ./tools/build/build-pico.sh
+
+      - name: Artefacts requis presents
+        run: |
+          set -e
+          for f in \
+            build/pico/pk_bootloader.elf \
+            build/pico/pk_bootloader_full.uf2 \
+            build/pico/pk_bootloader_wifi_firmware.uf2 \
+            build/pico/pk_firmware_0001a.elf \
+            build/pico/pk_firmware_0001a.uf2 \
+            build/pico/pk_firmware_0001a.bin \
+            build/pico/pk_firmware_0001b.elf \
+            build/pico/pk_firmware_0001b.uf2 \
+            build/pico/pk_firmware_0001b.bin; do
+            test -s "$f" || { echo "ARTEFACT MANQUANT: $f"; exit 1; }
+          done
+          ls -lh build/pico/pk_bootloader* build/pico/pk_firmware_0001*
+
+      - name: Inspection picotool (table de partitions + images)
+        run: |
+          PT=../pi-keyboard-external/picotool-2.3.1/picotool/picotool
+          "$PT" info -a build/pico/pk_bootloader_full.uf2
+          "$PT" info build/pico/pk_firmware_0001a.uf2
+          "$PT" info build/pico/pk_firmware_0001b.uf2
+
+      - name: Build + tests composants Zero (pkflash, pkweb, protocole)
+        run: ./tools/build/build-zero.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pico-artifacts
+          path: |
+            build/pico/pk_bootloader_full.uf2
+            build/pico/pk_bootloader_wifi_firmware.uf2
+            build/pico/pk_firmware_0001a.uf2
+            build/pico/pk_firmware_0001a.bin
+            build/pico/pk_firmware_0001b.uf2
+            build/pico/pk_firmware_0001b.bin
+          if-no-files-found: error
+          retention-days: 30
