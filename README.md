@@ -1,6 +1,13 @@
 # pi-keyboard
 
-Phase 0001 : socle hybride Raspberry Pi Zero 2 W ↔ Raspberry Pi Pico 2 W.
+Clavier/souris hybride Raspberry Pi Zero 2 W ↔ Raspberry Pi Pico 2 W.
+
+**Architecture** : le Pico est un pont USB HID physique pur — il reçoit
+les rapports HID par UART et les émet vers le PC en USB (NKRO, souris,
+consumer control). Le Zero porte toute l'intelligence : capture,
+routage multi-PC, failover, transports réseau (UDP wi-fi, Bluetooth HID,
+USB/IP à venir). Les transports natifs du Pico (wi-fi, bluetooth, usbip)
+sont abandonnés — voir `docs/phase-0004-progress.md` (dead end matériel).
 
 ## Commandes principales
 

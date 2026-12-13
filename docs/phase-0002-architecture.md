@@ -28,8 +28,8 @@ nouveau routage (évite les touches bloquées).
 | transport | chemin | destinataire | statut |
 |---|---|---|---|
 | `udp-zero` | daemon → UDP direct | `pkrecv` (uinput) sur hôte Linux | implémenté en premier |
-| `udp-pico` | daemon → UART → Pico core1/CYW43/lwIP → UDP | `pkrecv` | ensuite |
-| `bt-hid`   | daemon → UART → Pico BTstack HID device | hôte Bluetooth natif | ensuite |
+| `udp-pico` | daemon → UART → Pico core1/CYW43/lwIP → UDP | `pkrecv` | ~~ensuite~~ abandonné (dead end, cf. phase-0004) |
+| `bt-hid`   | daemon → UART → Pico BTstack HID device | hôte Bluetooth natif | ~~ensuite~~ remplacé par bt-hid zero |
 | `usbip`    | export USB/IP côté PC hôte du Pico | hôte distant usbip-vhci | scripts + doc |
 
 Contrainte absolue : aucun transport sans fil ne doit ralentir le chemin

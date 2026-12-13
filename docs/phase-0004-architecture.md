@@ -1,5 +1,19 @@
 # Phase 0004 — architecture multi-PC / multi-transport
 
+## Décision architecturale définitive (recadrage)
+
+**Pico 2 W = pont USB HID physique uniquement.** Réception des rapports
+HID par UART, émission USB HID vers le PC (NKRO, souris, consumer
+control), retour d'état LED, bootloader A/B, diagnostics. Aucune
+opération réseau : les transports natifs du pico (UDP wi-fi 0004-D,
+bluetooth 0004-E, USB/IP 0004-G) sont abandonnés — le wi-fi natif du
+CYW43 a produit des gels matériels non rattrapables par le watchdog,
+incompatibles avec un clavier de production (cf. phase-0004-progress).
+
+**Zero 2 W = toute l'intelligence.** Capture evdev, routage, multi-PC,
+priorités/failover/hystérésis, transports UDP wi-fi, Bluetooth HID et
+USB/IP (à développer), interface web, communication UART avec le pico.
+
 ## Matrice des fonctionnalités (audit au début de 0004-A)
 
 | Fonctionnalité | État réel |
@@ -29,8 +43,8 @@ pc {
   id          identifiant persistant unique (config)
   name        nom affichable
   usb_owner   vrai si le chemin USB physique (Pico) mène à ce PC
-  endpoints[] transports joignables: udp_zero (host:port), udp_pico,
-              bt_zero, bt_pico, usbip…  — ajoutés au fil des étapes
+  endpoints[] transports joignables: udp_zero (host:port), bt_zero,
+              usbip…  — tous émis par le zero (transports pico: dead end)
   broadcast   participe à la diffusion en mode multi-PC
 }
 ```

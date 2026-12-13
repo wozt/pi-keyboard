@@ -169,3 +169,31 @@ association, dhcp (`192.168.2.164` obtenue), émission udp v2 reçue par
 pkrecv. Abandonné pour instabilité matérielle (voir verdict ci-dessus).
 Daemon redeployé sans le code expérimental, endpoints `udp-pico`
 désactivés, `pico_wifi_enabled=0` dans `pkdaemon.conf`.
+
+## Recadrage définitif — pico = pont usb pur (nettoyage complet)
+
+Le code expérimental 0004-D a été **entièrement retiré** du firmware et
+du daemon (pas simplement désactivé) :
+
+- **Firmware** : `pk_wifi.c/h` supprimés (join wpa2, client dhcp maison,
+  pile ethernet/ipv4/udp, anneau spsc, gestion des destinations,
+  génération de session, provisioning ssid/pass). Messages uart
+  `PK_MSG_WIFI_CONFIG/CTRL/STATUS`, `PK_MSG_UDP_DESTS`, `PK_MSG_HID_UDP`
+  retirés du protocole (identifiants 0x15-0x19 réservés, jamais réutilisés).
+  Le cyw43 reste initialisé sous `arch_none` pour la seule led embarquée.
+  Diagnostics post-mortem (étape boot/panic en scratch watchdog)
+  déplacés dans `GET_STATS`, rc cyw43 exposé dans `GET_STATUS`.
+- **Daemon** : backend `udp-pico`, commandes `PICOWIFI/PICOWIFICTRL/
+  PICOWIFISTATUS/PCPICOUDP`, push de config/destinations, génération
+  attribuée, santé par lien wi-fi — tout retiré. Les clés de conf
+  `pcpicoudp` et `pico_wifi_*` sont ignorées silencieusement (migration
+  douce des anciennes configurations). Télémétrie pico ajoutée
+  (`GET_VERSION`/`GET_STATUS` périodique) pour la carte web.
+- **Routeur** : types `PKRT_UDP_PICO`/`PKRT_BT_PICO` supprimés —
+  reste usb + udp-zero + usbip + bt-zero, tous émis par le zero.
+- **Web** : section wi-fi pico, provisioning et carte udp-pico retirés ;
+  nouvelle carte « Pico 2 W — pont USB HID filaire » (uart, firmware,
+  uptime, état usb, led). Cache-busting `v=0004r1`.
+- **Phases abandonnées** : 0004-D (udp pico), 0004-E (bluetooth pico),
+  0004-G (usb/ip pico). **Prochaine étape : 0004-F — usb/ip sur le
+  zero 2 w**, jamais sur le pico.

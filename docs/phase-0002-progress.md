@@ -31,6 +31,8 @@
 4. Mesure latence bout-en-bout segmentée (déjà instrumentée dans daemon).
 5. Ensuite : web UI (zero/web/), puis udp-pico (firmware WiFi core1/lwIP),
    bt-hid (BTstack), usbip (scripts). Firmware : ajouter PK_MSG_SET_OUTPUTS.
+   [note 0004 : les transports natifs du pico ont été abandonnés —
+   dead end matériel, voir phase-0004-progress.md]
 6. Validation clavier physique avec l'utilisateur à la fin.
 
 ## Pièges connus
