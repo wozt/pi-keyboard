@@ -23,9 +23,9 @@ struct pkg_state {
     int usbip_vudc;           /* udc virtuel présent */
 };
 
-/* Configuration déclarative du nouveau graphe. Elle est persistée par le
- * daemon, mais les agrégateurs utilisateur ne pilotent pas encore le moteur
- * HID : seul « legacy-hid » représente le flux réellement exécuté. */
+/* Configuration déclarative du graphe persistée par le daemon — source
+ * de vérité du routage : le moteur compile ces définitions en routes
+ * effectives (pkm_project), il n'existe plus de projection héritée. */
 struct pkg_agg_def {
     char id[PKM_ID_LEN];
     char name[PKM_NAME_LEN];
@@ -54,6 +54,7 @@ struct pkg_graph_config {
     struct pkg_agg_output_def output[PKM_MAX_LINKS];
     struct pkg_pc_meta pc_meta[PKM_MAX_PCS];
     int agg_count, input_count, output_count, pc_meta_count;
+    int seen_schema;   /* fichier déjà au format graphe → pas de migration */
 };
 
 /* inventaire sysfs + fonctions capturées + routeur → modèle complet. */

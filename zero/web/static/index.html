@@ -72,7 +72,7 @@
 
   <section id="tab-machines" class="cadre tab-pane"><h2 class="cadre-titre">Machines</h2>
     <h2>PC destinataires</h2>
-    <p class="hint">Les destinations et transports se définissent dans le graphe. Les réglages de priorités historiques restent disponibles ici pendant la migration.</p>
+    <p class="hint">Les destinations et transports se câblent dans le graphe (onglet Routage). Les états ci-dessous sont en lecture seule.</p>
     <div id="pcs-list"></div>
 
     <h2>Ajouter un PC</h2>
@@ -131,10 +131,10 @@
     <table class="sc-table">
       <thead><tr><th>Action</th><th>Combinaison</th></tr></thead>
       <tbody>
-        <tr><td>Mode filaire</td><td><input id="sc-wired" size="18"></td></tr>
-        <tr><td>Mode sans fil</td><td><input id="sc-wireless" size="18"></td></tr>
-        <tr><td>Mode simultané</td><td><input id="sc-both" size="18"></td></tr>
-        <tr><td>Cycle des modes</td><td><input id="sc-cycle" size="18"></td></tr>
+        <tr><td>Sélection PC 1</td><td><input id="sc-pc1" size="18"></td></tr>
+        <tr><td>Sélection PC 2</td><td><input id="sc-pc2" size="18"></td></tr>
+        <tr><td>Sélection PC 3</td><td><input id="sc-pc3" size="18"></td></tr>
+        <tr><td>Cycle des PC</td><td><input id="sc-cycle" size="18"></td></tr>
         <tr><td>Association bluetooth</td><td><input id="sc-btpair" size="18"></td></tr>
         <tr><td>Raccourcis activés</td><td><select id="sc-enabled"><option value="1">oui</option><option value="0">non</option></select></td></tr>
       </tbody>
@@ -162,8 +162,8 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0006"></script>
-<script src="/patchbay.js?v=0006"></script>
+<script src="/app.js?v=0007"></script>
+<script src="/patchbay.js?v=0007"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .vscode/
 pico/build/
+.token-web.local
+linux-6.12.121/
+*.tar.gz

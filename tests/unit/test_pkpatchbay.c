@@ -148,9 +148,84 @@ int main(void)
     CK(rc == PKL_ERR_UNSUPPORTED, "agrégateur→usbip réel refusé");
     CK(pkm_agg_del(&m, "desk") == 0, "suppression agrégateur neutralise ses liens");
 
+    /* --- projection : le graphe décide des routes réelles --- */
+    struct pkmodel m2;
+    pkm_init(&m2);
+    int k2 = pkm_dev_add(&m2, "evision", "1-1.1", PKDEV_HID, 0x320f, 0x505b, "RGB") - m2.dev;
+    int f2 = pkm_fn_add(&m2, "evision:keyboard", PKFN_KEYBOARD, k2, "kbd") - m2.fn;
+    int mo2 = pkm_dev_add(&m2, "logi", "1-1.4", PKDEV_COMPOSITE, 0x046d, 0xc534, "Logi") - m2.dev;
+    int mf2 = pkm_fn_add(&m2, "logi:mouse", PKFN_MOUSE, mo2, "mouse") - m2.fn;
+    int p2a = pkm_pc_add(&m2, "main", "Principal", "192.168.2.100") - m2.pc;
+    int p2b = pkm_pc_add(&m2, "lap", "Portable", "192.168.2.50") - m2.pc;
+    struct pkagg *ag = pkm_agg_add(&m2, "compat", "Migré", PKAGG_HID_COMPOSITE, 1, 0);
+    int agi = (int)(ag - m2.agg);
+    /* wildcard : toutes les fonctions acceptées par le profil */
+    rc = pkm_agg_input_add(&m2, agi, PKM_FN_WILDCARD, reason, sizeof(reason));
+    CK(rc >= 0, "wildcard accepté");
+    CK(pkm_agg_has_fn(&m2, agi, f2), "wildcard couvre le clavier");
+    CK(pkm_agg_has_fn(&m2, agi, mf2), "wildcard couvre la souris");
+    CK((pkm_agg_kinds(&m2, agi) & ((1u<<PKFN_KEYBOARD)|(1u<<PKFN_MOUSE))) ==
+       ((1u<<PKFN_KEYBOARD)|(1u<<PKFN_MOUSE)), "kinds = kbd|mouse");
+    rc = pkm_agg_input_validate(&m2, agi, PKM_FN_WILDCARD, reason, sizeof(reason));
+    CK(rc == PKL_ERR_DUP, "double wildcard refusé");
+
+    /* sorties : usb primaire + udp repli vers pc1, udp primaire vers pc2 */
+    rc = pkm_agg_link_add(&m2, agi, PKT_USB_PICO, p2a, 0, "", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agg→pico→pc1");
+    rc = pkm_agg_link_add(&m2, agi, PKT_UDP_ZERO, p2a, 1, "192.168.2.100:7210", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agg→udp→pc1 repli");
+    rc = pkm_agg_link_add(&m2, agi, PKT_UDP_ZERO, p2b, 0, "192.168.2.50:7210", 0, reason, sizeof(reason));
+    CK(rc >= 0, "agg→udp→pc2 primaire");
+
+    struct pkm_env env = { .usb_owner_pc = p2a, .usb_healthy = 1,
+                           .udp_enabled = 1, .bt_connected = 0,
+                           .usbip_virt_ready = 0, .usbip_real_ready = 0 };
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico→pc1 actif");
+    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp→pc1 repli en attente");
+    CK(m2.link[2].pstatus == PKLS_ACTIVE, "udp→pc2 actif");
+
+    /* bascule : usb en panne → le repli prend le relais */
+    env.usb_healthy = 0;
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_UNAVAILABLE, "pico coupé = indisponible");
+    CK(m2.link[1].pstatus == PKLS_FALLBACK, "udp→pc1 en repli");
+    env.usb_healthy = 1;
+
+    /* usb branché sur l'autre pc : le lien pico de pc1 tombe, udp remplace */
+    env.usb_owner_pc = p2b;
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_UNAVAILABLE, "pico→pc1 impossible (usb ailleurs)");
+    CK(m2.link[1].pstatus == PKLS_FALLBACK, "udp→pc1 prend le relais");
+    env.usb_owner_pc = p2a;
+
+    /* agrégateur sans entrée effective → liaisons indisponibles */
+    struct pkagg *empty = pkm_agg_add(&m2, "vide", "Vide", PKAGG_KEYBOARD, 1, 0);
+    int ei = (int)(empty - m2.agg);
+    rc = pkm_agg_link_add(&m2, ei, PKT_UDP_ZERO, p2a, 0, "192.168.2.100:7210", 0,
+                          reason, sizeof(reason));
+    CK(rc >= 0, "agg vide→udp autorisé à la config");
+    pkm_project(&m2, &env);
+    CK(m2.link[3].pstatus == PKLS_UNAVAILABLE, "agg sans entrée → indisponible");
+
+    /* agrégateur désactivé */
+    m2.agg[ei].enabled = 0;
+    CK(pkm_agg_kinds(&m2, ei) == 0, "agg désactivé = kinds 0");
+    m2.agg[ei].enabled = 1;
+
+    /* entrées explicites : une souris seule ne produit que la souris */
+    struct pkagg *ms = pkm_agg_add(&m2, "souris", "Souris", PKAGG_MOUSE, 1, 0);
+    int msi = (int)(ms - m2.agg);
+    rc = pkm_agg_input_add(&m2, msi, mf2, reason, sizeof(reason));
+    CK(rc >= 0, "souris explicite acceptée");
+    CK(pkm_agg_kinds(&m2, msi) == (1u<<PKFN_MOUSE), "agg souris = mouse only");
+    rc = pkm_agg_input_validate(&m2, msi, f2, reason, sizeof(reason));
+    CK(rc == PKL_ERR_PROFILE, "clavier refusé par profil souris");
+
     /* noms */
     CK(!strcmp(pks_name(PKS_TESTED), "tested"), "pks_name");
     CK(!strcmp(pku_state_name(PKU_ATTACHED), "attached"), "pku_state");
+    CK(!strcmp(pkls_name(PKLS_FALLBACK), "fallback"), "pkls_name");
 
     printf("%d verifications, %d echecs\n", checks, fails);
     return fails ? 1 : 0;

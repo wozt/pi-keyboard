@@ -137,9 +137,7 @@ main { padding: 0 14px 20px; max-width: none; }
   box-shadow: 0 3px 10px rgba(0,0,0,.35); }
 .pb-node:hover { border-color: #4a6a9a; }
 .pb-agg { border-color: #5474b4; background: #172031; }
-.pb-agg.runtime { border-color: #4ecb8d; }
-.pb-agg .pb-runtime { color: #4ecb8d; font-size: 11px; }
-.pb-agg .pb-declarative { color: #e0a64e; font-size: 11px; }
+.pb-agg .pb-live { color: #4ecb8d; font-size: 11px; }
 .pb-title { font-size: 13px; font-weight: 600; color: #e8edf5; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .pb-sub { font-size: 11px; color: #7d8aa0; margin: 3px 0 6px; font-family: ui-monospace, monospace; }
 .pb-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; position: relative; min-height: 20px; }
@@ -153,12 +151,30 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-port.in { left: -18px; }
 .pb-port.hot { border-color: #fff; background: #6ea8fe; box-shadow: 0 0 6px #6ea8fe; }
 .pb-port.raw { border-color: #e0a64e; }
-.pb-cable { fill: none; stroke-width: 3; opacity: .85; cursor: pointer; }
-.pb-cable:hover { stroke-width: 5; }
-.pb-cable.live { stroke-width: 3.5; filter: drop-shadow(0 0 4px currentColor); }
-.pb-cable.backup { stroke-dasharray: 8 5; opacity: .55; }
+/* câbles sobres : couleur par transport, aucun glow permanent —
+ * la surbrillance est réservée au survol et à la sélection */
+.pb-cable { fill: none; stroke-width: 3; opacity: .8; cursor: pointer; }
+.pb-cable:hover { stroke-width: 5; opacity: 1; }
+.pb-cable.sel { stroke-width: 5; opacity: 1;
+  filter: drop-shadow(0 0 5px rgba(255,255,255,.55)); }
+.pb-cable.input { opacity: .55; stroke-width: 2.5; }
+.pb-cable.input:hover, .pb-cable.input.sel { opacity: 1; }
+.pb-cable.wild { stroke-dasharray: 2 4; }
+.pb-cable.live { opacity: .95; }         /* route effective, sobre */
+.pb-cable.idle { opacity: .35; }         /* configurée, non empruntée */
+.pb-cable.down { opacity: .3; stroke-dasharray: 6 4; } /* inexécutable */
+.pb-cable.backup { stroke-dasharray: 8 5; }
 .pb-cable.pending { stroke-dasharray: 4 4; opacity: .7; }
-.pb-cable.dragging { stroke-dasharray: 6 4; }
+.pb-cable.dragging { stroke-dasharray: 6 4; pointer-events: none; }
+.pb-rubber { fill: rgba(110,168,254,.12); stroke: #6ea8fe;
+  stroke-width: 1.5; stroke-dasharray: 5 4; }
+.pb-chip { display: inline-flex; align-items: center; gap: 4px; margin: 2px 3px 2px 0;
+  padding: 2px 4px 2px 9px; border: 1px solid #3a4458; border-radius: 12px;
+  font-size: 12px; color: #d6dbe4; }
+.pb-chip button { background: none; border: none; color: #e06c6c; font-size: 14px;
+  cursor: pointer; padding: 0 4px; }
+.pb-card { border: 1px solid #2c3446; border-radius: 8px; padding: 8px 10px;
+  margin-bottom: 10px; }
 .pb-live { color: #4ecb8d; }
 #pb-inspector { width: 270px; flex: none; background: #141923; border-left: 1px solid #262c3a;
   padding: 14px; overflow-y: auto; font-size: 13px; }

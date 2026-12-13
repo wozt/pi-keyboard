@@ -507,21 +507,9 @@ static void route_api(request_t *r) {
     }
 
     if (is_post && !strcmp(path, "/api/mode")) {
-        char mode[16] = {0};
-        json_get_string(r->body, "mode", mode, sizeof(mode));
-        if (strcmp(mode, "wired") && strcmp(mode, "wireless") && strcmp(mode, "both")) {
-            send_json(r->fd, 400, "{\"error\":\"bad mode\"}");
-            return;
-        }
-        char cmd[64], reply[1024];
-        snprintf(cmd, sizeof(cmd), "SETMODE %s", mode);
-        daemon_cmd(cmd, reply, sizeof(reply));
-        char resp[1100];
-        char esc[600];
-        size_t el = json_escape(esc, sizeof(esc), reply, strlen(reply));
-        (void)el;
-        snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc);
-        send_json(r->fd, 200, resp);
+        /* les modes filaire/sans-fil/simultané sont supprimés — le routage
+         * est piloté par les liaisons du patchbay */
+        send_json(r->fd, 410, "{\"error\":\"modes supprimes — utilisez le patchbay\"}");
         return;
     }
 
@@ -529,8 +517,11 @@ static void route_api(request_t *r) {
         /* iterate flat object keys we accept */
         static const char *allowed[] = {
             "udp_enabled", "udp_target", "match", "baud",
-            "shortcut_wired", "shortcut_wireless", "shortcut_both", "shortcut_cycle",
-            "shortcut_btpair", "shortcuts_enabled", NULL
+            "shortcut_wired", "shortcut_wireless", "shortcut_both",
+            "shortcut_pc1", "shortcut_pc2", "shortcut_pc3", "shortcut_pc4",
+            "shortcut_pc5", "shortcut_pc6", "shortcut_pc7", "shortcut_pc8",
+            "shortcut_pc9",
+            "shortcut_cycle", "shortcut_btpair", "shortcuts_enabled", NULL
         };
         char out[4096];
         size_t n = 0;
@@ -614,16 +605,18 @@ static void route_api(request_t *r) {
         json_get_string(r->body, "fn", fn, sizeof(fn)); json_get_string(r->body, "transport", tr, sizeof(tr));
         json_get_string(r->body, "pc", pc, sizeof(pc)); json_get_string(r->body, "target", target, sizeof(target));
         json_get_string(r->body, "backup", backup, sizeof(backup));
-        bool input = !strcmp(op, "input-add"), output = !strcmp(op, "output-add"), del = !strcmp(op, "output-del");
-        bool clean = (input || output || del) && agg[0];
+        bool input = !strcmp(op, "input-add"), indel = !strcmp(op, "input-del"),
+             output = !strcmp(op, "output-add"), del = !strcmp(op, "output-del");
+        bool clean = (input || indel || output || del) && agg[0];
         const char *fields[] = { agg, fn, tr, pc, target };
         for (int i = 0; i < 5 && clean; i++) for (const char *c = fields[i]; *c; c++)
             if ((unsigned char)*c < 32 || *c == '|' || *c == '"') clean = false;
-        if (!clean || (input && !fn[0]) || ((output || del) && (!tr[0] || !pc[0]))) {
+        if (!clean || ((input || indel) && !fn[0]) || ((output || del) && (!tr[0] || !pc[0]))) {
             send_json(r->fd, 400, "{\"error\":\"rejected\"}"); return;
         }
         char cmd[420], reply[512];
         if (input) snprintf(cmd, sizeof(cmd), "AGGINPUTADD %s|%s", agg, fn);
+        else if (indel) snprintf(cmd, sizeof(cmd), "AGGINPUTDEL %s|%s", agg, fn);
         else if (output) snprintf(cmd, sizeof(cmd), "AGGOUTADD %s|%s|%s|%s|%d", agg, tr, pc, target, atoi(backup));
         else snprintf(cmd, sizeof(cmd), "AGGOUTDEL %s|%s|%s", agg, tr, pc);
         if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) snprintf(reply, sizeof(reply), "daemon offline");
@@ -708,9 +701,7 @@ static void route_api(request_t *r) {
         /* passthrough contrôlé des commandes du moteur multi-PC —
          * whitelist explicite, rien d'autre ne passe */
         static const char *const allowed[] = {
-            "PCADD ", "PCDEL ", "PCRENAME ", "PCACTIVE ", "ROUTEMODE ",
-            "PCUDPADD ", "PCUSB ", "PCBROADCAST ", "PCSUBPRIO ", "PCENABLE ",
-            "BTPAIR", "PCBTADD ",
+            "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
             NULL
         };
         char cmd[200] = {0};

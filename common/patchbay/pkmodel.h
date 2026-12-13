@@ -53,6 +53,10 @@ struct pkagg {
     uint8_t runtime;           /* 1 = appliqué par le routeur actuel */
 };
 
+/* fn == PKM_FN_WILDCARD : toutes les fonctions dont le type est accepté
+ * par le profil de l'agrégateur (expansion au moment de la projection). */
+#define PKM_FN_WILDCARD (-2)
+
 struct pkagg_input {
     uint8_t active;
     int     agg;
@@ -114,6 +118,17 @@ struct pklink {
     char    target[PKM_ADDR_LEN]; /* udp host:port, bt addr, usbip vudc… */
     uint8_t proven;               /* retour de santé observé */
     uint8_t runtime;              /* 1 = appliqué par le routeur actuel */
+    uint8_t pstatus;              /* enum pklink_status — décision projetée */
+};
+
+/* état projeté d'une liaison : la projection graphe→moteur distingue le
+ * chemin effectivement emprunté (active/fallback) du chemin configuré en
+ * attente (standby) ou inexécutable faute de backend (unavailable). */
+enum pklink_status {
+    PKLS_STANDBY = 0,
+    PKLS_ACTIVE,
+    PKLS_FALLBACK,
+    PKLS_UNAVAILABLE
 };
 
 struct pkmodel {
@@ -186,5 +201,34 @@ int pkm_agg_link_add(struct pkmodel *m, int agg_idx, int transport, int pc_idx,
 const char *pkl_rc_name(int rc);
 const char *pku_state_name(int state);
 const char *pkagg_profile_name(int profile);
+const char *pkls_name(int status);
+
+/* 1 si la fonction fn_idx entre dans l'agrégateur (entrée explicite ou
+ * wildcard compatible avec le profil). */
+int pkm_agg_has_fn(const struct pkmodel *m, int agg_idx, int fn_idx);
+
+/* masque des types de fonctions que l'agrégateur reçoit réellement
+ * (bit 1<<kind ; le wildcard est résolu sur le profil ET l'inventaire). */
+uint32_t pkm_agg_kinds(const struct pkmodel *m, int agg_idx);
+
+/* projection graphe → routes effectives. env décrit la réalité physique
+ * observée par le daemon ; chaque liaison agrégateur reçoit un pstatus :
+ * - ACTIVE   : chemin primaire utilisable, les rapports passent
+ * - FALLBACK : primaire indisponible, ce lien de repli émet à sa place
+ * - STANDBY  : configuré, en attente (primaire sain ou pas de repli)
+ * - UNAVAILABLE : transport inexécutable (backend absent, cible vide,
+ *   usb branché ailleurs) — aucun repli ne le remplace
+ * Les liaisons périphérique→usbip réel suivent la même règle (usbip_real
+ * disponible ou non). */
+struct pkm_env {
+    int  usb_owner_pc;       /* index pc propriétaire du lien usb, -1 aucun */
+    uint8_t usb_healthy;     /* le pico répond / uart sain */
+    uint8_t udp_enabled;     /* sortie udp autorisée administrativement */
+    uint8_t bt_connected;    /* hôte bluetooth effectivement connecté */
+    uint8_t usbip_virt_ready;/* backend hidg/usbip-vudc opérationnel */
+    uint8_t usbip_real_ready;/* usbipd -D + module host chargés */
+};
+
+void pkm_project(struct pkmodel *m, const struct pkm_env *env);
 
 #endif

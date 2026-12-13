@@ -1,32 +1,457 @@
-/* Patchbay: matériel → agrégateur → transport → PC. */
-const PB={data:null,pos:{},zoom:1,pan:[0,0],pending:null,dragCable:null,selNode:null,selLink:null};
-const PB_COLORS={'usb-pico':'#4ecb8d','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c'};
-const PKFN_LABEL={keyboard:'clavier',mouse:'souris',consumer:'multimédia',gamepad:'manette',joystick:'joystick',wheel:'volant',tablet:'tablette'};
-const TR_LABEL={'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtuel','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP réel'};
-const DEV_ICON={hid:'⌨',composite:'⌨',hub:'⎇',storage:'▣',video:'◉',audio:'♪',printer:'⎙',serial:'⇋',net:'⇄',proprietary:'⚙',other:'?'};
+/* Patchbay : matériel → agrégateur → transport → PC.
+ * Le graphe est la source de vérité : chaque câble affiché correspond à
+ * une liaison persistée, et sa suppression modifie le routage réel. */
+const PB = {
+  data: null, pos: {}, zoom: 1, pan: [0, 0],
+  pending: null,            /* création en 2 gestes : {agg, transport} */
+  dragCable: null,          /* tirage d'un nouveau câble */
+  selNode: null,            /* noeud inspecté */
+  selCables: new Set(),     /* ids de câbles sélectionnés */
+  portNode: {}, portOff: {},/* port -> noeud + offset local (coords graphe) */
+  cables: [],               /* chemins svg {id,segs:[{el,from,to}]} */
+  raf: 0, space: false,
+};
+const PB_COLORS = {'usb-pico':'#4ecb8d','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c'};
+const PKFN_LABEL = {keyboard:'clavier',mouse:'souris',consumer:'multimédia',gamepad:'manette',joystick:'joystick',wheel:'volant',tablet:'tablette'};
+const TR_LABEL = {'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtuel','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP réel'};
+const DEV_ICON = {hid:'⌨',composite:'⌨',hub:'⎇',storage:'▣',video:'◉',audio:'♪',printer:'⎙',serial:'⇋',net:'⇄',proprietary:'⚙',other:'?'};
+const LSTATUS = {active:['active','actif'],fallback:['active','repli'],standby:['idle','en attente'],unavailable:['down','indisponible']};
+
 function esc(s){const e=document.createElement('i');e.textContent=s||'';return e.innerHTML}
-function pbLoad(){try{PB.pos=JSON.parse(localStorage.getItem('pk-graph-pos')||'{}');PB.zoom=+localStorage.getItem('pk-graph-zoom')||1;PB.pan=JSON.parse(localStorage.getItem('pk-graph-pan')||'[0,0]')}catch(_){}}
+function pbLoad(){try{PB.pos=JSON.parse(localStorage.getItem('pk-graph-pos')||'{}');PB.zoom=+localStorage.getItem('pk-graph-zoom')||1;PB.pan=JSON.parse(localStorage.getItem('pk-graph-pan')||'[0,0]')}catch(_){ }}
 function pbSave(){localStorage.setItem('pk-graph-pos',JSON.stringify(PB.pos));localStorage.setItem('pk-graph-zoom',PB.zoom);localStorage.setItem('pk-graph-pan',JSON.stringify(PB.pan))}
 function pbVPT(){const e=document.getElementById('pb-view');if(e)e.style.transform=`translate(${PB.pan[0]}px,${PB.pan[1]}px) scale(${PB.zoom})`}
 function pbToGraph(e){const r=document.getElementById('pb-canvas').getBoundingClientRect();return[(e.clientX-r.left-PB.pan[0])/PB.zoom,(e.clientY-r.top-PB.pan[1])/PB.zoom]}
 function pbNodePos(id,x,y){if(!PB.pos[id])PB.pos[id]=[x,y];return PB.pos[id]}
-function pbFunction(id){for(const d of(PB.data?.devices||[])){const f=(d.fns||[]).find(x=>x.id===id);if(f)return {...f,device:d}}return null}
+function pbFunction(id){for(const d of(PB.data?.devices||[])){const f=(d.fns||[]).find(x=>x.id===id);if(f)return{...f,device:d}}return null}
 
-function pbRender(){const d=PB.data,layer=document.getElementById('pb-node-layer'),svg=document.getElementById('pb-svg');if(!d||!layer)return;layer.innerHTML='';svg.innerHTML='';if(d._daemon==='offline'||d.error){document.getElementById('pb-inspector').innerHTML='<h3>daemon hors ligne</h3><p class="hint">Le graphe sera disponible lorsque pkdaemon répondra.</p>';return}const ports={};const mk=(id,x,y,w,cls,html)=>{const e=document.createElement('div');e.className='pb-node '+cls;e.style.cssText=`left:${x}px;top:${y}px;width:${w}px`;e.dataset.nid=id;e.innerHTML=html;layer.appendChild(e);e.querySelectorAll('.pb-port').forEach(p=>p.addEventListener('pointerdown',ev=>pbPortDown(ev,p)));e.addEventListener('pointerdown',ev=>{if(ev.target.closest('.pb-port'))return;PB.selNode=id;PB.selLink=null;pbShowInspector();pbNodeDrag(ev,e)})};
-let y=24;(d.devices||[]).forEach(dev=>{const[x,ny]=pbNodePos('dev:'+dev.id,24,y);const fns=(dev.fns||[]).map(f=>`<div class="pb-row"><span class="pb-fn">${PKFN_LABEL[f.kind]||f.kind}</span><span class="pb-port out" data-port="fn:${f.id}"></span></div>`).join('');const raw=dev.cls==='hub'?'':`<div class="pb-row"><span class="pb-fn">usb brut</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;mk('dev:'+dev.id,x,ny,205,'pb-dev',`<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(dev.id)} · ${dev.cls}</div>${fns}${raw}`);y=ny+70+24*((dev.fns||[]).length+(dev.cls==='hub'?0:1))});
-y=24;(d.aggregators||[]).forEach(a=>{const[x,ny]=pbNodePos('agg:'+a.id,330,y);const names=(a.inputs||[]).map(id=>{const f=pbFunction(id);return f?PKFN_LABEL[f.kind]||f.kind:id}).join(', ')||'aucune entrée';mk('agg:'+a.id,x,ny,215,'pb-agg '+(a.runtime?'runtime':''),`<div class="pb-title">▦ ${esc(a.name)}</div><div class="pb-sub">${a.profile}</div><div class="pb-row"><span class="pb-port in" data-port="agin:${a.id}"></span><span class="pb-fn">entrées : ${esc(names)}</span></div><div class="pb-row right"><span class="pb-fn">sortie HID logique</span><span class="pb-port out" data-port="aggout:${a.id}"></span></div><div class="${a.runtime?'pb-runtime':'pb-declarative'}">${a.runtime?'appliqué par le routeur':'déclaratif — moteur à venir'}</div>`);y=ny+128});
-y=40;(d.transports||[]).forEach(t=>{const[x,ny]=pbNodePos('tr:'+t.id,640,y);mk('tr:'+t.id,x,ny,175,'pb-tr',`<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.id]};padding-left:7px">${TR_LABEL[t.id]||t.id}</div><div class="pb-sub">${t.available?'disponible':'indisponible'}</div><div class="pb-row"><span class="pb-port in" data-port="tin:${t.id}"></span><span class="pb-fn">entrée</span><span class="pb-port out" data-port="tout:${t.id}"></span></div>`);y=ny+110});
-y=24;(d.pcs||[]).forEach(pc=>{const[x,ny]=pbNodePos('pc:'+pc.id,930,y);mk('pc:'+pc.id,x,ny,205,'pb-pc',`<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${pc.addr?' · '+esc(pc.addr):''}${pc.os?' · '+esc(pc.os):''}</div><div class="pb-row"><span class="pb-port in" data-port="pcin:${pc.id}"></span><span class="pb-fn">entrée</span></div>`);y=ny+92});
-const cr=document.getElementById('pb-canvas').getBoundingClientRect();document.querySelectorAll('.pb-port').forEach(p=>{const r=p.getBoundingClientRect();ports[p.dataset.port]=[(r.left+r.width/2-cr.left-PB.pan[0])/PB.zoom,(r.top+r.height/2-cr.top-PB.pan[1])/PB.zoom]});const cable=(a,b,color,cls='')=>{if(!a||!b)return;const p=document.createElementNS('http://www.w3.org/2000/svg','path');p.setAttribute('d',`M ${a[0]} ${a[1]} C ${a[0]+65} ${a[1]}, ${b[0]-65} ${b[1]}, ${b[0]} ${b[1]}`);p.setAttribute('class','pb-cable '+cls);p.setAttribute('stroke',color);svg.appendChild(p);return p};(d.aggregators||[]).forEach(a=>(a.inputs||[]).forEach(fn=>cable(ports['fn:'+fn],ports['agin:'+a.id],'#6ea8fe','live')));(d.links||[]).forEach(l=>{const a=ports['aggout:'+l.src]||ports['fn:'+l.src]||ports['dev:'+l.src],ti=ports['tin:'+l.transport],to=ports['tout:'+l.transport],pc=ports['pcin:'+l.pc];if(!a||!ti||!to||!pc)return;const cls=(l.runtime?'live ':'')+(l.backup?'backup':'');const p=cable(a,ti,PB_COLORS[l.transport],cls);cable(to,pc,PB_COLORS[l.transport],cls);if(p)p.addEventListener('pointerdown',ev=>{ev.stopPropagation();PB.selLink=l;PB.selNode=null;pbShowInspector()})});if(PB.pending)cable(ports['aggout:'+PB.pending.agg],ports['tin:'+PB.pending.transport],PB_COLORS[PB.pending.transport],'pending');if(PB.dragCable)cable(PB.dragCable.from,PB.dragCable.to,'#d6dbe4','dragging');pbVPT()}
-function pbNodeDrag(ev,e){ev.preventDefault();const id=e.dataset.nid,s=pbToGraph(ev),o=PB.pos[id].slice(),move=x=>{const g=pbToGraph(x);PB.pos[id]=[o[0]+g[0]-s[0],o[1]+g[1]-s[1]];e.style.left=PB.pos[id][0]+'px';e.style.top=PB.pos[id][1]+'px'},up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);pbSave();pbRender()};addEventListener('pointermove',move);addEventListener('pointerup',up)}
+/* ---------- géométrie : ports + câbles en coordonnées graphe ---------- */
+
+function pbPathD(a,b){return`M ${a[0]} ${a[1]} C ${a[0]+65} ${a[1]}, ${b[0]-65} ${b[1]}, ${b[0]} ${b[1]}`}
+function pbPortPos(key){const n=PB.portNode[key],o=PB.portOff[key];if(!n||!o)return null;const p=PB.pos[n];return p?[p[0]+o[0],p[1]+o[1]]:null}
+function pbMeasurePorts(){
+  PB.portNode={};PB.portOff={};
+  document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
+    const node=p.closest('.pb-node');if(!node)return;
+    PB.portNode[p.dataset.port]=node.dataset.nid;
+    /* offsetLeft/offsetTop = coordonnées layout (non zoomées) relatives au noeud */
+    PB.portOff[p.dataset.port]=[p.offsetLeft+p.offsetWidth/2,p.offsetTop+p.offsetHeight/2];
+  });
+}
+function pbScheduleCables(){if(!PB.raf)PB.raf=requestAnimationFrame(()=>{PB.raf=0;pbUpdateCables()})}
+function pbUpdateCables(){
+  for(const c of PB.cables)
+    for(const s of c.segs){
+      const a=pbPortPos(s.from),b=pbPortPos(s.to);
+      s.el.setAttribute('d',(a&&b)?pbPathD(a,b):'');
+    }
+  for(const t of PB.tempCables||[]){
+    const a=typeof t.from==='string'?pbPortPos(t.from):t.from;
+    const b=typeof t.to==='string'?pbPortPos(t.to):t.to;
+    if(a&&b)t.el.setAttribute('d',pbPathD(a,b));else t.el.setAttribute('d','');
+  }
+  const r=PB.rubber;
+  if(r)r.el.setAttribute('d',`M ${r.x0} ${r.y0} h ${r.x1-r.x0} v ${r.y1-r.y0} h ${r.x0-r.x1} Z`);
+}
+
+/* ---------- rendu ---------- */
+
+function pbCableStatus(link){
+  const st=LSTATUS[link.status||'standby']||LSTATUS.standby;
+  return{cls:st[0]+(link.backup?' backup':''),label:st[1]+(link.backup?' (repli)':'')};
+}
+
+function pbRender(){
+  const d=PB.data,layer=document.getElementById('pb-node-layer'),svg=document.getElementById('pb-svg');
+  if(!d||!layer)return;
+  layer.innerHTML='';svg.innerHTML='';PB.cables=[];PB.tempCables=[];
+  if(d._daemon==='offline'||d.error){
+    document.getElementById('pb-inspector').innerHTML='<h3>daemon hors ligne</h3><p class="hint">Le graphe sera disponible lorsque pkdaemon répondra.</p>';return;
+  }
+  const mk=(id,x,y,w,cls,html)=>{
+    const e=document.createElement('div');
+    e.className='pb-node '+cls;
+    e.style.cssText=`left:${x}px;top:${y}px;width:${w}px`;
+    e.dataset.nid=id;e.innerHTML=html;layer.appendChild(e);
+    e.querySelectorAll('.pb-port').forEach(p=>p.addEventListener('pointerdown',ev=>pbPortDown(ev,p)));
+    e.addEventListener('pointerdown',ev=>{if(ev.target.closest('.pb-port'))return;pbNodeDown(ev,e)});
+  };
+  let y=24;
+  (d.devices||[]).forEach(dev=>{
+    const[x,ny]=pbNodePos('dev:'+dev.id,24,y);
+    const fns=(dev.fns||[]).map(f=>`<div class="pb-row"><span class="pb-fn">${PKFN_LABEL[f.kind]||f.kind}</span><span class="pb-port out" data-port="fn:${f.id}"></span></div>`).join('');
+    const raw=dev.cls==='hub'?'':`<div class="pb-row"><span class="pb-fn">usb brut</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
+    mk('dev:'+dev.id,x,ny,205,'pb-dev',
+      `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(dev.id)} · ${dev.cls}</div>${fns}${raw}`);
+    y=ny+70+24*((dev.fns||[]).length+(dev.cls==='hub'?0:1));
+  });
+  y=24;
+  (d.aggregators||[]).forEach(a=>{
+    const[x,ny]=pbNodePos('agg:'+a.id,330,y);
+    const names=(a.inputs||[]).map(id=>id==='*'?'tout':((pbFunction(id)||{}).kind?(PKFN_LABEL[pbFunction(id).kind]):id)).join(', ')||'aucune entrée';
+    mk('agg:'+a.id,x,ny,215,'pb-agg',
+      `<div class="pb-title">▦ ${esc(a.name)}</div><div class="pb-sub">${a.profile}</div>`+
+      `<div class="pb-row"><span class="pb-port in" data-port="agin:${a.id}"></span><span class="pb-fn">entrées : ${esc(names)}</span></div>`+
+      `<div class="pb-row right"><span class="pb-fn">sortie HID logique</span><span class="pb-port out" data-port="aggout:${a.id}"></span></div>`+
+      `<div class="pb-live">moteur</div>`);
+    y=ny+128;
+  });
+  y=40;
+  (d.transports||[]).forEach(t=>{
+    const[x,ny]=pbNodePos('tr:'+t.id,640,y);
+    mk('tr:'+t.id,x,ny,175,'pb-tr',
+      `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.id]};padding-left:7px">${TR_LABEL[t.id]||t.id}</div>`+
+      `<div class="pb-sub">${t.available?'disponible':'indisponible'}</div>`+
+      `<div class="pb-row"><span class="pb-port in" data-port="tin:${t.id}"></span><span class="pb-fn">entrée</span><span class="pb-port out" data-port="tout:${t.id}"></span></div>`);
+    y=ny+110;
+  });
+  y=24;
+  (d.pcs||[]).forEach(pc=>{
+    const[x,ny]=pbNodePos('pc:'+pc.id,930,y);
+    mk('pc:'+pc.id,x,ny,205,'pb-pc',
+      `<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${pc.addr?' · '+esc(pc.addr):''}${pc.os?' · '+esc(pc.os):''}</div>`+
+      `<div class="pb-row"><span class="pb-port in" data-port="pcin:${pc.id}"></span><span class="pb-fn">entrée</span></div>`);
+    y=ny+92;
+  });
+  pbMeasurePorts();
+
+  const mkPath=(color,cls,cid)=>{
+    const p=document.createElementNS('http://www.w3.org/2000/svg','path');
+    p.setAttribute('class','pb-cable '+cls);
+    p.setAttribute('stroke',color);
+    if(cid){p.dataset.cable=cid;p.addEventListener('pointerdown',ev=>pbCableDown(ev,cid));}
+    svg.appendChild(p);return p;
+  };
+  (d.aggregators||[]).forEach(a=>{
+    const ins=a.inputs||[];
+    for(const inp of ins){
+      if(inp==='*'){
+        /* wildcard : un câble par fonction capturée, suppression ciblée
+         * matérialise le reste côté daemon */
+        for(const dev of(d.devices||[]))for(const f of(dev.fns||[])){
+          const cid=`in:${a.id}:*:${f.id}`;
+          const el=mkPath('#7f95b8','input wild'+(PB.selCables.has(cid)?' sel':''),cid);
+          PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:f.id,wild:true,
+                          segs:[{el,from:'fn:'+f.id,to:'agin:'+a.id}]});
+        }
+      }else{
+        const cid=`in:${a.id}:${inp}`;
+        const el=mkPath('#7f95b8','input'+(PB.selCables.has(cid)?' sel':''),cid);
+        PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:inp,wild:false,
+                        segs:[{el,from:'fn:'+inp,to:'agin:'+a.id}]});
+      }
+    }
+  });
+  (d.links||[]).forEach(l=>{
+    const st=pbCableStatus(l);
+    const selCls=PB.selCables.has(l.id)?' sel':'';
+    const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
+    const segs=[];
+    const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls,l.id);
+    segs.push({el:e1,from,to:'tin:'+l.transport});
+    const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls,l.id);
+    segs.push({el:e2,from:'tout:'+l.transport,to:'pcin:'+l.pc});
+    PB.cables.push({id:l.id,kind:'output',agg:l.src,transport:l.transport,pc:l.pc,
+                    status:l.status,backup:l.backup,target:l.target,segs});
+  });
+  /* câble temporaire : en cours de tirage ou première moitié du pending */
+  if(PB.pending){
+    const el=mkPath(PB_COLORS[PB.pending.transport]||'#888','pending','');
+    PB.tempCables.push({el,from:'aggout:'+PB.pending.agg,to:'tin:'+PB.pending.transport});
+  }
+  if(PB.dragCable){
+    const el=mkPath('#d6dbe4','dragging','');
+    PB.tempCables.push({el,from:PB.dragCable.fromKey,to:PB.dragCable.to});
+  }
+  pbVPT();pbUpdateCables();
+  /* ne pas écraser un formulaire en cours de saisie dans l'inspecteur */
+  const insp=document.getElementById('pb-inspector');
+  if(!insp||!insp.contains(document.activeElement))pbShowInspector();
+}
+
+/* ---------- interactions noeuds ---------- */
+
+function pbNodeDown(ev,e){
+  if(ev.button!==0)return;
+  const id=e.dataset.nid,s=pbToGraph(ev),o=PB.pos[id].slice();
+  let moved=false;
+  const move=x=>{
+    const g=pbToGraph(x);
+    if(!moved&&Math.abs(g[0]-s[0])+Math.abs(g[1]-s[1])<4/PB.zoom)return;
+    moved=true;
+    PB.pos[id]=[o[0]+g[0]-s[0],o[1]+g[1]-s[1]];
+    e.style.left=PB.pos[id][0]+'px';e.style.top=PB.pos[id][1]+'px';
+    pbScheduleCables();           /* câbles synchronisés à chaque frame */
+  };
+  const up=x=>{
+    removeEventListener('pointermove',move);removeEventListener('pointerup',up);
+    if(!moved){                   /* clic sans déplacement → sélection */
+      PB.selNode=id;if(!x.ctrlKey)PB.selCables.clear();
+      pbShowInspector();
+    }else{pbSave();pbUpdateCables();}
+  };
+  addEventListener('pointermove',move);addEventListener('pointerup',up);
+}
+
+/* ---------- sélection de câbles ---------- */
+
+function pbCableDown(ev,cid){
+  ev.stopPropagation();
+  if(ev.button!==0)return;
+  if(ev.ctrlKey||ev.metaKey){
+    if(PB.selCables.has(cid))PB.selCables.delete(cid);else PB.selCables.add(cid);
+  }else{
+    if(!PB.selCables.has(cid)||PB.selCables.size>1){PB.selCables.clear();PB.selCables.add(cid);}
+  }
+  PB.selNode=null;pbApplyCableSelection();pbShowInspector();
+}
+function pbApplyCableSelection(){
+  document.querySelectorAll('#pb-svg .pb-cable').forEach(el=>{
+    const on=el.dataset.cable&&PB.selCables.has(el.dataset.cable);
+    el.classList.toggle('sel',!!on);
+  });
+}
+function pbCableById(cid){return PB.cables.find(c=>c.id===cid)}
+
+/* supprime les câbles sélectionnés : appel backend → route réelle
+ * désactivée → états HID relâchés → config persistée → graphe rafraîchi */
+async function pbDeleteSelected(){
+  const ids=[...PB.selCables];if(!ids.length)return;
+  const live=ids.map(pbCableById).some(c=>c&&(c.status==='active'||c.status==='fallback'));
+  if(live&&!confirm(`${ids.length>1?'Ces liaisons':'Cette liaison'} véhicule${ids.length>1?'nt':''} le flux clavier/souris actuel. Interrompre ?`))return;
+  let ok=0,fail=0;
+  for(const cid of ids){
+    const c=pbCableById(cid);if(!c)continue;
+    const r=c.kind==='input'
+      ?await api('/api/aggregation-link',{json:{op:'input-del',agg:c.agg,fn:c.fnKey}})
+      :await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc}});
+    ((r?.reply||'').startsWith('OK')?ok++:fail++);
+  }
+  PB.selCables.clear();
+  pbToast(fail?`${ok} supprimée(s), ${fail} refusée(s)`:(ids.length>1?`${ok} liaisons supprimées`:'liaison supprimée'));
+  pbRefresh();
+}
+
+/* ---------- rectangle de sélection + panoramique ---------- */
+
+function pbCanvasDown(e){
+  if(e.target.closest('.pb-node')||e.target.closest('.pb-cable')||e.target.closest('.pb-port'))return;
+  const pan=e.button===1||e.shiftKey||PB.space;
+  if(pan){
+    const o=PB.pan.slice(),s=[e.clientX,e.clientY];
+    const move=x=>{PB.pan=[o[0]+x.clientX-s[0],o[1]+x.clientY-s[1]];pbVPT()};
+    const up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);pbSave()};
+    addEventListener('pointermove',move);addEventListener('pointerup',up);return;
+  }
+  if(e.button!==0)return;
+  /* rubber-band : rectangle en coordonnées graphe */
+  const g0=pbToGraph(e),svg=document.getElementById('pb-svg');
+  const el=document.createElementNS('http://www.w3.org/2000/svg','path');
+  el.setAttribute('class','pb-rubber');svg.appendChild(el);
+  PB.rubber={x0:g0[0],y0:g0[1],x1:g0[0],y1:g0[1],el,additive:e.ctrlKey||e.metaKey};
+  const move=x=>{const g=pbToGraph(x);PB.rubber.x1=g[0];PB.rubber.y1=g[1];pbScheduleCables()};
+  const up=()=>{
+    removeEventListener('pointermove',move);removeEventListener('pointerup',up);
+    const r=PB.rubber;el.remove();PB.rubber=null;
+    const rx0=Math.min(r.x0,r.x1),rx1=Math.max(r.x0,r.x1),ry0=Math.min(r.y0,r.y1),ry1=Math.max(r.y0,r.y1);
+    const tiny=(rx1-rx0)<3&&(ry1-ry0)<3;
+    if(!r.additive)PB.selCables.clear();
+    if(!tiny){
+      for(const c of PB.cables){
+        let hit=false;
+        for(const s of c.segs){
+          const a=pbPortPos(s.from),b=pbPortPos(s.to);if(!a||!b)continue;
+          for(const t of[0,.25,.5,.75,1]){
+            const px=a[0]+(b[0]-a[0])*t,py=a[1]+(b[1]-a[1])*t;
+            if(px>=rx0&&px<=rx1&&py>=ry0&&py<=ry1){hit=true;break}
+          }
+          if(hit)break;
+        }
+        if(hit)PB.selCables.add(c.id);
+      }
+    }
+    PB.selNode=null;pbApplyCableSelection();pbShowInspector();
+  };
+  addEventListener('pointermove',move);addEventListener('pointerup',up);
+}
+
+/* ---------- tirage de nouveaux câbles ---------- */
+
 function pbPort(p){const[kind,id]=p.dataset.port.split(':');return{kind,id}}
-function pbPortDown(ev,p){ev.preventDefault();ev.stopPropagation();const r=p.getBoundingClientRect(),c=document.getElementById('pb-canvas').getBoundingClientRect();PB.dragCable={src:pbPort(p),from:[(r.left+r.width/2-c.left-PB.pan[0])/PB.zoom,(r.top+r.height/2-c.top-PB.pan[1])/PB.zoom],to:pbToGraph(ev)};const move=e=>{PB.dragCable.to=pbToGraph(e);pbRender()},up=e=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);const t=document.elementFromPoint(e.clientX,e.clientY);pbDrop(PB.dragCable.src,t&&t.classList.contains('pb-port')?pbPort(t):null);PB.dragCable=null;pbRender()};addEventListener('pointermove',move);addEventListener('pointerup',up)}
-async function pbDrop(src,dst){if(!dst)return;if(src.kind==='fn'&&dst.kind==='agin'){const r=await api('/api/aggregation-link',{json:{op:'input-add',agg:dst.id,fn:src.id}});pbReply(r,'entrée ajoutée');pbRefresh();return}if(src.kind==='aggout'&&dst.kind==='tin'){if(dst.id==='usbip-real')return pbToast('USB/IP réel reçoit un périphérique physique, jamais un agrégateur.');PB.pending={agg:src.id,transport:dst.id};pbToast('Reliez maintenant la sortie du transport au PC.');return}if(src.kind==='tout'&&dst.kind==='pcin'&&PB.pending&&PB.pending.transport===src.id){const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:PB.pending.agg,transport:src.id,pc:dst.id,target:'',backup:'0'}});PB.pending=null;pbReply(r,'sortie enregistrée (déclarative)');pbRefresh();return}if(src.kind==='dev'&&dst.kind==='tin'){pbToast(dst.id==='usbip-real'?'Export USB/IP réel : validation disponible, exécution encore non intégrée.':'Un périphérique physique doit d’abord passer par un agrégateur HID.');return}pbToast('Ports incompatibles : matériel → agrégateur → transport → PC.')}
+function pbPortDown(ev,p){
+  ev.preventDefault();ev.stopPropagation();
+  PB.dragCable={src:pbPort(p),fromKey:p.dataset.port,to:pbToGraph(ev)};
+  const move=e=>{PB.dragCable.to=pbToGraph(e);pbScheduleCables()};
+  const up=e=>{
+    removeEventListener('pointermove',move);removeEventListener('pointerup',up);
+    const t=document.elementFromPoint(e.clientX,e.clientY);
+    pbDrop(PB.dragCable.src,t&&t.classList.contains('pb-port')?pbPort(t):null);
+    PB.dragCable=null;pbRender();
+  };
+  addEventListener('pointermove',move);addEventListener('pointerup',up);
+  pbScheduleCables();
+}
+async function pbDrop(src,dst){
+  if(!dst)return;
+  if(src.kind==='fn'&&dst.kind==='agin'){
+    const r=await api('/api/aggregation-link',{json:{op:'input-add',agg:dst.id,fn:src.id}});
+    pbReply(r,'entrée ajoutée');pbRefresh();return;
+  }
+  if(src.kind==='aggout'&&dst.kind==='tin'){
+    if(dst.id==='usbip-real')return pbToast('USB/IP réel reçoit un périphérique physique, jamais un agrégateur.');
+    PB.pending={agg:src.id,transport:dst.id};
+    pbToast('Reliez maintenant la sortie du transport au PC. Échap pour annuler.');
+    pbRender();return;
+  }
+  if(src.kind==='tout'&&dst.kind==='pcin'&&PB.pending&&PB.pending.transport===src.id){
+    /* cible par défaut : le pc déclaré (addr) ou la cible udp globale */
+    const pc=(PB.data.pcs||[]).find(p=>p.id===dst.id);
+    const target=src.id==='udp-zero'
+      ?(pc?.addr?pc.addr+':7210':(PB.cfg?.udp_target||''))
+      :'';
+    const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:PB.pending.agg,transport:src.id,pc:dst.id,target,backup:'0'}});
+    PB.pending=null;pbReply(r,'route activée');pbRefresh();return;
+  }
+  if(src.kind==='dev'&&dst.kind==='tin'){
+    pbToast(dst.id==='usbip-real'?'Export USB/IP réel : backend encore non intégré.':'Un périphérique physique doit d’abord passer par un agrégateur HID.');
+    return;
+  }
+  pbToast('Ports incompatibles : matériel → agrégateur → transport → PC.');
+}
 function pbReply(r,ok){const s=(r?.reply||'').trim();pbToast(s.startsWith('OK')?ok:'refusé : '+(s||'daemon hors ligne'))}
-function pbShowAddPc(){const e=document.getElementById('pb-inspector');e.innerHTML='<h3>Ajouter un PC</h3><p class="hint">Aucun transport ne sera activé automatiquement.</p><input id="pb-pc-name" placeholder="nom"><input id="pb-pc-addr" placeholder="IP ou DNS (facultatif)"><input id="pb-pc-os" placeholder="OS (facultatif)"><button class="action" id="pb-pc-save">Ajouter</button>';e.querySelector('#pb-pc-save').onclick=async()=>{const r=await api('/api/pc',{json:{name:e.querySelector('#pb-pc-name').value.trim(),addr:e.querySelector('#pb-pc-addr').value.trim(),os:e.querySelector('#pb-pc-os').value.trim()}});pbReply(r,'PC ajouté');pbRefresh()}}
-function pbSlug(s){return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,45)||'agregateur'}
-function pbShowAddAgg(){const e=document.getElementById('pb-inspector');e.innerHTML='<h3>Ajouter un agrégateur HID</h3><p class="hint">Il est sauvegardé, mais n’injecte pas encore de rapports dans le moteur de production.</p><input id="pb-agg-name" placeholder="nom, ex. Bureau"><select id="pb-agg-profile"><option value="hid-composite">HID composite (clavier, souris, multimédia)</option><option value="keyboard">clavier + multimédia</option><option value="mouse">souris</option></select><button class="action" id="pb-agg-save">Ajouter</button>';e.querySelector('#pb-agg-save').onclick=async()=>{const name=e.querySelector('#pb-agg-name').value.trim();if(!name)return;const r=await api('/api/aggregator',{json:{op:'add',id:pbSlug(name),name,profile:e.querySelector('#pb-agg-profile').value}});pbReply(r,'agrégateur ajouté');pbRefresh()}}
-function pbShowInspector(){const e=document.getElementById('pb-inspector'),d=PB.data;if(!d)return;if(PB.selLink){const l=PB.selLink,a=(d.aggregators||[]).find(x=>x.id===l.src);e.innerHTML=`<h3>liaison</h3><div class="kv"><span class="k">source</span><span class="v">${esc(l.src)}</span></div><div class="kv"><span class="k">transport</span><span class="v">${TR_LABEL[l.transport]}</span></div><div class="kv"><span class="k">PC</span><span class="v">${esc(l.pc)}</span></div><p class="hint">${l.runtime?'Flux actuellement exécuté par le routeur historique.':'Topologie sauvegardée, pas encore appliquée au moteur HID.'}</p>${a&&!a.runtime?'<button class="action danger" id="pb-del-link">Supprimer</button>':''}`;const b=e.querySelector('#pb-del-link');if(b)b.onclick=async()=>{const r=await api('/api/aggregation-link',{json:{op:'output-del',agg:l.src,transport:l.transport,pc:l.pc}});pbReply(r,'liaison supprimée');PB.selLink=null;pbRefresh()};return}if(PB.selNode){const[kind,id]=PB.selNode.split(':');if(kind==='dev'){const x=d.devices.find(v=>v.id===id);e.innerHTML=`<h3>périphérique physique</h3><div class="kv"><span class="k">nom</span><span class="v">${esc(x.name)}</span></div><div class="kv"><span class="k">identité stable</span><span class="v">${esc(x.id)}</span></div><p class="hint">Les ports reflètent seulement les fonctions HID observées. « USB brut » est réservé à USB/IP réel.</p>`;return}if(kind==='agg'){const a=(d.aggregators||[]).find(v=>v.id===id);e.innerHTML=`<h3>agrégateur HID</h3><div class="kv"><span class="k">nom</span><span class="v">${esc(a.name)}</span></div><div class="kv"><span class="k">profil</span><span class="v">${a.profile}</span></div><div class="kv"><span class="k">état</span><span class="v">${a.runtime?'appliqué':'déclaratif'}</span></div><p class="hint">${a.runtime?'Projection sûre du routage historique.':'Les connexions sont validées et persistées, mais le moteur d’agrégation multi-source n’est pas encore activé.'}</p>${a.runtime?'':'<button id="pb-del-agg" class="action danger">Supprimer</button>'}`;const b=e.querySelector('#pb-del-agg');if(b)b.onclick=async()=>{if(!confirm(`Supprimer ${a.name} et ses connexions ?`))return;const r=await api('/api/aggregator',{json:{op:'del',id:a.id}});pbReply(r,'agrégateur supprimé');PB.selNode=null;pbRefresh()};return}if(kind==='pc'){const p=d.pcs.find(v=>v.id===id);e.innerHTML=`<h3>PC destinataire</h3><div class="kv"><span class="k">nom</span><span class="v">${esc(p.name)}</span></div><div class="kv"><span class="k">identifiant</span><span class="v">${esc(p.id)}</span></div><div class="kv"><span class="k">adresse</span><span class="v">${esc(p.addr||'—')}</span></div><div class="kv"><span class="k">OS</span><span class="v">${esc(p.os||'—')}</span></div>`;return}}e.innerHTML='<h3>Routage</h3><p class="hint">Construisez un chemin : fonction HID physique → agrégateur → transport → PC.</p><p class="hint">Les nouveaux agrégateurs sont visibles et persistants; ils ne modifient pas le routage de production avant la livraison du moteur dédié.</p>'}
+
+/* ---------- inspecteur ---------- */
+
+function pbShowAddPc(){
+  const e=document.getElementById('pb-inspector');
+  e.innerHTML='<h3>Ajouter un PC</h3><p class="hint">Aucun transport ne sera activé automatiquement.</p><input id="pb-pc-name" placeholder="nom"><input id="pb-pc-addr" placeholder="IP ou DNS (facultatif)"><input id="pb-pc-os" placeholder="OS (facultatif)"><button class="action" id="pb-pc-save">Ajouter</button>';
+  e.querySelector('#pb-pc-save').onclick=async()=>{
+    const r=await api('/api/pc',{json:{name:e.querySelector('#pb-pc-name').value.trim(),addr:e.querySelector('#pb-pc-addr').value.trim(),os:e.querySelector('#pb-pc-os').value.trim()}});
+    pbReply(r,'PC ajouté');pbRefresh();
+  };
+}
+function pbSlug(s){return s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,45)||'agregateur'}
+function pbShowAddAgg(){
+  const e=document.getElementById('pb-inspector');
+  e.innerHTML='<h3>Ajouter un agrégateur HID</h3><p class="hint">Une fois des entrées et une sortie câblées, ses rapports sont fusionnés dans le moteur.</p><input id="pb-agg-name" placeholder="nom, ex. Bureau"><select id="pb-agg-profile"><option value="hid-composite">HID composite (clavier, souris, multimédia)</option><option value="keyboard">clavier + multimédia</option><option value="mouse">souris</option></select><button class="action" id="pb-agg-save">Ajouter</button>';
+  e.querySelector('#pb-agg-save').onclick=async()=>{
+    const name=e.querySelector('#pb-agg-name').value.trim();if(!name)return;
+    const r=await api('/api/aggregator',{json:{op:'add',id:pbSlug(name),name,profile:e.querySelector('#pb-agg-profile').value}});
+    pbReply(r,'agrégateur ajouté');pbRefresh();
+  };
+}
+function pbLinkCard(c,i){
+  if(c.kind==='input'){
+    const f=pbFunction(c.fnKey);
+    return`<div class="pb-card"><b>entrée</b>
+      <div class="kv"><span class="k">source</span><span class="v">${esc(f?(PKFN_LABEL[f.kind]||f.kind):c.fnKey)}</span></div>
+      <div class="kv"><span class="k">agrégateur</span><span class="v">${esc(c.agg)}</span></div>
+      ${c.wild?'<div class="hint">issue du wildcard — supprimer la retire seulement</div>':''}
+      <button class="action danger" data-delc="${i}">Supprimer</button></div>`;
+  }
+  const st=pbCableStatus(c);
+  return`<div class="pb-card"><b>liaison ${esc(c.agg)} → ${TR_LABEL[c.transport]||c.transport} → ${esc(c.pc)}</b>
+    <div class="kv"><span class="k">état</span><span class="v">${st.label}</span></div>
+    ${c.target?`<div class="kv"><span class="k">cible</span><span class="v">${esc(c.target)}</span></div>`:''}
+    <button class="action danger" data-delc="${i}">Supprimer</button></div>`;
+}
+function pbShowInspector(){
+  const e=document.getElementById('pb-inspector'),d=PB.data;
+  if(!d||d.error)return;
+  const sel=[...PB.selCables].map(pbCableById).filter(Boolean);
+  if(sel.length){
+    e.innerHTML=`<h3>${sel.length} câble${sel.length>1?'s':''} sélectionné${sel.length>1?'s':''}</h3>`+
+      sel.map(pbLinkCard).join('')+
+      (sel.length>1?`<button class="action danger" id="pb-del-all">Tout supprimer (${sel.length})</button>`:'');
+    e.querySelectorAll('[data-delc]').forEach(b=>b.onclick=async()=>{
+      const c=sel[+b.dataset.delc];
+      PB.selCables=new Set([c.id]);await pbDeleteSelected();
+    });
+    const all=e.querySelector('#pb-del-all');
+    if(all)all.onclick=pbDeleteSelected;
+    return;
+  }
+  if(PB.selNode){
+    const[kind,id]=PB.selNode.split(':');
+    if(kind==='dev'){
+      const x=d.devices.find(v=>v.id===id);
+      e.innerHTML=`<h3>périphérique physique</h3><div class="kv"><span class="k">nom</span><span class="v">${esc(x.name)}</span></div><div class="kv"><span class="k">identité</span><span class="v">${esc(x.id)}</span></div><p class="hint">Tirez une fonction vers un agrégateur pour la router. « USB brut » est réservé à USB/IP réel.</p>`;
+      return;
+    }
+    if(kind==='agg'){
+      const a=(d.aggregators||[]).find(v=>v.id===id);
+      const chips=(a.inputs||[]).map(fn=>{
+        const lbl=fn==='*'?'tout (wildcard)':esc((pbFunction(fn)||{}).kind?(PKFN_LABEL[pbFunction(fn).kind]):fn);
+        return`<span class="pb-chip">${lbl}<button data-inpdel="${esc(fn)}">×</button></span>`;
+      }).join('')||'<span class="hint">aucune entrée — tirez une fonction vers le port d’entrée</span>';
+      e.innerHTML=`<h3>agrégateur HID</h3>
+        <div class="kv"><span class="k">nom</span><span class="v">${esc(a.name)}</span></div>
+        <div class="kv"><span class="k">profil</span><span class="v">${a.profile}</span></div>
+        <div class="kv"><span class="k">entrées</span><span class="v">${chips}</span></div>
+        <button id="pb-del-agg" class="action danger">Supprimer l'agrégateur</button>`;
+      e.querySelectorAll('[data-inpdel]').forEach(b=>b.onclick=async()=>{
+        const r=await api('/api/aggregation-link',{json:{op:'input-del',agg:a.id,fn:b.dataset.inpdel}});
+        pbReply(r,'entrée retirée');pbRefresh();
+      });
+      e.querySelector('#pb-del-agg').onclick=async()=>{
+        if(!confirm(`Supprimer ${a.name} et toutes ses liaisons ?`))return;
+        const r=await api('/api/aggregator',{json:{op:'del',id:a.id}});
+        pbReply(r,'agrégateur supprimé');PB.selNode=null;pbRefresh();
+      };
+      return;
+    }
+    if(kind==='pc'){
+      const p=d.pcs.find(v=>v.id===id);
+      e.innerHTML=`<h3>PC destinataire</h3><div class="kv"><span class="k">nom</span><span class="v">${esc(p.name)}</span></div><div class="kv"><span class="k">identifiant</span><span class="v">${esc(p.id)}</span></div><div class="kv"><span class="k">adresse</span><span class="v">${esc(p.addr||'—')}</span></div><div class="kv"><span class="k">OS</span><span class="v">${esc(p.os||'—')}</span></div><p class="hint">Les transports vers ce PC se câblent dans le graphe.</p>`;
+      return;
+    }
+    if(kind==='tr'){
+      e.innerHTML=`<h3>${TR_LABEL[id]||id}</h3><p class="hint">Transport physique ou réseau. La disponibilité reflète l'état réel des backends.</p>`;
+      return;
+    }
+  }
+  e.innerHTML='<h3>Routage</h3>'+
+    '<p class="hint">Chaque câble est une route réelle : fonction → agrégateur → transport → PC.</p>'+
+    '<p class="hint"><b>Sélection</b> : clic sur un câble, Ctrl+clic pour ajouter, glisser sur le fond pour un rectangle. <b>Suppr</b> retire les câbles (routes réelles). <b>Échap</b> désélectionne.</p>'+
+    '<p class="hint"><b>Panoramique</b> : bouton du milieu ou Maj+glisser. <b>Zoom</b> : molette.</p>';
+}
 function pbToast(s){const e=document.getElementById('pb-toast');e.textContent=s;e.classList.add('show');clearTimeout(pbToast.h);pbToast.h=setTimeout(()=>e.classList.remove('show'),4200)}
-async function pbRefresh(){try{PB.data=await api('/api/graph')}catch(_){PB.data={error:'offline'}}pbRender();if(!PB.selNode&&!PB.selLink)pbShowInspector()}
-function pbInit(){pbLoad();const c=document.getElementById('pb-canvas');c.addEventListener('wheel',e=>{e.preventDefault();const g=pbToGraph(e),z=Math.min(2.5,Math.max(.4,PB.zoom*(e.deltaY<0?1.1:.9))),r=c.getBoundingClientRect();PB.pan=[e.clientX-r.left-g[0]*z,e.clientY-r.top-g[1]*z];PB.zoom=z;pbSave();pbRender()},{passive:false});c.addEventListener('pointerdown',e=>{if(e.target.closest('.pb-node')||e.target.closest('.pb-cable'))return;const o=PB.pan.slice(),s=[e.clientX,e.clientY],move=x=>{PB.pan=[o[0]+x.clientX-s[0],o[1]+x.clientY-s[1]];pbVPT()},up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);pbSave()};addEventListener('pointermove',move);addEventListener('pointerup',up)});document.getElementById('pb-fit').onclick=()=>{PB.zoom=1;PB.pan=[0,0];pbSave();pbRender()};document.getElementById('pb-reset').onclick=()=>{PB.pos={};pbSave();pbRender()};document.getElementById('pb-add-pc').onclick=pbShowAddPc;document.getElementById('pb-add-agg').onclick=pbShowAddAgg;pbRefresh()}
+async function pbRefresh(){
+  try{PB.data=await api('/api/graph')}catch(_){PB.data={error:'offline'}}
+  pbRender();
+}
+
+/* ---------- init ---------- */
+
+function pbInit(){
+  pbLoad();
+  api('/api/config').then(c=>{PB.cfg=c}).catch(()=>{});
+  const c=document.getElementById('pb-canvas');
+  c.addEventListener('wheel',e=>{
+    e.preventDefault();
+    const g=pbToGraph(e),z=Math.min(2.5,Math.max(.4,PB.zoom*(e.deltaY<0?1.1:.9))),r=c.getBoundingClientRect();
+    PB.pan=[e.clientX-r.left-g[0]*z,e.clientY-r.top-g[1]*z];PB.zoom=z;
+    pbVPT();pbSave();pbScheduleCables();
+  },{passive:false});
+  c.addEventListener('pointerdown',pbCanvasDown);
+  addEventListener('resize',()=>pbScheduleCables());
+  addEventListener('keydown',e=>{
+    if(e.code==='Space'&&e.target===document.body)PB.space=true;
+    if(e.key==='Escape'){
+      if(PB.pending){PB.pending=null;pbRender();}
+      PB.selCables.clear();PB.selNode=null;
+      pbApplyCableSelection();pbShowInspector();return;
+    }
+    if((e.key==='Delete'||e.key==='Backspace')){
+      const t=e.target;
+      if(t&&(t.matches('input,textarea,select')||t.isContentEditable))return;
+      if(PB.selCables.size){e.preventDefault();pbDeleteSelected();}
+    }
+  });
+  addEventListener('keyup',e=>{if(e.code==='Space')PB.space=false});
+  document.getElementById('pb-fit').onclick=()=>{PB.zoom=1;PB.pan=[0,0];pbVPT();pbSave();pbScheduleCables()};
+  document.getElementById('pb-reset').onclick=()=>{PB.pos={};pbSave();pbRender()};
+  document.getElementById('pb-add-pc').onclick=pbShowAddPc;
+  document.getElementById('pb-add-agg').onclick=pbShowAddAgg;
+  pbRefresh();
+}

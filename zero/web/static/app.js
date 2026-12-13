@@ -140,7 +140,7 @@ async function refresh() {
   conn.className = 'pill ' + (ok ? 'pill-ok' : 'pill-bad');
 
   const cards = [
-    ['Mode actif', st.mode || '?'],
+    ['Moteur', st.mode === 'graph' ? 'graphe' : (st.mode || '?')],
     ['Événements', st.events ?? '?'],
     ['Rapports émis', st.reports ?? '?'],
     ['Entrées grabées', st.inputs ?? '?'],
@@ -214,9 +214,10 @@ async function refresh() {
 
 async function refreshConfig() {
   const cfg = await api('/api/config');
-  document.getElementById('sc-wired').value = cfg.shortcut_wired || '';
-  document.getElementById('sc-wireless').value = cfg.shortcut_wireless || '';
-  document.getElementById('sc-both').value = cfg.shortcut_both || '';
+  for (let i = 1; i <= 3; i++) {
+    const el = document.getElementById('sc-pc' + i);
+    if (el) el.value = cfg['shortcut_pc' + i] || '';
+  }
   document.getElementById('sc-cycle').value = cfg.shortcut_cycle || '';
   const scbt = document.getElementById('sc-btpair');
   if (scbt) scbt.value = cfg.shortcut_btpair || '';
@@ -232,21 +233,12 @@ async function refreshLogs() {
   } catch (e) {}
 }
 
-// modes
-document.querySelectorAll('.mode-btn[data-mode]').forEach(btn => {
-  btn.addEventListener('click', async () => {
-    const r = await api('/api/mode', { json: { mode: btn.dataset.mode } });
-    if (r.error) alert('Erreur: ' + r.error);
-    refresh();
-  });
-});
-
 // shortcuts save
 document.getElementById('sc-save').addEventListener('click', async () => {
   const r = await api('/api/config', { json: {
-    shortcut_wired: document.getElementById('sc-wired').value,
-    shortcut_wireless: document.getElementById('sc-wireless').value,
-    shortcut_both: document.getElementById('sc-both').value,
+    shortcut_pc1: document.getElementById('sc-pc1').value,
+    shortcut_pc2: document.getElementById('sc-pc2').value,
+    shortcut_pc3: document.getElementById('sc-pc3').value,
     shortcut_cycle: document.getElementById('sc-cycle').value,
     shortcut_btpair: document.getElementById('sc-btpair').value,
     shortcuts_enabled: document.getElementById('sc-enabled').value,
@@ -256,8 +248,8 @@ document.getElementById('sc-save').addEventListener('click', async () => {
 
 document.getElementById('sc-defaults').addEventListener('click', async () => {
   const r = await api('/api/config', { json: {
-    shortcut_wired: 'pause+1', shortcut_wireless: 'pause+2',
-    shortcut_both: 'pause+3', shortcut_cycle: 'pause+0',
+    shortcut_pc1: 'pause+1', shortcut_pc2: 'pause+2',
+    shortcut_pc3: 'pause+3', shortcut_cycle: 'pause+0',
   }});
   document.getElementById('sc-result').textContent = 'valeurs par défaut restaurées';
   refreshConfig();
@@ -318,7 +310,7 @@ setInterval(() => {
 setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none' &&
       typeof pbRefresh === 'function' &&
-      !PB.dragCable) pbRefresh();
+      !PB.dragCable && !PB.rubber) pbRefresh();
 }, 4000);
 setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none') refreshLogs();
@@ -388,66 +380,37 @@ async function refreshPcs() {
 
     const badges =
       (pc.usb ? '<span class="pill pill-available">usb ici</span>' : '') +
-      (pc.cur !== -1 ? '<span class="pill pill-active">en cours d\'utilisation</span>' : '') +
-      (pc.broadcast ? '<span class="pill pill-proven">diffusion</span>' : '');
+      (pc.cur !== -1 ? '<span class="pill pill-active">recevant du flux</span>' : '');
 
+    /* endpoints : lecture seule — leur activation suit les liaisons du
+     * patchbay, il n'y a plus de moteur de priorités parallèle */
     const epsHtml = pc.eps.length ? pc.eps.map(e => {
       const state = !e.enabled ? 'disabled' : e.state;
       const isCur = pc.cur === e.idx;
       return `<div class="tp-row">` +
         `<span class="tp-type">${e.type}</span>` +
         `<span class="tp-target">${e.target}</span>` +
-        (isCur ? '<span class="pill pill-active">← transport actif</span>' : statePill(state)) +
-        `<span class="tp-ctrl">` +
-        `<button class="mini" title="monter la préférence" data-unprio="${pc.id}|${e.idx}|${Math.max(0, e.subprio - 8)}">+prio</button>` +
-        `<button class="mini" title="baisser la préférence" data-prio="${pc.id}|${e.idx}|${e.subprio + 8}">−prio</button>` +
-        `<button class="mini" data-eptoggle="${pc.id}|${e.idx}|${e.enabled ? 0 : 1}">${e.enabled ? 'désactiver' : 'activer'}</button>` +
-        `</span></div>`;
-    }).join('') : '<div class="hint">aucun transport configuré — ajoutez un endpoint udp ci-dessous</div>';
+        (isCur ? '<span class="pill pill-active">← transport emprunté</span>' : statePill(state)) +
+        `</div>`;
+    }).join('') : '<div class="hint">aucun transport — câblez des liaisons dans l’onglet Routage</div>';
 
     card.innerHTML =
       `<div class="pc-head"><b>${pc.name}</b><small>${pc.id}</small>${badges}` +
       `<span class="pc-actions">` +
-      `<button class="mini" data-activate="${pc.id}">pc actif</button>` +
       `<button class="mini" data-usb="${pc.id}">usb ici</button>` +
       `<button class="mini danger" data-del="${pc.id}">supprimer</button>` +
       `</span></div>` +
-      epsHtml +
-      `<div class="pc-foot">` +
-      `<input placeholder="ip:port" data-udpinput="${pc.id}">` +
-      `<button class="mini" data-udpadd="${pc.id}">+ endpoint udp</button>` +
-      `<label><input type="checkbox" data-bcast="${pc.id}" ${pc.broadcast ? 'checked' : ''}> inclure en diffusion</label>` +
-      `</div>`;
+      epsHtml;
     list.appendChild(card);
   }
 
   /* actions */
-  list.querySelectorAll('[data-activate]').forEach(b => b.addEventListener('click', async () => {
-    await pcCmd('PCACTIVE ' + b.dataset.activate); refreshPcs();
-  }));
   list.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
-    if (!confirm('supprimer le pc ' + b.dataset.del + ' ?')) return;
+    if (!confirm('supprimer le pc ' + b.dataset.del + ' et ses liaisons ?')) return;
     await pcCmd('PCDEL ' + b.dataset.del); refreshPcs();
   }));
   list.querySelectorAll('[data-usb]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCUSB ' + b.dataset.usb); refreshPcs();
-  }));
-  list.querySelectorAll('[data-udpadd]').forEach(b => b.addEventListener('click', async () => {
-    const inp = list.querySelector(`[data-udpinput="${b.dataset.udpadd}"]`);
-    if (!inp.value) return;
-    await pcCmd('PCUDPADD ' + b.dataset.udpadd + '|' + inp.value); refreshPcs();
-  }));
-  list.querySelectorAll('[data-prio]').forEach(b => b.addEventListener('click', async () => {
-    await pcCmd('PCSUBPRIO ' + b.dataset.prio); refreshPcs();
-  }));
-  list.querySelectorAll('[data-unprio]').forEach(b => b.addEventListener('click', async () => {
-    await pcCmd('PCSUBPRIO ' + b.dataset.unprio); refreshPcs();
-  }));
-  list.querySelectorAll('[data-eptoggle]').forEach(b => b.addEventListener('click', async () => {
-    await pcCmd('PCENABLE ' + b.dataset.eptoggle); refreshPcs();
-  }));
-  list.querySelectorAll('[data-bcast]').forEach(b => b.addEventListener('change', async () => {
-    await pcCmd('PCBROADCAST ' + b.dataset.bcast + ' ' + (b.checked ? '1' : '0')); refreshPcs();
   }));
 
   /* état bluetooth dérivé des endpoints bt-zero du pclist */
@@ -481,12 +444,6 @@ document.getElementById('pcs-add').addEventListener('click', async () => {
   document.getElementById('pcs-new-id').value = '';
   document.getElementById('pcs-new-name').value = '';
   refreshPcs();
-});
-document.getElementById('rm-single').addEventListener('click', async () => {
-  await pcCmd('ROUTEMODE single'); refreshPcs();
-});
-document.getElementById('rm-broadcast').addEventListener('click', async () => {
-  await pcCmd('ROUTEMODE broadcast'); refreshPcs();
 });
 const machinesTab = document.querySelector('[data-tab="machines"]');
 if (machinesTab) machinesTab.addEventListener('click', refreshPcs);
@@ -554,5 +511,4 @@ async function refreshTransports() {
 }
 
 setInterval(refreshTransports, 5000);
-document.querySelector('[data-tab="modes"]').addEventListener('click', refreshTransports);
 refreshTransports();

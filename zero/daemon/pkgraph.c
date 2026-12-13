@@ -211,44 +211,16 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
         /* usb-pico n'est pas une capacité du pc : le pont physique peut
          * être rebranché vers n'importe quel destinataire (usb_owner) */
         p->transports_mask = (1u << PKT_USB_PICO);
+        /* capacité = endpoint configuré, même désactivé (enabled reflète
+         * le référencement par une liaison, pas l'existence du transport) */
         for (int e = 0; e < rp->ep_count; e++) {
             int t = rp->ep[e].type;
-            if (t >= 0 && t < PKRT_TYPE_COUNT && rp->ep[e].enabled)
+            if (t >= 0 && t < PKRT_TYPE_COUNT)
                 p->transports_mask |= (1u << rt_to_pkt[t]);
         }
     }
-    /* Le routeur historique traite les sources HID ensemble. On le rend
-     * explicite sous l'agrégateur « legacy-hid », au lieu de faire croire
-     * qu'un clavier physique produit une souris ou du consumer control. */
-    struct pkagg *legacy = pkm_agg_find(m, "legacy-hid");
-    if (!legacy) return;
-    int agg_idx = (int)(legacy - m->agg);
-    for (int i = 0; i < r->pc_count; i++) {
-        const struct pkrt_pc *rp = &r->pc[i];
-        int pc_idx = -1;
-        for (int k = 0; k < m->pc_count; k++)
-            if (!strcmp(m->pc[k].id, rp->id)) { pc_idx = k; break; }
-        if (pc_idx < 0) continue;
-        /* chemin usb physique : le pc marqué usb_owner reçoit les
-         * fonctions capturées via le pico quand le transport est sain */
-        if (rp->usb_owner && r->usb_enabled && r->usb_healthy) {
-            char reason[PKM_REASON_LEN];
-            int li = pkm_agg_link_add(m, agg_idx, PKT_USB_PICO, pc_idx,
-                                      rp->cur != -2, "", 1, reason, sizeof(reason));
-            if (li >= 0) m->link[li].proven = (rp->cur == -2);
-        }
-        for (int e = 0; e < rp->ep_count; e++) {
-            if (!rp->ep[e].enabled) continue;
-            int t = rp->ep[e].type;
-            if (t < 0 || t >= PKRT_TYPE_COUNT) continue;
-            int tr = rt_to_pkt[t];
-            char reason[PKM_REASON_LEN];
-            int li = pkm_agg_link_add(m, agg_idx, tr, pc_idx,
-                                      rp->cur != e, rp->ep[e].target, 1,
-                                      reason, sizeof(reason));
-            if (li >= 0) m->link[li].proven = (rp->cur == e);
-        }
-    }
+    /* plus de projection du routeur historique : le graphe déclaré est la
+     * source de vérité, pkm_project marque ensuite ce qui est exécuté. */
 }
 
 static int transport_from_name(const char *name)
@@ -281,10 +253,11 @@ static void attach_configured_aggregators(struct pkmodel *m,
                     cfg->agg[i].enabled, 0);
     for (int i = 0; i < cfg->input_count; i++) {
         struct pkagg *a = pkm_agg_find(m, cfg->input[i].agg_id);
-        int fi = fn_index(m, cfg->input[i].fn_id);
+        int fi = !strcmp(cfg->input[i].fn_id, "*")
+                 ? PKM_FN_WILDCARD : fn_index(m, cfg->input[i].fn_id);
         char reason[PKM_REASON_LEN];
-        if (a && fi >= 0) pkm_agg_input_add(m, (int)(a - m->agg), fi,
-                                             reason, sizeof(reason));
+        if (a && (fi >= 0 || fi == PKM_FN_WILDCARD))
+            pkm_agg_input_add(m, (int)(a - m->agg), fi, reason, sizeof(reason));
     }
     for (int i = 0; i < cfg->pc_meta_count; i++) {
         int pi = pc_index(m, cfg->pc_meta[i].id);
@@ -313,22 +286,28 @@ void pkg_build(struct pkmodel *m,
                const struct pkg_state *st,
                const struct pkg_graph_config *cfg)
 {
-    (void)st;
     pkm_init(m);
     usb_scan(m);
     attach_captured(m, inputs, n_inputs);
-    struct pkagg *legacy = pkm_agg_add(m, "legacy-hid",
-                                       "Routage historique", PKAGG_HID_COMPOSITE,
-                                       1, 1);
-    if (legacy) {
-        int ai = (int)(legacy - m->agg);
-        for (int i = 0; i < m->fn_count; i++) {
-            char reason[PKM_REASON_LEN];
-            (void)pkm_agg_input_add(m, ai, i, reason, sizeof(reason));
-        }
-    }
     attach_router(m, router);
     attach_configured_aggregators(m, cfg);
+    /* projection graphe → routes effectives : chaque liaison reçoit un
+     * pstatus (active/fallback/standby/unavailable) selon l'état réel */
+    struct pkm_env env = {
+        .usb_owner_pc = -1,
+        .usb_healthy = (uint8_t)st->uart_ok,
+        .udp_enabled = (uint8_t)st->udp_enabled,
+        .bt_connected = (uint8_t)st->bt_ok,
+        .usbip_virt_ready = (uint8_t)st->usbip_vudc,
+        .usbip_real_ready = (uint8_t)st->usbip_host,
+    };
+    for (int i = 0; i < router->pc_count; i++) {
+        if (!router->pc[i].usb_owner) continue;
+        for (int k = 0; k < m->pc_count; k++)
+            if (!strcmp(m->pc[k].id, router->pc[i].id))
+                env.usb_owner_pc = k;
+    }
+    pkm_project(m, &env);
 }
 
 /* ---------- json ---------- */
@@ -388,10 +367,14 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             int input_first = 1;
             for (int k = 0; k < m->agg_input_count; k++) {
                 const struct pkagg_input *in = &m->agg_input[k];
-                if (!in->active || in->agg != i || in->fn < 0 || in->fn >= m->fn_count)
-                    continue;
-                n += snprintf(buf + n, cap - n, "%s\"%s\"", input_first ? "" : ",",
-                              m->fn[in->fn].id);
+                if (!in->active || in->agg != i) continue;
+                if (in->fn == PKM_FN_WILDCARD) {
+                    n += snprintf(buf + n, cap - n, "%s\"*\"",
+                                  input_first ? "" : ",");
+                } else if (in->fn >= 0 && in->fn < m->fn_count) {
+                    n += snprintf(buf + n, cap - n, "%s\"%s\"",
+                                  input_first ? "" : ",", m->fn[in->fn].id);
+                } else continue;
                 input_first = 0;
             }
             n += snprintf(buf + n, cap - n, "]}");
@@ -427,11 +410,11 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                       i ? "," : "", p->id, esc, addr, os, p->transports_mask, p->online);
         if (n >= cap) return -1;
     }
-    /* détails routeur (endpoints, états) pour l'inspecteur */
-    n += snprintf(buf + n, cap - n, "],\"router\":{\"mode\":\"%s\","
+    /* détails routeur (endpoints, états) pour l'inspecteur — le champ
+     * mode reste émis pour compat, il vaut désormais toujours "graph" */
+    n += snprintf(buf + n, cap - n, "],\"router\":{\"mode\":\"graph\","
                   "\"active_pc\":\"%s\",\"usb_healthy\":%d,\"pcs\":[",
-                  r->mode == PKRT_BROADCAST ? "broadcast" : "single",
-                  r->active_pc, r->usb_healthy);
+                  r->active_pc, st->uart_ok);
     for (int i = 0; i < r->pc_count; i++) {
         const struct pkrt_pc *rp = &r->pc[i];
         n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"cur\":%d,"
@@ -459,10 +442,14 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                               (l->fn >= 0 ? m->fn[l->fn].id : m->dev[l->dev].id);
             n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"src\":\"%s\","
                           "\"transport\":\"%s\",\"pc\":\"%s\",\"backup\":%d,"
-                          "\"active\":%d,\"runtime\":%d,\"target\":\"%s\"}",
+                          "\"active\":%d,\"status\":\"%s\",\"runtime\":0,"
+                          "\"target\":\"%s\"}",
                           first ? "" : ",", l->id, src,
                           pkt_name(l->transport), m->pc[l->pc].id,
-                          l->backup, l->proven, l->runtime, l->target);
+                          l->backup,
+                          (l->pstatus == PKLS_ACTIVE || l->pstatus == PKLS_FALLBACK)
+                              ? 1 : 0,
+                          pkls_name(l->pstatus), l->target);
             first = 0;
             if (n >= cap) return -1;
         }

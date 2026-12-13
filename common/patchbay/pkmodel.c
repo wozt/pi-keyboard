@@ -127,8 +127,21 @@ int pkm_agg_input_validate(const struct pkmodel *m, int agg_idx, int fn_idx,
                            char *reason, int reason_len)
 {
     if (!m || agg_idx < 0 || agg_idx >= m->agg_count ||
-        fn_idx < 0 || fn_idx >= m->fn_count || !m->agg[agg_idx].active ||
-        !m->fn[fn_idx].active) {
+        !m->agg[agg_idx].active) {
+        set_reason(reason, reason_len, "parametre invalide", 0, 0, 0);
+        return PKL_ERR_BADARG;
+    }
+    if (fn_idx == PKM_FN_WILDCARD) {
+        for (int i = 0; i < m->agg_input_count; i++)
+            if (m->agg_input[i].active && m->agg_input[i].agg == agg_idx &&
+                m->agg_input[i].fn == PKM_FN_WILDCARD) {
+                set_reason(reason, reason_len, "wildcard deja connecte", 0, 0, 0);
+                return PKL_ERR_DUP;
+            }
+        set_reason(reason, reason_len, "ok", 0, 0, 0);
+        return PKL_OK;
+    }
+    if (fn_idx < 0 || fn_idx >= m->fn_count || !m->fn[fn_idx].active) {
         set_reason(reason, reason_len, "parametre invalide", 0, 0, 0);
         return PKL_ERR_BADARG;
     }
@@ -469,4 +482,119 @@ const char *pku_state_name(int state)
     };
     if (state < 0 || state > PKU_RECOVERING) return "?";
     return n[state];
+}
+
+const char *pkls_name(int status)
+{
+    switch (status) {
+    case PKLS_ACTIVE: return "active";
+    case PKLS_FALLBACK: return "fallback";
+    case PKLS_STANDBY: return "standby";
+    default: return "unavailable";
+    }
+}
+
+int pkm_agg_has_fn(const struct pkmodel *m, int agg_idx, int fn_idx)
+{
+    if (!m || agg_idx < 0 || agg_idx >= m->agg_count ||
+        fn_idx < 0 || fn_idx >= m->fn_count ||
+        !m->agg[agg_idx].active || !m->fn[fn_idx].active) return 0;
+    for (int i = 0; i < m->agg_input_count; i++) {
+        const struct pkagg_input *in = &m->agg_input[i];
+        if (!in->active || in->agg != agg_idx) continue;
+        if (in->fn == fn_idx) return 1;
+        if (in->fn == PKM_FN_WILDCARD &&
+            profile_accepts(m->agg[agg_idx].profile, m->fn[fn_idx].kind))
+            return 1;
+    }
+    return 0;
+}
+
+uint32_t pkm_agg_kinds(const struct pkmodel *m, int agg_idx)
+{
+    if (!m || agg_idx < 0 || agg_idx >= m->agg_count ||
+        !m->agg[agg_idx].active || !m->agg[agg_idx].enabled) return 0;
+    uint32_t mask = 0;
+    for (int i = 0; i < m->agg_input_count; i++) {
+        const struct pkagg_input *in = &m->agg_input[i];
+        if (!in->active || in->agg != agg_idx) continue;
+        if (in->fn == PKM_FN_WILDCARD) {
+            for (int f = 0; f < m->fn_count; f++)
+                if (m->fn[f].active &&
+                    profile_accepts(m->agg[agg_idx].profile, m->fn[f].kind))
+                    mask |= 1u << m->fn[f].kind;
+        } else if (in->fn >= 0 && in->fn < m->fn_count && m->fn[in->fn].active) {
+            mask |= 1u << m->fn[in->fn].kind;
+        }
+    }
+    return mask;
+}
+
+/* un transport est-il exécutable vers ce pc dans l'environnement courant ? */
+static int link_transport_usable(const struct pklink *l, int pc_idx,
+                                 const struct pkm_env *env)
+{
+    switch (l->transport) {
+    case PKT_USB_PICO:
+        return env->usb_healthy && pc_idx == env->usb_owner_pc;
+    case PKT_UDP_ZERO:
+        return env->udp_enabled && l->target[0];
+    case PKT_BT_ZERO:
+        return env->bt_connected;
+    case PKT_USBIP_VIRT:
+        return env->usbip_virt_ready;
+    case PKT_USBIP_REAL:
+        return env->usbip_real_ready;
+    default:
+        return 0;
+    }
+}
+
+void pkm_project(struct pkmodel *m, const struct pkm_env *env)
+{
+    for (int i = 0; i < m->link_count; i++) {
+        struct pklink *l = &m->link[i];
+        if (!l->active) continue;
+        l->pstatus = PKLS_STANDBY;
+
+        if (l->agg >= 0) {
+            const struct pkagg *a = &m->agg[l->agg];
+            /* agrégateur éteint ou sans entrée effective : lien décoratif */
+            if (!a->enabled || !pkm_agg_kinds(m, l->agg)) {
+                l->pstatus = PKLS_UNAVAILABLE;
+                continue;
+            }
+            /* primaire du couple (agg,pc) = premier lien non-backup dans
+             * l'ordre déclaré ; les autres sont des repli/standby */
+            int primary = -1;
+            for (int k = 0; k < m->link_count; k++)
+                if (m->link[k].active && m->link[k].agg == l->agg &&
+                    m->link[k].pc == l->pc && !m->link[k].backup) {
+                    primary = k; break;
+                }
+            if (primary < 0) primary = i;   /* tout en backup : 1er repli */
+            int usable = link_transport_usable(l, l->pc, env);
+            if (!usable) { l->pstatus = PKLS_UNAVAILABLE; continue; }
+            if (i == primary) { l->pstatus = PKLS_ACTIVE; continue; }
+            /* repli choisi seulement si le primaire est inutilisable */
+            if (!link_transport_usable(&m->link[primary], l->pc, env)) {
+                /* premier repli utilisable dans l'ordre déclaré */
+                int first_fb = -1;
+                for (int k = 0; k < m->link_count; k++)
+                    if (m->link[k].active && m->link[k].agg == l->agg &&
+                        m->link[k].pc == l->pc && m->link[k].backup &&
+                        link_transport_usable(&m->link[k], l->pc, env)) {
+                        first_fb = k; break;
+                    }
+                l->pstatus = (i == first_fb) ? PKLS_FALLBACK : PKLS_STANDBY;
+            }
+        } else if (l->dev >= 0) {
+            /* export brut : actif si le transport est exécutable et le
+             * périphérique présent — l'exclusivité est garantie par la
+             * validation */
+            int usable = link_transport_usable(l, l->pc, env) &&
+                         m->dev[l->dev].connected;
+            l->pstatus = usable ? PKLS_ACTIVE : PKLS_UNAVAILABLE;
+        }
+    }
 }
