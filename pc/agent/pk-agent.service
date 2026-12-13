@@ -1,0 +1,13 @@
+[Unit]
+Description=pi-keyboard bluetooth auto-pair agent
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pk-agent.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
