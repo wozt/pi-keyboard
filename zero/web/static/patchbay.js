@@ -680,7 +680,10 @@ function pbMenu(items,x,y){
   setTimeout(()=>addEventListener('pointerdown',pbMenuClose,{once:true}),0);
 }
 function pbNodeMenu(ev,nid){
-  const[kind,id]=nid.split(':');
+  /* id may itself contain ':' (udp targets are host:port) — split
+   * only on the first separator */
+  const ci=nid.indexOf(':');
+  const kind=nid.slice(0,ci),id=nid.slice(ci+1);
   const items=[];
   if(kind==='tr'&&id.includes('@')){
     const[pc,tr,target]=id.split('@');
@@ -754,7 +757,8 @@ function pbShowInspector(){
     return;
   }
   if(PB.selNode){
-    const[kind,id]=PB.selNode.split(':');
+    const ci=PB.selNode.indexOf(':');
+    const kind=PB.selNode.slice(0,ci),id=PB.selNode.slice(ci+1);
     if(kind==='dev'){
       const x=d.devices.find(v=>v.id===id);
       e.innerHTML=`<h3>physical device</h3><div class="kv"><span class="k">name</span><span class="v">${esc(x.name)}</span></div><div class="kv"><span class="k">identity</span><span class="v">${esc(x.id)}</span></div><p class="hint">Drag a function to an aggregator to route it. "Raw USB" is reserved for USB/IP real.</p>`;
