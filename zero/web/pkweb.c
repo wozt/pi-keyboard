@@ -636,15 +636,18 @@ static void route_api(request_t *r) {
         json_get_string(r->body, "id", id, sizeof(id));
         json_get_string(r->body, "name", name, sizeof(name));
         json_get_string(r->body, "profile", profile, sizeof(profile));
-        bool clean = (!strcmp(op, "add") || !strcmp(op, "del")) && id[0];
+        bool clean = (!strcmp(op, "add") || !strcmp(op, "del") ||
+                      !strcmp(op, "rename")) && id[0];
         const char *fields[] = { id, name, profile };
         for (int i = 0; i < 3 && clean; i++) for (const char *c = fields[i]; *c; c++)
             if ((unsigned char)*c < 32 || *c == '|' || *c == '"') clean = false;
-        if (!clean || (!strcmp(op, "add") && (!name[0] || !profile[0]))) {
+        if (!clean || (!strcmp(op, "add") && (!name[0] || !profile[0])) ||
+            (!strcmp(op, "rename") && !name[0])) {
             send_json(r->fd, 400, "{\"error\":\"rejected\"}"); return;
         }
         char cmd[280], reply[512];
         if (!strcmp(op, "add")) snprintf(cmd, sizeof(cmd), "AGGADD %s|%s|%s", id, name, profile);
+        else if (!strcmp(op, "rename")) snprintf(cmd, sizeof(cmd), "AGGRENAME %s|%s", id, name);
         else snprintf(cmd, sizeof(cmd), "AGGDEL %s", id);
         if (daemon_cmd(cmd, reply, sizeof(reply)) < 0) snprintf(reply, sizeof(reply), "daemon offline");
         char esc[1100], resp[1200]; json_escape(esc, sizeof(esc), reply, strlen(reply));

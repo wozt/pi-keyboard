@@ -3138,6 +3138,19 @@ static void control_handle_command(int fd, char *line) {
     } else if (!strncmp(line, "AGGDEL ", 7)) {
         if (graph_cfg_del_agg(line + 7) < 0) control_reply(fd, "ERR unknown aggregator\n");
         else { engine_recompile(); config_save(); control_reply(fd, "OK aggregator removed\n"); }
+    } else if (!strncmp(line, "AGGRENAME ", 10)) {
+        /* AGGRENAME <id>|<name> — display name only, links keep the id */
+        char buf[192];
+        snprintf(buf, sizeof(buf), "%s", line + 10);
+        char *a = strchr(buf, '|');
+        if (!a) { control_reply(fd, "ERR syntax\n"); return; }
+        *a = 0;
+        int ai = graph_cfg_agg_index(buf);
+        if (ai < 0) { control_reply(fd, "ERR unknown aggregator\n"); return; }
+        snprintf(graph_cfg.agg[ai].name, sizeof(graph_cfg.agg[ai].name),
+                 "%s", a + 1);
+        engine_recompile(); config_save();
+        control_reply(fd, "OK\n");
     } else if (!strncmp(line, "AGGINPUTADD ", 12)) {
         char buf[PKM_ID_LEN * 2 + 4], reason[PKM_REASON_LEN];
         snprintf(buf, sizeof(buf), "%s", line + 12);

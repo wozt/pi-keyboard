@@ -177,12 +177,15 @@ main { padding: 0 14px 20px; max-width: none; }
   cursor: pointer; padding: 0 4px; }
 .pb-card { border: 1px solid #2c3446; border-radius: 8px; padding: 8px 10px;
   margin-bottom: 10px; }
-.pb-ep-add { background: #1c2432; border: 1px solid #3a4458; border-radius: 4px;
-  color: #6ea8fe; font-size: 11px; cursor: pointer; padding: 1px 6px; }
-.pb-ep-add:hover { border-color: #6ea8fe; }
-.pb-ep-del { float: right; background: none; border: none; color: #e06c6c;
-  font-size: 14px; cursor: pointer; padding: 0 2px; line-height: 1; }
-.pb-ep-del:hover { color: #ff8a8a; }
+.pb-menu { position: fixed; z-index: 50; background: #1a2130; border: 1px solid #3a4458;
+  border-radius: 8px; padding: 4px; min-width: 160px; box-shadow: 0 8px 24px rgba(0,0,0,.5); }
+.pb-menu button { display: block; width: 100%; text-align: left; background: none;
+  border: none; color: #d6dbe4; font-size: 13px; padding: 6px 10px; border-radius: 5px;
+  cursor: pointer; }
+.pb-menu button:hover { background: #2a3448; }
+.pb-menu button.danger { color: #e06c6c; }
+.pb-menu button.danger:hover { background: #3a2530; }
+.pb-tr-base { opacity: .92; border-style: dashed; }
 .pb-live { color: #4ecb8d; }
 #pb-inspector { width: 270px; flex: none; background: #141923; border-left: 1px solid #262c3a;
   padding: 14px; overflow-y: auto; font-size: 13px; }

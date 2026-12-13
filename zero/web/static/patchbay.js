@@ -7,6 +7,7 @@ const PB = {
   dragCable: null,          /* new cable being dragged */
   selNode: null,            /* inspected node */
   selCables: new Set(),     /* selected cable ids */
+  menu: null,               /* open context menu element */
   portNode: {}, portOff: {},/* port -> node + local offset (graph coords) */
   cables: [],               /* svg paths {id,segs:[{el,from,to}]} */
   raf: 0, space: false,
@@ -82,9 +83,8 @@ function pbRender(){
     e.style.cssText=`left:${x}px;top:${y}px;width:${w}px`;
     e.dataset.nid=id;e.innerHTML=html;layer.appendChild(e);
     e.querySelectorAll('.pb-port').forEach(p=>p.addEventListener('pointerdown',ev=>pbPortDown(ev,p)));
-    e.querySelectorAll('.pb-ep-add').forEach(b=>b.addEventListener('pointerdown',ev=>{ev.stopPropagation();pbEpAdd(b.dataset.epadd)}));
-    e.querySelectorAll('.pb-ep-del').forEach(b=>b.addEventListener('pointerdown',ev=>{ev.stopPropagation();pbEpDel(b.dataset.epdel)}));
-    e.addEventListener('pointerdown',ev=>{if(ev.target.closest('.pb-port')||ev.target.closest('button'))return;pbNodeDown(ev,e)});
+    e.addEventListener('contextmenu',ev=>{ev.preventDefault();pbNodeMenu(ev,e.dataset.nid)});
+    e.addEventListener('pointerdown',ev=>{if(ev.target.closest('.pb-port'))return;pbNodeDown(ev,e)});
   };
   /* explicitly wired functions stay visible even when non-primary
    * (the wildcard does not reveal an auxiliary function) */
@@ -193,19 +193,32 @@ function pbRender(){
     y=ny+84+24*((a.inputs||[]).length+2);
   });
   y=40;
-  PB.instances.forEach(t=>{
-    const iid=t.pc+'@'+t.tr+'@'+t.target;
-    const[x,ny]=pbNodePos('tr:'+iid,640,y);
-    const k=t.pc+'|'+t.tr+'|'+t.target;
-    const trCls=liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
-    const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
-    mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
-      `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}`+
-      `<button class="pb-ep-del" data-epdel="${esc(iid)}" title="remove this instance">×</button></div>`+
-      `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${t.ep&&!t.epOk?' · disabled':''}</div>`+
-      `<div class="pb-row"><span class="pb-port in" data-port="tin:${iid}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${iid}"></span></div>`);
+  /* base boxes: one per transport type — wire agg → base → pc to
+   * create a link on any pc (the endpoint is materialized at link
+   * time); spawned instances sit below, bound to their pc */
+  (d.transports||[]).forEach(t=>{
+    const[x,ny]=pbNodePos('tr:'+t.id,640,y);
+    const trCls=(t.available?'':' hl-off');
+    mk('tr:'+t.id,x,ny,175,'pb-tr pb-tr-base'+trCls,
+      `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.id]};padding-left:7px">${TR_LABEL[t.id]||t.id}</div>`+
+      `<div class="pb-sub">${t.available?'available':'unavailable'}</div>`+
+      `<div class="pb-row"><span class="pb-port in" data-port="tin:${t.id}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${t.id}"></span></div>`);
     y=ny+110;
   });
+  if(PB.instances.length){y+=8;
+    PB.instances.forEach(t=>{
+      const iid=t.pc+'@'+t.tr+'@'+t.target;
+      const[x,ny]=pbNodePos('tr:'+iid,640,y);
+      const k=t.pc+'|'+t.tr+'|'+t.target;
+      const trCls=liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
+      const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
+      mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
+        `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}</div>`+
+        `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${t.ep&&!t.epOk?' · disabled':''}</div>`+
+        `<div class="pb-row"><span class="pb-port in" data-port="tin:${iid}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${iid}"></span></div>`);
+      y=ny+110;
+    });
+  }
   y=24;
   (d.pcs||[]).forEach(pc=>{
     const[x,ny]=pbNodePos('pc:'+pc.id,930,y);
@@ -230,16 +243,9 @@ function pbRender(){
       rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}</span>${pill}</div>`);
     }
     const meta=(pc.addr?' · '+esc(pc.addr):'')+(pc.os?' · '+esc(pc.os):'')+(pc.companion_online?' · ⬤':''  );
-    /* spawn buttons: udp / usbip virtual / usbip real are
-     * multi-instance transports — usb-pico and bt stay physical
-     * singletons (one cable, one host link). shown even if the
-     * backend is down: the endpoint is config, not runtime */
-    const spawn=['udp-zero','usbip-virt','usbip-real']
-      .map(t=>`<button class="pb-ep-add" data-epadd="${pc.id}@${t}" title="add a ${TR_LABEL[t]} instance">+${t==='udp-zero'?'udp':t==='usbip-virt'?'usbip-real':'usbip-virt'}</button>`).join(' ');
     mk('pc:'+pc.id,x,ny,205,'pb-pc'+(pc.id===selPc?' hl-sel':''),
       `<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${meta}</div>`+
-      (rows.join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no transport — probe from Machines</span></div>')+
-      `<div class="pb-row" style="justify-content:flex-end;gap:4px;padding-right:6px">${spawn}</div>`);
+      (rows.join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no transport — probe from Machines</span></div>'));
     y=ny+80+24*rows.length;
   });
   pbMeasurePorts();
@@ -248,7 +254,16 @@ function pbRender(){
     const p=document.createElementNS('http://www.w3.org/2000/svg','path');
     p.setAttribute('class','pb-cable '+cls);
     p.setAttribute('stroke',color);
-    if(cid){p.dataset.cable=cid;p.addEventListener('pointerdown',ev=>pbCableDown(ev,cid));}
+    if(cid){
+      p.dataset.cable=cid;
+      p.addEventListener('pointerdown',ev=>pbCableDown(ev,cid));
+      p.addEventListener('contextmenu',ev=>{
+        ev.preventDefault();ev.stopPropagation();
+        PB.selCables=new Set([cid]);pbApplyCableSelection();
+        pbMenu([{label:'Delete link',danger:true,fn:pbDeleteSelected}],
+               ev.clientX,ev.clientY);
+      });
+    }
     svg.appendChild(p);return p;
   };
   (d.aggregators||[]).forEach(a=>{
@@ -290,7 +305,11 @@ function pbRender(){
     PB.cables.push({id:l.id,kind:'output',agg:l.src,transport:l.transport,pc:l.pc,
                     status:l.status,backup:l.backup,target:l.target,segs});
   });
-  /* temporary cable: being dragged */
+  /* temporary cable: being dragged or first half of a pending link */
+  if(PB.pending){
+    const el=mkPath(PB_COLORS[PB.pending.transport]||'#888','pending','');
+    PB.tempCables.push({el,from:'aggout:'+PB.pending.agg,to:'tin:'+PB.pending.transport});
+  }
   if(PB.dragCable&&PB.dragCable.el&&!PB.dragCable.el.parentNode){
     /* the drag survives a refresh: reattach the provisional cable */
     svg.appendChild(PB.dragCable.el);
@@ -302,11 +321,13 @@ function pbRender(){
     const k=p.dataset.port||'';
     p.classList.remove('hl-sel','hl-live');
     if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add('hl-sel');
-    /* tin:/tout: ids are "<pc>@<tr>@<target>" — tr is field 1 */
-    const trOf=k.slice(5).split('@')[1]||'';
-    if(k.startsWith('tout:')&&selInst.has(k.slice(5).split('@').join('|')))p.classList.add('hl-sel');
-    if((k.startsWith('tout:')||k.startsWith('tin:'))&&liveInst.has(k.slice(5).split('@').join('|')))p.classList.add('hl-live');
-    if(k.startsWith('pcin:')&&liveTr.has(trOf)&&k.slice(5).split('@')[0]===selPc)
+    /* tin:/tout: base ids are "<tr>", instance ids "<pc>@<tr>@<target>" */
+    const tid=k.slice(5),inst=tid.includes('@');
+    const selKey=inst?tid.split('@').join('|'):tid;
+    const liveKey=selKey,selSet=inst?selInst:selTr,liveSet=inst?liveInst:liveTr;
+    if(k.startsWith('tout:')&&selSet.has(selKey))p.classList.add('hl-sel');
+    if((k.startsWith('tout:')||k.startsWith('tin:'))&&liveSet.has(liveKey))p.classList.add('hl-live');
+    if(k.startsWith('pcin:')&&liveTr.has(tid.split('@')[1]||'')&&tid.split('@')[0]===selPc)
       p.classList.add('hl-live');
   });
   pbVPT();pbUpdateCables();
@@ -382,6 +403,7 @@ async function pbDeleteSelected(){
 /* ---------- selection rectangle + panning ---------- */
 
 function pbCanvasDown(e){
+  pbMenuClose();
   if(e.target.closest('.pb-node')||e.target.closest('.pb-cable')||e.target.closest('.pb-port'))return;
   const pan=e.button===1||e.shiftKey||PB.space;
   if(pan){
@@ -429,20 +451,25 @@ function pbPort(p){const s=p.dataset.port,i=s.indexOf(':');return{kind:s.slice(0
 
 /* compatible ports highlighted during a drag — works both ways */
 const PB_ACCEPT={
-  fn:['agin'],dev:['tin'],agin:['fn'],aggout:['tin'],tin:['aggout'],
+  fn:['agin'],dev:['tin'],agin:['fn'],aggout:['tin'],tin:['aggout'],tout:['pcin'],pcin:['tout'],
 };
-const PB_IN2OUT={agin:'fn',tin:'aggout'}; /* in-kind -> expected out-kind */
+const PB_IN2OUT={agin:'fn',tin:'aggout',pcin:'tout'}; /* in-kind -> expected out-kind */
 function pbHotPorts(kind,on,srcId){
   document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
     const k=pbPort(p).kind;
     let hot=!!on&&(PB_ACCEPT[kind]||[]).includes(k);
-    /* an aggregator output only reaches instance boxes that can
-     * take it: not usbip-real (physical device only) */
+    const tr=p.dataset.port.split('@')[1];
+    /* an aggregator output only reaches boxes that can take it:
+     * not usbip-real (physical device only) */
     if(hot&&kind==='aggout'&&k==='tin')
-      hot=p.dataset.port.split('@')[1]!=='usbip-real';
+      hot=(p.dataset.port.includes('@')?tr:p.dataset.port.slice(4))!=='usbip-real';
     /* a raw device only reaches an usbip-real box */
     if(hot&&kind==='dev'&&k==='tin')
-      hot=p.dataset.port.split('@')[1]==='usbip-real';
+      hot=(p.dataset.port.includes('@')?tr:p.dataset.port.slice(4))==='usbip-real';
+    /* a base transport output only reaches the pc port of the same
+     * transport; instance outputs have nothing to wire */
+    if(hot&&kind==='tout'&&k==='pcin')
+      hot=!srcId.includes('@')&&p.dataset.port.endsWith('@'+srcId);
     p.classList.toggle('hot',hot);
   });
 }
@@ -506,8 +533,15 @@ async function pbDrop(src,dst,g){
     pbReply(r,'input added');pbRefresh();return;
   }
   if(src.kind==='aggout'&&dst.kind==='tin'){
-    /* dst.id = "<pc>@<transport>@<target>" — the instance box
-     * carries everything, one gesture creates the whole link */
+    if(!dst.id.includes('@')){
+      /* base box: type only — the pc is chosen at the second
+       * gesture (transport output → pc port) */
+      if(dst.id==='usbip-real')return pbToast('USB/IP real takes a physical device, never an aggregator.');
+      PB.pending={agg:src.id,transport:dst.id};
+      pbToast('Now wire the transport output to the PC. Esc to cancel.');
+      pbRender();return;
+    }
+    /* instance box "<pc>@<transport>@<target>" — one gesture */
     const[dpc,dtr,dtarget]=dst.id.split('@');
     if(dtr==='usbip-real')return pbToast('USB/IP real takes a physical device, never an aggregator.');
     const pc=(PB.data.pcs||[]).find(p=>p.id===dpc);
@@ -518,13 +552,32 @@ async function pbDrop(src,dst,g){
     pbReply(r,'route enabled');pbRefresh();return;
   }
   if(src.kind==='tout'&&dst.kind==='pcin'){
-    /* the pc side of an instance box is implied — nothing to wire */
-    return pbToast('The box already knows its PC — wire the aggregator to its input instead.');
+    /* base-box flow: "<pc>@<transport>" pc port completes the
+     * pending link; instance tout ports need no drop (the box
+     * already knows its pc) */
+    const[dpc,dtr]=dst.id.split('@');
+    if(src.id.includes('@'))
+      return pbToast('The box already knows its PC — wire the aggregator to its input instead.');
+    if(dtr!==src.id)return pbToast(`${TR_LABEL[src.id]||src.id} output only reaches a ${TR_LABEL[src.id]||src.id} port.`);
+    const pc=(PB.data.pcs||[]).find(p=>p.id===dpc);
+    const cap=(pc?.caps||{})[dtr]||{s:'unknown'};
+    if(!['unconfigured','disconnected','available','active'].includes(cap.s))
+      return pbToast(`${TR_LABEL[dtr]||dtr} on ${pc?.name||dpc}: ${cap.why||cap.s} — probe/fix it in the Machines tab.`);
+    if(!(PB.pending&&PB.pending.transport===src.id))
+      return pbToast('First wire an aggregator output to this transport.');
+    /* default target: the pc's declared addr or the global udp target */
+    const target=src.id==='udp-zero'
+      ?(pc?.addr?pc.addr+':7210':(PB.cfg?.udp_target||''))
+      :'';
+    const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:PB.pending.agg,transport:src.id,pc:dpc,target,backup:'0'}});
+    PB.pending=null;pbReply(r,'route enabled');pbRefresh();return;
   }
-  if((src.kind==='fn'||src.kind==='dev')&&dst.kind==='tin')
-    return pbToast(dst.id.split('@')[1]==='usbip-real'
+  if((src.kind==='fn'||src.kind==='dev')&&dst.kind==='tin'){
+    const dtr=dst.id.includes('@')?dst.id.split('@')[1]:dst.id;
+    return pbToast(dtr==='usbip-real'
       ?'USB/IP real export: backend not integrated yet.'
       :'A function goes through an aggregator first (input port on the left), then the aggregator wires to the transport.');
+  }
   if(src.kind==='aggout'&&dst.kind==='pcin')
     return pbToast('An aggregator links to a transport box; the box reaches the PC.');
   if(src.kind==='tout'&&dst.kind==='agin')
@@ -535,9 +588,18 @@ function pbReply(r,ok){const s=(r?.reply||'').trim();pbToast(s.startsWith('OK')?
 
 /* ---------- transport instances (spawn / delete boxes) ---------- */
 
-async function pbEpAdd(spec){
-  const[pc,tr]=spec.split('@');
-  const p=(PB.data.pcs||[]).find(x=>x.id===pc);
+/* toolbar spawn: choose the pc, then the instance's target */
+async function pbEpAdd(tr){
+  const pcs=PB.data?.pcs||[];
+  if(!pcs.length)return pbToast('Add a PC first.');
+  let pc=pcs.length===1?pcs[0].id:null;
+  if(!pc){
+    pc=prompt('Instance on which PC? ('+pcs.map(p=>p.id).join(', ')+')',PB.selPc||pcs[0].id);
+    if(pc===null)return;
+    pc=pc.trim();
+    if(!pcs.find(p=>p.id===pc))return pbToast(`Unknown PC "${pc}".`);
+  }
+  const p=pcs.find(x=>x.id===pc);
   let target='';
   if(tr==='udp-zero'){
     target=prompt(`Target host:port for the new UDP instance on ${p?.name||pc}:`,p?.addr?p.addr+':7210':'');
@@ -562,6 +624,64 @@ async function pbEpDel(iid){
               '\nNo cable attached.')))return;
   const r=await api('/api/pc-cmd',{json:{cmd:`PCEPDEL ${pc}|${tr}|${target||''}`}});
   pbReply(r,'instance removed');pbRefresh();
+}
+async function pbAggRename(id){
+  const a=(PB.data.aggregators||[]).find(x=>x.id===id);
+  const name=prompt('Aggregator name:',a?.name||id);
+  if(name===null||!name.trim())return;
+  const r=await api('/api/aggregator',{json:{op:'rename',id,name:name.trim()}});
+  pbReply(r,'aggregator renamed');pbRefresh();
+}
+async function pbAggDel(id){
+  const a=(PB.data.aggregators||[]).find(x=>x.id===id);
+  if(!confirm(`Delete ${a?.name||id} and all its links?`))return;
+  const r=await api('/api/aggregator',{json:{op:'del',id}});
+  pbReply(r,'aggregator deleted');PB.selNode=null;pbRefresh();
+}
+async function pbPcRename(id){
+  const p=(PB.data.pcs||[]).find(x=>x.id===id);
+  const name=prompt('PC name:',p?.name||id);
+  if(name===null||!name.trim())return;
+  const r=await api('/api/pc-cmd',{json:{cmd:`PCRENAME ${id}|${name.trim()}`}});
+  pbReply(r,'PC renamed');pbRefresh();
+}
+async function pbPcDel(id){
+  const p=(PB.data.pcs||[]).find(x=>x.id===id);
+  if(!confirm(`Delete ${p?.name||id} and all its links and endpoints?`))return;
+  const r=await api('/api/pc-cmd',{json:{cmd:`PCDEL ${id}`}});
+  pbReply(r,'PC deleted');PB.selNode=null;pbRefresh();
+}
+
+/* ---------- right-click context menu ---------- */
+
+function pbMenuClose(){if(PB.menu){PB.menu.remove();PB.menu=null}}
+function pbMenu(items,x,y){
+  pbMenuClose();
+  const m=document.createElement('div');m.className='pb-menu';
+  m.style.left=x+'px';m.style.top=y+'px';
+  for(const it of items){
+    const b=document.createElement('button');
+    b.textContent=it.label;if(it.danger)b.classList.add('danger');
+    b.addEventListener('pointerdown',ev=>{ev.stopPropagation();pbMenuClose();it.fn()});
+    m.appendChild(b);
+  }
+  document.body.appendChild(m);PB.menu=m;
+  setTimeout(()=>addEventListener('pointerdown',pbMenuClose,{once:true}),0);
+}
+function pbNodeMenu(ev,nid){
+  const[kind,id]=nid.split(':');
+  const items=[];
+  if(kind==='tr'&&id.includes('@'))
+    items.push({label:'Delete instance',danger:true,fn:()=>pbEpDel(id)});
+  else if(kind==='tr')
+    items.push({label:'Built-in transport box',fn:()=>{}});
+  else if(kind==='agg')
+    items.push({label:'Rename aggregator',fn:()=>pbAggRename(id)},
+               {label:'Delete aggregator',danger:true,fn:()=>pbAggDel(id)});
+  else if(kind==='pc')
+    items.push({label:'Rename PC',fn:()=>pbPcRename(id)},
+               {label:'Delete PC',danger:true,fn:()=>pbPcDel(id)});
+  if(items.length)pbMenu(items,ev.clientX,ev.clientY);
 }
 
 /* ---------- inspector ---------- */
@@ -667,6 +787,10 @@ function pbShowInspector(){
       return;
     }
     if(kind==='tr'){
+      if(!id.includes('@')){
+        e.innerHTML=`<h3>${TR_LABEL[id]||id}</h3><p class="hint">Base transport box — wire an aggregator output to its input, then its output to a PC port.</p>`;
+        return;
+      }
       /* id = "<pc>@<transport>@<target>" — an instance box */
       const[ipc,itr,itgt]=id.split('@');
       const pc=(d.pcs||[]).find(p=>p.id===ipc);
@@ -709,6 +833,7 @@ function pbInit(){
   addEventListener('keydown',e=>{
     if(e.code==='Space'&&e.target===document.body)PB.space=true;
     if(e.key==='Escape'){
+      pbMenuClose();
       if(PB.pending){PB.pending=null;pbRender();}
       PB.selCables.clear();PB.selNode=null;
       pbApplyCableSelection();pbShowInspector();return;
@@ -724,5 +849,8 @@ function pbInit(){
   document.getElementById('pb-reset').onclick=()=>{PB.pos={};pbSave();pbRender()};
   document.getElementById('pb-add-pc').onclick=pbShowAddPc;
   document.getElementById('pb-add-agg').onclick=pbShowAddAgg;
+  document.getElementById('pb-add-udp').onclick=()=>pbEpAdd('udp-zero');
+  document.getElementById('pb-add-uvirt').onclick=()=>pbEpAdd('usbip-virt');
+  document.getElementById('pb-add-ureal').onclick=()=>pbEpAdd('usbip-real');
   pbRefresh();
 }
