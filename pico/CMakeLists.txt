@@ -42,6 +42,22 @@ pico_use_wifi_firmware_partition(pk_bootloader NO_EMBEDDED_PT)
 pico_add_extra_outputs(pk_bootloader)
 
 find_program(PICOTOOL_EXECUTABLE picotool REQUIRED)
+# la famille uf2 'cyw43-firmware' (blob cyw43 en partition dédiée, requis
+# par le bootloader pour la led) n'est reconnue que depuis picotool 2.2.0 —
+# un picotool système plus ancien échoue de façon cryptique en fin de build
+execute_process(
+    COMMAND ${PICOTOOL_EXECUTABLE} version
+    OUTPUT_VARIABLE PICOTOOL_VERSION_TEXT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+)
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" PICOTOOL_VERSION "${PICOTOOL_VERSION_TEXT}")
+if(NOT PICOTOOL_VERSION OR PICOTOOL_VERSION VERSION_LESS "2.2.0")
+    message(FATAL_ERROR
+        "picotool '${PICOTOOL_VERSION}' (${PICOTOOL_EXECUTABLE}) trop ancien ou "
+        "version illisible: 'cyw43-firmware' exige picotool >= 2.2.0 "
+        "(projet epingle 2.3.1 — voir tools/build/install-deps-debian.sh)")
+endif()
+message(STATUS "picotool ${PICOTOOL_VERSION} (${PICOTOOL_EXECUTABLE})")
 add_custom_command(TARGET pk_bootloader POST_BUILD
     COMMAND ${PICOTOOL_EXECUTABLE} partition create
         ${CMAKE_CURRENT_LIST_DIR}/partition/main.json

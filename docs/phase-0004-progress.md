@@ -197,3 +197,54 @@ du daemon (pas simplement désactivé) :
 - **Phases abandonnées** : 0004-D (udp pico), 0004-E (bluetooth pico),
   0004-G (usb/ip pico). **Prochaine étape : 0004-F — usb/ip sur le
   zero 2 w**, jamais sur le pico.
+
+## Build bootloader — cause racine et correctif (13 déc.)
+
+**Erreur exacte** : `ERROR: Could not parse family ID from cyw43-firmware:
+cyw43-firmware is not a valid family ID` — émise à l'étape post-build
+`picotool partition create` de `pk_bootloader`.
+
+**Cause** : le répertoire `pico/build/` configuré à la main pinait
+`PICOTOOL_EXECUTABLE=/usr/bin/picotool` (v2.1.1 système). La famille uf2
+`cyw43-firmware` (blob cyw43 en partition flash dédiée) n'est reconnue
+que depuis picotool 2.2.0 — le JSON `pico/partition/main.json` et les
+UF2 `<target>_wifi_firmware` du SDK l'exigent tous deux. Aucune
+régression du code : le chemin canonique `tools/build/build-pico.sh`
+épingle picotool 2.3.1 et a toujours fonctionné.
+
+**La partition wifi reste nécessaire** : la led du bootloader dépend du
+blob cyw43 (~230 Kio) qui ne tient pas dans l'espace non partitionné
+de 64 Kio — `pico_use_wifi_firmware_partition(pk_bootloader)` est
+maintenu. Les images firmware embarquent leur blob (self-contained).
+
+**Correctifs** :
+- Garde-fou configure-time dans `pico/CMakeLists.txt` : picotool < 2.2.0
+  → `FATAL_ERROR` explicite au configure au lieu d'un échec cryptique en
+  fin de build. Vérifié : 2.1.1 rejette, 2.3.1 passe.
+- `pico/build/` reconfiguré avec picotool 2.3.1 ; `pk_bootloader` et
+  tous les artefacts compilent.
+- Nouveau job CI `.github/workflows/build.yml` : deps épinglées via
+  `install-deps-debian.sh` (SDK 2.3.1 tag, picotool 2.3.1 + sha256),
+  `CLEAN_BUILD=1 build-pico.sh`, contrôle explicite des 9 artefacts,
+  `picotool info -a` sur les images, build zero + test protocole,
+  upload des artefacts. Échec réel si une cible manque.
+
+**Vérifications A/B (statique, hors matériel)** : `picotool info -a`
+sur `pk_bootloader_full.uf2` — partition table singleton, hash
+vérifié : app-a `0x10000→0x190000`, app-b `0x190000→0x310000` (liée),
+wifi-a `0x310000→0x350000` (id `0x776966696669726d`), wifi-b
+`0x350000→0x390000` (liée) — disposition inchangée, compatible avec
+les appareils déployés et pkflash. Firmware a=1.0 / b=1.4+tbyb.
+
+**Outils** : SDK 2.3.1, picotool 2.3.1, TinyUSB 86ad6e56c,
+cyw43-driver 055d642, arm-none-eabi-gcc 14.2.1, cmake 3.31.6,
+ninja 1.12.1.
+
+**Reproduction** : `cmake -S pico -B build-x -DPICOTOOL_EXECUTABLE=/usr/bin/picotool`
+→ refuse net au configure ; `CLEAN_BUILD=1 ./tools/build/build-pico.sh`
+→ build complet (bootloader 71K uf2, wifi firmware 455K uf2, firmwares
+264K bin / 527K uf2 chacun).
+
+**Risque restant** : les autres configurations manuelles de build dirs
+hors `tools/build/` peuvent encore se tromper d'outils — le garde-fou
+couvre picotool; SDK/toolchain restent à la vigilance de l'opérateur.
