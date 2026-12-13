@@ -28,6 +28,7 @@ struct pkfn {
     char    id[PKM_ID_LEN];
     uint8_t kind;                 /* enum pkfn_kind */
     uint8_t active;               /* slot utilisé */
+    uint8_t primary;              /* fonction réellement portée par le noeud */
     int     dev;                  /* index du périphérique parent */
     char    name[PKM_NAME_LEN];
 };

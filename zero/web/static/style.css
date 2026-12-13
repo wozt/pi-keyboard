@@ -151,6 +151,8 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-port.in { left: -18px; }
 .pb-port.hot { border-color: #fff; background: #6ea8fe; box-shadow: 0 0 6px #6ea8fe; }
 .pb-port.raw { border-color: #e0a64e; }
+.pb-port.add { border-style: dashed; opacity: .7; }
+.pb-dim { color: #66738c; font-style: italic; }
 /* câbles sobres : couleur par transport, aucun glow permanent —
  * la surbrillance est réservée au survol et à la sélection */
 .pb-cable { fill: none; stroke-width: 3; opacity: .8; cursor: pointer; }

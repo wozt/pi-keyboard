@@ -83,6 +83,7 @@ struct input_dev {
     bool is_mouse;
     char busid[64];          /* "1-1.4" — résolu via sysfs à la capture */
     uint8_t fns;             /* masque de bits enum pkfn_kind (pkcap) */
+    uint8_t fns_primary;     /* fonctions réellement portées par ce noeud */
     unsigned long ev_count;
     unsigned long rel_count;
 };
@@ -1195,10 +1196,11 @@ static int try_grab_device(const char *path, const char *match_substring) {
     /* capacités hid → masque pkfn_kind (patchbay) */
     #define PKD_HAS_KEY(k) (keybits[(k) / (8 * sizeof(long))] & (1ul << ((k) % (8 * sizeof(long)))))
     uint8_t fns = 0;
+    const bool has_letters  = PKD_HAS_KEY(KEY_A) && PKD_HAS_KEY(KEY_Z);
+    const bool has_consumer = PKD_HAS_KEY(KEY_VOLUMEUP) || PKD_HAS_KEY(KEY_PLAYPAUSE) ||
+                              PKD_HAS_KEY(KEY_MUTE) || PKD_HAS_KEY(KEY_NEXTSONG);
     if (looks_like_keyboard) fns |= (1u << PKFN_KEYBOARD);
-    if (PKD_HAS_KEY(KEY_VOLUMEUP) || PKD_HAS_KEY(KEY_PLAYPAUSE) ||
-        PKD_HAS_KEY(KEY_MUTE) || PKD_HAS_KEY(KEY_NEXTSONG))
-        fns |= (1u << PKFN_CONSUMER);
+    if (has_consumer) fns |= (1u << PKFN_CONSUMER);
     if (is_mouse) fns |= (1u << PKFN_MOUSE);
     {
         unsigned long absbits[(ABS_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
@@ -1207,8 +1209,24 @@ static int try_grab_device(const char *path, const char *match_substring) {
             PKD_HAS_KEY(BTN_GAMEPAD) || PKD_HAS_KEY(BTN_JOYSTICK))
             fns |= (1u << PKFN_GAMEPAD);
     }
+    /* fonction primaire = celle que le noeud remplit vraiment ; les
+     * interfaces auxiliaires (contrôle RGB, récepteur unifying…) se
+     * déclarent souvent en plus et ne doivent pas apparaître en ports :
+     * - clavier : des lettres réelles
+     * - souris : axes relatifs ET bouton gauche
+     * - multimedia : touches consumer portées par un vrai clavier
+     * - manette : boutons gamepad
+     * les fonctions non primaires restent routables via le wildcard */
+    uint8_t fns_primary = 0;
+    if (has_letters) {
+        fns_primary |= (1u << PKFN_KEYBOARD);
+        if (has_consumer) fns_primary |= (1u << PKFN_CONSUMER);
+    }
+    if (is_mouse && PKD_HAS_KEY(BTN_LEFT)) fns_primary |= (1u << PKFN_MOUSE);
+    if (fns & (1u << PKFN_GAMEPAD)) fns_primary |= (1u << PKFN_GAMEPAD);
     #undef PKD_HAS_KEY
     inputs[slot].fns = fns;
+    inputs[slot].fns_primary = fns_primary;
     /* identité stable : chemin usb physique via sysfs (jamais eventN) */
     {
         const char *ev = strrchr(path, '/');
@@ -1965,6 +1983,7 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
         snprintf(gin[n_in].name, sizeof(gin[n_in].name), "%s", inputs[i].name);
         snprintf(gin[n_in].busid, sizeof(gin[n_in].busid), "%s", inputs[i].busid);
         gin[n_in].fns = inputs[i].fns;
+        gin[n_in].fns_primary = inputs[i].fns_primary;
         n_in++;
     }
     memset(st, 0, sizeof(*st));

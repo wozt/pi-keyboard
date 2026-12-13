@@ -184,13 +184,32 @@ static void attach_captured(struct pkmodel *m,
             /* L'identité visible dans le graphe est celle du périphérique,
              * pas eventX. Le busid ne sert qu'à rattacher l'evdev courant. */
             snprintf(fid, sizeof(fid), "%s:%s", d->id, pkfn_name(kind));
-            /* déduplique : plusieurs noeuds evdev, même fonction */
-            int dup = 0;
-            for (int k = 0; k < m->fn_count; k++)
-                if (m->fn[k].active && !strcmp(m->fn[k].id, fid)) { dup = 1; break; }
-            if (!dup)
-                pkm_fn_add(m, fid, kind, di, in->name);
+            /* déduplique : plusieurs noeuds evdev, même fonction ;
+             * primary est un OU sur les noeuds qui portent la fonction */
+            int k;
+            for (k = 0; k < m->fn_count; k++)
+                if (m->fn[k].active && !strcmp(m->fn[k].id, fid)) break;
+            struct pkfn *f = (k < m->fn_count)
+                ? &m->fn[k]
+                : pkm_fn_add(m, fid, kind, di, in->name);
+            if (f && (in->fns_primary & (1u << kind))) f->primary = 1;
         }
+    }
+    /* périphérique spécialiste : aucun noeud ne revendique une fonction
+     * primaire → tout exposer (sinon un périphérique réel n'aurait aucun
+     * port affiché) */
+    for (int di = 0; di < m->dev_count; di++) {
+        if (!m->dev[di].active || !m->dev[di].captured) continue;
+        int has_primary = 0, first = -1, last = -1;
+        for (int k = 0; k < m->fn_count; k++) {
+            if (!m->fn[k].active || m->fn[k].dev != di) continue;
+            if (first < 0) first = k;
+            last = k;
+            if (m->fn[k].primary) has_primary = 1;
+        }
+        if (first >= 0 && !has_primary)
+            for (int k = first; k <= last; k++)
+                if (m->fn[k].active && m->fn[k].dev == di) m->fn[k].primary = 1;
     }
 }
 
@@ -345,8 +364,10 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
         for (int k = 0; k < m->fn_count; k++) {
             const struct pkfn *f = &m->fn[k];
             if (!f->active || f->dev != i) continue;
-            n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"kind\":\"%s\"}",
-                          first ? "" : ",", f->id, pkfn_name(f->kind));
+            n += snprintf(buf + n, cap - n,
+                          "%s{\"id\":\"%s\",\"kind\":\"%s\",\"primary\":%d}",
+                          first ? "" : ",", f->id, pkfn_name(f->kind),
+                          f->primary ? 1 : 0);
             first = 0;
         }
         n += snprintf(buf + n, cap - n, "]}");

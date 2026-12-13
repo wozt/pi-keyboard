@@ -76,25 +76,39 @@ function pbRender(){
     e.querySelectorAll('.pb-port').forEach(p=>p.addEventListener('pointerdown',ev=>pbPortDown(ev,p)));
     e.addEventListener('pointerdown',ev=>{if(ev.target.closest('.pb-port'))return;pbNodeDown(ev,e)});
   };
+  /* fonctions explicitement câblées — elles restent visibles même si non
+   * primaires (le wildcard ne rend pas une fonction auxiliaire visible) */
+  PB.linkedFns=new Set();
+  (d.aggregators||[]).forEach(a=>(a.inputs||[]).forEach(i=>{if(i!=='*')PB.linkedFns.add(i)}));
+  const fnVisible=f=>f.primary!==0||PB.linkedFns.has(f.id);
   let y=24;
   (d.devices||[]).forEach(dev=>{
     const[x,ny]=pbNodePos('dev:'+dev.id,24,y);
-    const fns=(dev.fns||[]).map(f=>`<div class="pb-row"><span class="pb-fn">${PKFN_LABEL[f.kind]||f.kind}</span><span class="pb-port out" data-port="fn:${f.id}"></span></div>`).join('');
+    const shown=(dev.fns||[]).filter(fnVisible),hidden=(dev.fns||[]).length-shown.length;
+    const fns=shown.map(f=>`<div class="pb-row"><span class="pb-fn">${PKFN_LABEL[f.kind]||f.kind}</span><span class="pb-port out" data-port="fn:${f.id}"></span></div>`).join('');
+    const aux=hidden?`<div class="pb-sub">+${hidden} fonction${hidden>1?'s':''} auxiliaire${hidden>1?'s':''} (non primaire${hidden>1?'s':''})</div>`:'';
     const raw=dev.cls==='hub'?'':`<div class="pb-row"><span class="pb-fn">usb brut</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
     mk('dev:'+dev.id,x,ny,205,'pb-dev',
-      `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(dev.id)} · ${dev.cls}</div>${fns}${raw}`);
-    y=ny+70+24*((dev.fns||[]).length+(dev.cls==='hub'?0:1));
+      `<div class="pb-title">${DEV_ICON[dev.cls]||'?'} ${esc(dev.name)}</div><div class="pb-sub">${esc(dev.id)} · ${dev.cls}</div>${fns}${aux}${raw}`);
+    y=ny+70+24*(shown.length+(dev.cls==='hub'?0:1)+(hidden?1:0));
   });
   y=24;
   (d.aggregators||[]).forEach(a=>{
     const[x,ny]=pbNodePos('agg:'+a.id,330,y);
-    const names=(a.inputs||[]).map(id=>id==='*'?'tout':((pbFunction(id)||{}).kind?(PKFN_LABEL[pbFunction(id).kind]):id)).join(', ')||'aucune entrée';
+    /* un port d'entrée par entrée déclarée — chaque câble aboutit à SON
+     * point ; la ligne "＋ entrée" reçoit les nouvelles entrées */
+    const rows=(a.inputs||[]).map((inp,k)=>{
+      const lbl=inp==='*'?'tout (wildcard)':((pbFunction(inp)||{}).kind?PKFN_LABEL[pbFunction(inp).kind]:inp);
+      const key=inp==='*'?'*':'i'+k;
+      return`<div class="pb-row"><span class="pb-port in" data-port="agin:${a.id}@${key}"></span><span class="pb-fn">${esc(lbl)}</span></div>`;
+    }).join('')||'<div class="pb-row"><span class="pb-fn pb-dim">aucune entrée</span></div>';
+    const addRow=`<div class="pb-row"><span class="pb-port in add" data-port="agin:${a.id}@+"></span><span class="pb-fn pb-dim">＋ entrée</span></div>`;
     mk('agg:'+a.id,x,ny,215,'pb-agg',
       `<div class="pb-title">▦ ${esc(a.name)}</div><div class="pb-sub">${a.profile}</div>`+
-      `<div class="pb-row"><span class="pb-port in" data-port="agin:${a.id}"></span><span class="pb-fn">entrées : ${esc(names)}</span></div>`+
+      rows+addRow+
       `<div class="pb-row right"><span class="pb-fn">sortie HID logique</span><span class="pb-port out" data-port="aggout:${a.id}"></span></div>`+
       `<div class="pb-live">moteur</div>`);
-    y=ny+128;
+    y=ny+84+24*((a.inputs||[]).length+2);
   });
   y=40;
   (d.transports||[]).forEach(t=>{
@@ -124,23 +138,24 @@ function pbRender(){
   };
   (d.aggregators||[]).forEach(a=>{
     const ins=a.inputs||[];
-    for(const inp of ins){
+    ins.forEach((inp,k)=>{
       if(inp==='*'){
-        /* wildcard : un câble par fonction capturée, suppression ciblée
-         * matérialise le reste côté daemon */
+        /* wildcard : un câble par fonction visible (primaire ou câblée),
+         * suppression ciblée matérialise le reste côté daemon */
         for(const dev of(d.devices||[]))for(const f of(dev.fns||[])){
+          if(!fnVisible(f))continue;
           const cid=`in:${a.id}:*:${f.id}`;
           const el=mkPath('#7f95b8','input wild'+(PB.selCables.has(cid)?' sel':''),cid);
           PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:f.id,wild:true,
-                          segs:[{el,from:'fn:'+f.id,to:'agin:'+a.id}]});
+                          segs:[{el,from:'fn:'+f.id,to:`agin:${a.id}@*`}]});
         }
       }else{
         const cid=`in:${a.id}:${inp}`;
         const el=mkPath('#7f95b8','input'+(PB.selCables.has(cid)?' sel':''),cid);
         PB.cables.push({id:cid,kind:'input',agg:a.id,fnKey:inp,wild:false,
-                        segs:[{el,from:'fn:'+inp,to:'agin:'+a.id}]});
+                        segs:[{el,from:'fn:'+inp,to:`agin:${a.id}@i${k}`}]});
       }
-    }
+    });
   });
   (d.links||[]).forEach(l=>{
     const st=pbCableStatus(l);
@@ -349,7 +364,8 @@ async function pbDrop(src,dst,g){
   /* tirage inversé : depuis un port d'entrée vers une sortie */
   if(PB_IN2OUT[src.kind]===dst.kind){const t=src;src=dst;dst=t;}
   if(src.kind==='fn'&&dst.kind==='agin'){
-    const r=await api('/api/aggregation-link',{json:{op:'input-add',agg:dst.id,fn:src.id}});
+    /* port "agin:<agg>@<clé>" — la clé n'est qu'un point d'ancrage */
+    const r=await api('/api/aggregation-link',{json:{op:'input-add',agg:dst.id.split('@')[0],fn:src.id}});
     pbReply(r,'entrée ajoutée');pbRefresh();return;
   }
   if(src.kind==='aggout'&&dst.kind==='tin'){

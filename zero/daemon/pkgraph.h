@@ -12,6 +12,7 @@ struct pkg_input {
     char name[256];
     char busid[PKM_ID_LEN];   /* "1-1.4" — résolu via sysfs à la capture */
     uint8_t fns;              /* masque de bits enum pkfn_kind */
+    uint8_t fns_primary;      /* fonctions réellement portées par ce noeud */
 };
 
 /* état des backends observé par le daemon (uart, bt, usbip) */
