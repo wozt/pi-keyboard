@@ -263,6 +263,10 @@ class Uv:
             return True
         host = cfg.get("host", "")
         known = self.ports()
+        # the server may drop our attach (unbind, device reset or a
+        # hardware mode change): a port that vanished must be
+        # re-attached, not trusted from local bookkeeping
+        self.attached &= set(known)
         for dev in sorted(set(want) - self.attached):
             if dev in known:           # already attached (not by us)
                 self.attached.add(dev)
