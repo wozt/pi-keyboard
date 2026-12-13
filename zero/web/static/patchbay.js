@@ -193,10 +193,11 @@ function pbRender(){
     y=ny+84+24*((a.inputs||[]).length+2);
   });
   y=40;
-  /* base boxes: one per transport type — wire agg → base → pc to
-   * create a link on any pc (the endpoint is materialized at link
-   * time); spawned instances sit below, bound to their pc */
+  /* base boxes: one per transport type — wiring template only,
+   * shown while the transport has NO instance; real endpoints and
+   * spawned boxes take over below so nothing is displayed twice */
   (d.transports||[]).forEach(t=>{
+    if(PB.instances.some(i=>i.tr===t.id))return;
     const[x,ny]=pbNodePos('tr:'+t.id,640,y);
     const trCls=(t.available?'':' hl-off');
     mk('tr:'+t.id,x,ny,175,'pb-tr pb-tr-base'+trCls,
@@ -619,6 +620,16 @@ async function pbEpAdd(tr){
 async function pbEpDel(iid){
   const[pc,tr,target]=iid.split('@');
   const linked=PB.cables.filter(c=>c.kind==='output'&&c.pc===pc&&c.transport===tr&&(c.target||'')===(target||''));
+  const inst=(PB.instances||[]).find(i=>i.pc===pc&&i.tr===tr&&i.target===(target||''));
+  if(!inst?.ep){
+    /* placeholder box (capability hint, no daemon endpoint): only
+     * its cables can be removed */
+    if(!linked.length)return pbToast('Nothing to remove — the box is only a wiring hint.');
+    if(!confirm(`Remove the ${linked.length} link${linked.length>1?'s':''} wired to this box?`))return;
+    for(const c of linked)
+      await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}});
+    pbToast('links removed');pbRefresh();return;
+  }
   if(!confirm(`Remove ${TR_LABEL[tr]||tr}${target?' → '+target:''} on ${pc}?`+
               (linked.length?`\n${linked.length} cable${linked.length>1?'s':''} attached — they will be deleted too.`:
               '\nNo cable attached.')))return;
@@ -671,8 +682,15 @@ function pbMenu(items,x,y){
 function pbNodeMenu(ev,nid){
   const[kind,id]=nid.split(':');
   const items=[];
-  if(kind==='tr'&&id.includes('@'))
-    items.push({label:'Delete instance',danger:true,fn:()=>pbEpDel(id)});
+  if(kind==='tr'&&id.includes('@')){
+    const[pc,tr,target]=id.split('@');
+    const inst=(PB.instances||[]).find(i=>i.pc===pc&&i.tr===tr&&i.target===(target||''));
+    const nLinked=PB.cables.filter(c=>c.kind==='output'&&c.pc===pc&&c.transport===tr&&(c.target||'')===(target||'')).length;
+    if(inst?.ep)
+      items.push({label:'Delete instance'+(nLinked?` (+${nLinked} link${nLinked>1?'s':''})`:''),danger:true,fn:()=>pbEpDel(id)});
+    else if(nLinked)
+      items.push({label:`Delete ${nLinked} link${nLinked>1?'s':''}`,danger:true,fn:()=>pbEpDel(id)});
+  }
   else if(kind==='tr')
     items.push({label:'Built-in transport box',fn:()=>{}});
   else if(kind==='agg')

@@ -3575,11 +3575,17 @@ static void control_handle_command(int fd, char *line) {
             if (!strcmp(pkt_name(t), a + 1)) { tr = t; break; }
         struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
         if (!pc || tr < 0) { control_reply(fd, "ERR unknown pc or transport\n"); return; }
+        if (tr == PKT_USB_PICO) {
+            /* the usb cable is physical, not an endpoint — removing
+             * its box means deleting the link instead */
+            control_reply(fd, "ERR usb-pico is not an endpoint\n"); return;
+        }
         int rt = (tr == PKT_UDP_ZERO) ? PKRT_UDP_ZERO :
                  (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO : PKRT_USBIP;
         int pi = (int)(pc - router.pc), ep = -1;
         for (int e = 0; e < pc->ep_count; e++)
-            if (pc->ep[e].type == rt && !strcmp(pc->ep[e].target, b + 1)) {
+            if (pc->ep[e].type == rt && !strcmp(pc->ep[e].target, b + 1) &&
+                pc->ep[e].usbip_real == (tr == PKT_USBIP_REAL)) {
                 ep = e; break;
             }
         if (ep < 0) { control_reply(fd, "ERR unknown endpoint\n"); return; }
