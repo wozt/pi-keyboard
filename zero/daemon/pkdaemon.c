@@ -685,7 +685,8 @@ static void bt_client_io(void) {
 
 static void bt_send_report(uint8_t type, const uint8_t *payload, size_t len) {
     if (bt_fd < 0) return;
-    uint8_t msg[32];
+    /* UP payloads carry "seed|name|target" — well past a hid report */
+    uint8_t msg[160];
     if (len + 2 > sizeof(msg)) return;
     msg[0] = type;
     msg[1] = (uint8_t)len;

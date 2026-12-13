@@ -444,6 +444,7 @@ static gboolean pairing_expire(gpointer data) {
     pairing_mode = FALSE;
     adapter_set("Discoverable", FALSE);
     adapter_set("Pairable", FALSE);
+    if (!solicited) adapter_set("Powered", FALSE);
     fprintf(stderr, "pkbt: fenetre d'association fermee\n");
     pair_timer = 0;
     return G_SOURCE_REMOVE;
@@ -455,6 +456,10 @@ static void adapter_connectable(void) {
 
 static void pairing_start(void) {
     pairing_mode = TRUE;
+    /* pairing implies the device must be alive — power it even when
+     * the bt path is not currently solicited by a link */
+    adapter_set("Powered", TRUE);
+    adapter_connectable();
     adapter_set("Discoverable", TRUE);
     adapter_set("Pairable", TRUE);
     if (pair_timer) g_source_remove(pair_timer);
@@ -467,6 +472,9 @@ static void pairing_stop(void) {
     pairing_mode = FALSE;
     adapter_set("Discoverable", FALSE);
     adapter_set("Pairable", FALSE);
+    /* back to sleep if the window was only an exception to the
+     * powered-off idle state */
+    if (!solicited) adapter_set("Powered", FALSE);
 }
 
 /* ---------- solicitation (UP/DOWN) ----------
@@ -565,6 +573,10 @@ static void solicit_up(const uint8_t *pl, int len) {
     solicited = TRUE;
     adapter_set("Powered", TRUE);
     adapter_connectable();
+    /* an armed bt path is a keyboard in pairing mode: advertised,
+     * pairable, auto-accepting (our agent answers — no input) */
+    adapter_set("Discoverable", TRUE);
+    adapter_set("Pairable", TRUE);
     fprintf(stderr, "pkbt: sollicite (%s, %s, %s)\n", dev_seed, a + 1, dev_target);
     if (!reconnect_timer && dev_target[0] &&
         !(ctrl_fd >= 0 && intr_fd >= 0)) {
@@ -679,6 +691,7 @@ static void agent_call(GDBusConnection *conn, const gchar *sender, const gchar *
                        const gchar *iface, const gchar *method, GVariant *params,
                        GDBusMethodInvocation *inv, gpointer data) {
     (void)conn; (void)sender; (void)path; (void)iface; (void)params; (void)data;
+    fprintf(stderr, "pkbt: agent call %s\n", method);
     if (!strcmp(method, "RequestPinCode"))
         g_dbus_method_invocation_return_value(inv, g_variant_new("(s)", "0000"));
     else if (!strcmp(method, "RequestPasskey"))
@@ -818,9 +831,7 @@ static gboolean bluez_register(void) {
         g_variant_new("(os)", "/org/pikeyboard/agent", "NoInputNoOutput"),
         NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
     if (err) {
-        if (!g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT) &&
-            !strstr(err->message, "AlreadyExists"))
-            fprintf(stderr, "pkbt: register agent: %s\n", err->message);
+        fprintf(stderr, "pkbt: register agent: %s\n", err->message);
         g_error_free(err);
         err = NULL;
     }
@@ -828,7 +839,11 @@ static gboolean bluez_register(void) {
         "org.bluez.AgentManager1", "RequestDefaultAgent",
         g_variant_new("(o)", "/org/pikeyboard/agent"),
         NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
-    if (err) { g_error_free(err); err = NULL; }
+    if (err) {
+        fprintf(stderr, "pkbt: default agent: %s\n", err->message);
+        g_error_free(err);
+        err = NULL;
+    }
 
     char *xml = build_sdp_xml();
     GVariantBuilder opts;

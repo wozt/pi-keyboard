@@ -38,7 +38,7 @@ static void tray_setup(GtkWidget *win);
 
 #define STATUS_PATH "/run/pi-keyboard-recv/status"
 #define CONF_PATH ".config/pi-keyboard-companion.conf"
-#define COMPANION_VER "0.2.0"
+#define COMPANION_VER "0.3.0"
 
 typedef struct {
     GtkWidget *lb_state, *lb_packets, *lb_quality, *lb_emitter, *lb_age, *lb_dup;
@@ -84,6 +84,7 @@ static void conf_save(ui_t *ui) {
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "host=%s\n", gtk_entry_get_text(GTK_ENTRY(ui->entry_host)));
+    fprintf(f, "pass=%s\n", gtk_entry_get_text(GTK_ENTRY(ui->entry_pass)));
     /* pairing fields written by hand or provisioned — keep them */
     char v[128];
     if (read_key(path, "pc_id", v, sizeof(v)) && v[0]) fprintf(f, "pc_id=%s\n", v);
@@ -96,6 +97,8 @@ static void conf_load(ui_t *ui) {
     conf_path(path, sizeof(path));
     if (read_key(path, "host", val, sizeof(val)) && val[0])
         gtk_entry_set_text(GTK_ENTRY(ui->entry_host), val);
+    if (read_key(path, "pass", val, sizeof(val)) && val[0])
+        gtk_entry_set_text(GTK_ENTRY(ui->entry_pass), val);
 }
 
 /* ---------- PKCAP1 capability reporting ----------
@@ -194,6 +197,279 @@ static gboolean caps_tick(gpointer data) {
     return TRUE;
 }
 
+/* ---------- bluetooth auto-pair (swift-pair style) ---------- */
+
+static int http_req(const char *host, const char *method, const char *path,
+                    const char *token, const char *body, char *out, size_t cap);
+extern char g_token[];
+
+/* while the zero arms a bt link toward this pc it advertises as the
+ * feeding aggregator's name, powered + pairable, and dials our mac
+ * every few seconds like a real keyboard reconnecting. this module
+ * covers the host half of the first pairing — fully automatic:
+ *  - a NoInputNoOutput agent auto-accepts the ssp confirmation in
+ *    both directions (no dialog, no click)
+ *  - the zero's graph tells us a bt link is "connecting" for our
+ *    pc_id → bounded discovery → Pair + Trusted
+ * after that the zero's own outbound dial brings the hid channels up
+ * on every solicitation — the host never has to do anything again. */
+#define BT_AGENT_PATH "/org/pikeyboard/agent"
+
+static const char *AGENT_XML =
+    "<node><interface name='org.bluez.Agent1'>"
+    "<method name='Release'/>"
+    "<method name='RequestPinCode'>"
+    "  <arg name='device' type='o' direction='in'/>"
+    "  <arg name='pincode' type='s' direction='out'/></method>"
+    "<method name='DisplayPinCode'>"
+    "  <arg name='device' type='o' direction='in'/>"
+    "  <arg name='pincode' type='s' direction='in'/></method>"
+    "<method name='RequestPasskey'>"
+    "  <arg name='device' type='o' direction='in'/>"
+    "  <arg name='passkey' type='u' direction='out'/></method>"
+    "<method name='DisplayPasskey'>"
+    "  <arg name='device' type='o' direction='in'/>"
+    "  <arg name='passkey' type='u' direction='in'/>"
+    "  <arg name='entered' type='q' direction='in'/></method>"
+    "<method name='RequestConfirmation'>"
+    "  <arg name='device' type='o' direction='in'/>"
+    "  <arg name='passkey' type='u' direction='in'/></method>"
+    "<method name='RequestAuthorization'>"
+    "  <arg name='device' type='o' direction='in'/></method>"
+    "<method name='AuthorizeService'>"
+    "  <arg name='device' type='o' direction='in'/>"
+    "  <arg name='uuid' type='s' direction='in'/></method>"
+    "<method name='Cancel'/>"
+    "</interface></node>";
+
+static GDBusConnection *bt_bus;
+static GDBusNodeInfo *bt_agent_info;
+static guint bt_agent_regid;
+static gboolean bt_agent_default;
+static gboolean bt_discovering;
+
+static void bt_agent_call(GDBusConnection *c, const gchar *sender,
+                          const gchar *path, const gchar *iface,
+                          const gchar *method, GVariant *params,
+                          GDBusMethodInvocation *inv, gpointer ud) {
+    (void)c; (void)sender; (void)path; (void)iface; (void)ud;
+    /* NoInputNoOutput: confirmations and authorizations return empty
+     * — i.e. accepted; pin/passkey fall back to the usual defaults */
+    if (!strcmp(method, "RequestPinCode"))
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(s)", "0000"));
+    else if (!strcmp(method, "RequestPasskey"))
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(u)", 0));
+    else
+        g_dbus_method_invocation_return_value(inv, NULL);
+    (void)params;
+}
+
+static gboolean bt_ensure_agent(void) {
+    if (!bt_bus) {
+        bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
+        if (!bt_bus) return FALSE;
+    }
+    if (!bt_agent_info)
+        bt_agent_info = g_dbus_node_info_new_for_xml(AGENT_XML, NULL);
+    if (!bt_agent_regid && bt_agent_info) {
+        static const GDBusInterfaceVTable vt = { bt_agent_call, NULL, NULL, {0} };
+        GError *err = NULL;
+        bt_agent_regid = g_dbus_connection_register_object(
+            bt_bus, BT_AGENT_PATH, bt_agent_info->interfaces[0], &vt,
+            NULL, NULL, &err);
+        if (!bt_agent_regid) {
+            g_clear_error(&err);
+            return FALSE;
+        }
+    }
+    if (!bt_agent_default) {
+        GVariant *r = g_dbus_connection_call_sync(
+            bt_bus, "org.bluez", "/org/bluez", "org.bluez.AgentManager1",
+            "RegisterAgent",
+            g_variant_new("(os)", BT_AGENT_PATH, "NoInputNoOutput"),
+            NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+        if (r) {
+            g_variant_unref(r);
+            r = g_dbus_connection_call_sync(
+                bt_bus, "org.bluez", "/org/bluez", "org.bluez.AgentManager1",
+                "RequestDefaultAgent", g_variant_new("(o)", BT_AGENT_PATH),
+                NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+            if (r) { g_variant_unref(r); bt_agent_default = TRUE; }
+        }
+    }
+    return bt_agent_default;
+}
+
+/* naive extraction inside an object substring — same trick as json_str
+ * but bounded to one json object copied out of the graph document */
+static int obj_str(const char *obj, const char *key, char *out, size_t cap) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < cap) out[n++] = *p++;
+    out[n] = 0;
+    return 1;
+}
+
+/* copies the {…} object enclosing pos into dst */
+static int graph_obj_at(const char *doc, const char *pos, char *dst, size_t cap) {
+    const char *a = pos;
+    while (a > doc && *a != '{') a--;
+    const char *b = pos;
+    int depth = 0;
+    for (const char *q = a; *q; q++) {
+        if (*q == '{') depth++;
+        else if (*q == '}' && --depth == 0) { b = q; break; }
+    }
+    if (b <= a) return 0;
+    size_t n = (size_t)(b - a + 1);
+    if (n >= cap) return 0;
+    memcpy(dst, a, n); dst[n] = 0;
+    return 1;
+}
+
+/* what the zero wants from us: scans the graph for a bt link on our
+ * pc that is solicited (connecting) and resolves the advertised
+ * alias from the feeding aggregator's name */
+static int bt_wanted(char *adv_name, size_t cap) {
+    adv_name[0] = 0;
+    char path[512], host[128] = {0}, pcid[64] = {0}, pass[128] = {0};
+    conf_path(path, sizeof(path));
+    read_key(path, "host", host, sizeof(host));
+    read_key(path, "pc_id", pcid, sizeof(pcid));
+    read_key(path, "pass", pass, sizeof(pass));
+    const char *tok = g_token[0] ? g_token : pass;
+    if (!host[0] || !pcid[0]) return 0;
+    char *out = malloc(131072);
+    if (!out) return 0;
+    int want = 0;
+    if (http_req(host, "GET", "/api/graph", tok, NULL, out, 131072) == 0) {
+        for (const char *p = out; (p = strstr(p, "\"transport\":\"bt-zero\"")); p++) {
+            char obj[1024], pc[64] = "", st[32] = "", src[80] = "";
+            if (!graph_obj_at(out, p, obj, sizeof(obj))) continue;
+            obj_str(obj, "pc", pc, sizeof(pc));
+            obj_str(obj, "status", st, sizeof(st));
+            obj_str(obj, "src", src, sizeof(src));
+            if (strcmp(pc, pcid) ||
+                (strcmp(st, "connecting") && strcmp(st, "active"))) continue;
+            want = 1;
+            /* advertised alias = the source aggregator's display name */
+            char pat[128];
+            snprintf(pat, sizeof(pat), "\"id\":\"%s\"", src);
+            const char *ag = strstr(out, "\"aggregators\":[");
+            const char *hit = ag ? strstr(ag, pat) : NULL;
+            if (hit) {
+                char aobj[512];
+                if (graph_obj_at(out, hit, aobj, sizeof(aobj)))
+                    obj_str(aobj, "name", adv_name, cap);
+            }
+            break;
+        }
+    }
+    free(out);
+    return want;
+}
+
+static GVariant *bt_call(const char *path, const char *iface,
+                         const char *method, GVariant *args, int timeout) {
+    return g_dbus_connection_call_sync(
+        bt_bus, "org.bluez", path, iface, method, args, NULL,
+        G_DBUS_CALL_FLAGS_NONE, timeout, NULL, NULL);
+}
+
+static void bt_stop_discovery(void) {
+    if (!bt_discovering) return;
+    GVariant *r = bt_call("/org/bluez/hci0", "org.bluez.Adapter1",
+                          "StopDiscovery", NULL, 5000);
+    if (r) g_variant_unref(r);
+    bt_discovering = FALSE;
+}
+
+static gboolean bt_tick(gpointer ud) {
+    (void)ud;
+    if (!bt_ensure_agent()) return G_SOURCE_CONTINUE;
+
+    char want_name[96];
+    int want = bt_wanted(want_name, sizeof(want_name));
+    if (!want) { bt_stop_discovery(); return G_SOURCE_CONTINUE; }
+
+    /* look for the zero among known devices: advertised alias matches
+     * the feeding aggregator's name, else fall back to the rpi oui */
+    GVariant *mo = bt_call("/", "org.freedesktop.DBus.ObjectManager",
+                           "GetManagedObjects", NULL, 5000);
+    if (!mo) return G_SOURCE_CONTINUE;
+    GVariantIter *paths;
+    const gchar *dpath;
+    GVariant *ifaces;
+    char found[128] = "";
+    gboolean paired = FALSE, trusted = FALSE;
+    g_variant_get(mo, "(a{oa{sa{sv}}})", &paths);
+    while (!found[0] && g_variant_iter_next(paths, "{o@a{sa{sv}}}", &dpath, &ifaces)) {
+        if (!strstr(dpath, "/org/bluez/hci0/dev_")) { g_variant_unref(ifaces); continue; }
+        GVariantIter *ii;
+        const gchar *iname;
+        GVariant *props;
+        g_variant_get(ifaces, "a{sa{sv}}", &ii);
+        while (g_variant_iter_next(ii, "{s@a{sv}}", &iname, &props)) {
+            if (strcmp(iname, "org.bluez.Device1")) { g_variant_unref(props); continue; }
+            const gchar *addr = NULL, *name = NULL, *alias = NULL;
+            g_variant_lookup(props, "Address", "&s", &addr);
+            g_variant_lookup(props, "Name", "&s", &name);
+            g_variant_lookup(props, "Alias", "&s", &alias);
+            g_variant_lookup(props, "Paired", "b", &paired);
+            g_variant_lookup(props, "Trusted", "b", &trusted);
+            gboolean nm = want_name[0] &&
+                ((name && !strcmp(name, want_name)) ||
+                 (alias && !strcmp(alias, want_name)));
+            gboolean oui = addr && !strncmp(addr, "B8:27:EB", 8);
+            if (nm || oui) snprintf(found, sizeof(found), "%s", dpath);
+            g_variant_unref(props);
+        }
+        g_variant_iter_free(ii);
+        g_variant_unref(ifaces);
+    }
+    g_variant_iter_free(paths);
+    g_variant_unref(mo);
+
+    if (found[0]) {
+        if (!paired) {
+            fprintf(stderr, "bt-pair: pairing %s (%s)\n", found, want_name);
+            GVariant *r = bt_call(found, "org.bluez.Device1", "Pair",
+                                  NULL, 25000);
+            if (r) { g_variant_unref(r); fprintf(stderr, "bt-pair: paired %s\n", found); }
+            else {
+                /* stale host-side key vs a reborn zero — forget and let
+                 * the next tick rediscover + pair cleanly */
+                fprintf(stderr, "bt-pair: pair failed on %s — removing\n", found);
+                GVariant *rr = bt_call("/org/bluez/hci0", "org.bluez.Adapter1",
+                                       "RemoveDevice",
+                                       g_variant_new("(o)", found), 5000);
+                if (rr) g_variant_unref(rr);
+            }
+        } else if (!trusted) {
+            GVariant *r = bt_call(found, "org.freedesktop.DBus.Properties",
+                                  "Set",
+                                  g_variant_new("(ssv)", "org.bluez.Device1",
+                                                "Trusted",
+                                                g_variant_new_boolean(TRUE)),
+                                  5000);
+            if (r) { g_variant_unref(r); fprintf(stderr, "bt-pair: trusted %s\n", found); }
+        }
+        /* paired + trusted → the zero dials us itself every few
+         * seconds; nothing else to do here */
+        bt_stop_discovery();
+    } else if (!bt_discovering) {
+        GVariant *r = bt_call("/org/bluez/hci0", "org.bluez.Adapter1",
+                              "StartDiscovery", NULL, 5000);
+        if (r) { g_variant_unref(r); bt_discovering = TRUE;
+                 fprintf(stderr, "bt-pair: discovery on (%s)\n", want_name); }
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 /* ---------- minimal http client to the zero's api ----------
  * http/1.0, short connection, simple json. enough for the local api —
  * no tls on the lan, per spec. */
@@ -225,7 +501,7 @@ static int http_req(const char *host, const char *method, const char *path,
     if (write(fd, req, (size_t)n) < 0) { close(fd); return -1; }
     /* response: skip headers, keep the body */
     size_t total = 0;
-    static char buf[32768];
+    static char buf[131072];
     for (;;) {
         ssize_t r = read(fd, buf + total, sizeof(buf) - 1 - total);
         if (r <= 0) break;
@@ -385,7 +661,7 @@ static void do_discover(GtkWidget *w, gpointer data) {
 
 /* ---------- routing control via the http api ---------- */
 
-static char g_token[128];
+char g_token[128];
 
 static int zero_post(ui_t *ui, const char *path, const char *body, char *out, size_t cap) {
     const char *host = gtk_entry_get_text(GTK_ENTRY(ui->entry_host));
@@ -688,6 +964,7 @@ static void activate(GtkApplication *app, gpointer data) {
     conf_load(ui);
     g_timeout_add(1000, refresh, ui);
     g_timeout_add(CAPS_PERIOD_MS, caps_tick, NULL);
+    g_timeout_add(4000, bt_tick, NULL);
     caps_tick(NULL);
     refresh(ui);
 #ifdef HAVE_APPINDICATOR
@@ -772,8 +1049,10 @@ int main(int argc, char **argv) {
      * for systemd --user; the gtk app keeps reporting while open */
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--service")) {
-            gtk_init(&argc, &argv);
+            /* headless: glib main loop only — no gtk_init, works in a
+             * systemd --user service without a display */
             g_timeout_add(CAPS_PERIOD_MS, caps_tick, NULL);
+            g_timeout_add(4000, bt_tick, NULL);
             caps_tick(NULL);
             GMainLoop *loop = g_main_loop_new(NULL, FALSE);
             g_main_loop_run(loop);
