@@ -226,7 +226,8 @@ function pbRender(){
       const iid=t.pc+'@'+t.tr+'@'+t.target;
       const[x,ny]=pbNodePos('tr:'+iid,640,y);
       const k=t.pc+'|'+t.tr+'|'+t.target;
-      const trCls=(t.pc===selPc&&t.tr===trPend)||connInst.has(k)?' hl-pending'
+      const trCls=(t.pc===selPc&&t.tr===trPend)?' hl-pending'
+        :connInst.has(k)?' hl-conn'
         :liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
       const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
@@ -309,7 +310,7 @@ function pbRender(){
     const userSel=PB.selCables.has(l.id)?' sel':'';
     const hl=l.status==='unavailable'?' hl-off'
       :trPend&&l.pc===selPc&&l.transport===trPend?' hl-pending'
-      :l.status==='connecting'?' hl-pending'
+      :l.status==='connecting'?' hl-conn'
       :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'
       :l.pc===selPc?selCls:'';
     const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
@@ -338,7 +339,7 @@ function pbRender(){
    * transport's in/out ports yellow (win over green) */
   document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
     const k=p.dataset.port||'';
-    p.classList.remove('hl-sel','hl-live','hl-pending');
+    p.classList.remove('hl-sel','hl-live','hl-pending','hl-conn');
     if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add(selCls.trim());
     /* tin:/tout: base ids are "<tr>", instance ids "<pc>@<tr>@<target>" */
     const tid=k.slice(5),inst=tid.includes('@');
@@ -350,7 +351,7 @@ function pbRender(){
       p.classList.add('hl-pending');
     if(inst&&connInst.has(tid.split('@').join('|'))&&
        (k.startsWith('tin:')||k.startsWith('tout:')))
-      p.classList.add('hl-pending');
+      p.classList.add('hl-conn');
     const selKey=inst?tid.split('@').join('|'):tid;
     const liveKey=selKey,selSet=inst?selInst:selTr,liveSet=inst?liveInst:liveTr;
     if(k.startsWith('tout:')&&selSet.has(selKey))p.classList.add(selCls.trim());
