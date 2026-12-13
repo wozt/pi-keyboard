@@ -58,7 +58,6 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     add_executable(${target}
         firmware/main.c
         firmware/usb_descriptors.c
-        firmware/pk_wifi.c
         ${COMMON_SRC}
         ${SHARED_SRC}
     )
@@ -67,7 +66,6 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         PICO_STDIO_UART=0
         PICO_STDIO_USB=0
         CYW43_LWIP=0
-        CYW43_HOST_NAME="pico-keyboard"
         PICO_PANIC_FUNCTION=pk_panic
         PICO_PANIC_FUNCTION_DOES_NOT_RETURN=1
         PICO_CRT0_VERSION_MAJOR=${image_major}
@@ -78,7 +76,9 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         target_compile_definitions(${target} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
     endif()
     target_compile_options(${target} PRIVATE -Os)
-    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_threadsafe_background pico_multicore pico_flash)
+    # arch_none: le cyw43 ne sert qu'à la led embarquée — aucune pile
+    # réseau (0004-D dead end: le pico est un pont usb hid physique pur)
+    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_none pico_multicore pico_flash)
     pico_add_extra_outputs(${target})
 endfunction()
 

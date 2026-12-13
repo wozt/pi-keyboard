@@ -16,7 +16,6 @@
 #include "pk_uart.h"
 #include "pk_boot_control.h"
 #include "pk_status_led.h"
-#include "pk_wifi.h"
 
 #ifndef PK_FIRMWARE_VERSION
 #define PK_FIRMWARE_VERSION "PI-KEYBOARD 0001-A"
@@ -63,6 +62,11 @@ static uint32_t hid_rx_timestamp_us;
 static bool boot_validated;
 static bool reboot_to_update;
 static bool reboot_normal_pending;
+/* diagnostic boot: étape courante en scratch[1] — survit au reset
+ * watchdog; le boot suivant la relit pour rapporter où
+ * le boot précédent a mouru. */
+static uint32_t prev_boot_stage;
+static uint32_t prev_panic_stage;
 static int8_t active_partition = -1;
 static bool explicit_buy_done;
 static __attribute__((aligned(4))) uint8_t rom_workarea[4096];
@@ -76,9 +80,9 @@ static __attribute__((aligned(4))) uint8_t rom_workarea[4096];
  */
 static volatile uint32_t led_mode_shared;
 static bool led_core1_available;
+static volatile int cyw_init_rc = -1;   /* rc de cyw43_arch_init — exposé dans GET_STATUS */
 static void boot_stage(uint32_t stage);
 #define PK_STAGE_VALIDATED   0x10u
-#define PK_STAGE_WIFI_INIT   0x11u
 #define PK_STAGE_CYW43_PRE   0x12u
 #define PK_STAGE_CYW43_POST  0x13u
 #define PK_STAGE_CORE1_UP    0x14u
@@ -87,34 +91,16 @@ static void boot_stage(uint32_t stage);
 #define LED_PWM_PERIOD_MS 10u
 
 static void led_core1_main(void) {
-    /* init cyw43 sur core1 — chemin éprouvé (identique à arch_none depuis
-     * des mois) maintenant que CYW43_USE_FIRMWARE_PARTITION est retiré:
-     * les appels bootrom qui bloquaient core1 ont disparu avec lui.
-     * arch lwip_poll: le polling reste intégralement sur ce cœur. */
-    /* init cyw43 sur core1 — chemin éprouvé depuis des mois (même config
-     * que arch_none: threadsafe_background + driver, sans lwip). les appels
-     * bootrom de la partition firmware ont disparu avec le blob embarqué,
-     * et lwip a été retiré: tx ethernet/udp construit à la main. */
-    pk_wifi_note_init(0x7ffe);   /* 0x7ffe: appel en cours */
+    /* init cyw43 sur core1, pour la led uniquement — le chemin radio
+     * (0004-D) a été retiré: aucune association, aucun trafic réseau.
+     * le spi cyw43 bloque jusqu'à ~1ms par transaction — incompatible
+     * avec le chemin critique usb de core0. */
     boot_stage(PK_STAGE_CYW43_PRE);
-#if PK_SKIP_CYW43_INIT
-    int init_rc = -99;
-#else
-    int init_rc = cyw43_arch_init();
-#endif
-    pk_wifi_note_init(init_rc);
+    cyw_init_rc = cyw43_arch_init();
     boot_stage(PK_STAGE_CYW43_POST);
-    led_core1_available = init_rc == 0;
-    /* réseau wi-fi udp (0004-D): tout le trafic vit sur core1 — le spi
-     * cyw43 bloque jusqu'à ~1ms par transaction, incompatible avec core0 */
-    if (led_core1_available) pk_wifi_core1_init();
+    led_core1_available = cyw_init_rc == 0;
     bool value = false;
     for (;;) {
-        if (led_core1_available) {
-            /* arch threadsafe_background: travail cyw43 dispatché par irq
-             * — pas de cyw43_arch_poll() explicite à appeler */
-            pk_wifi_core1_poll();
-        }
         uint32_t mode = led_mode_shared;
         uint32_t on_ms = 0;
         if (mode == 1u) on_ms = LED_PWM_PERIOD_MS; /* solid: immunise au blocage du poll */
@@ -140,9 +126,9 @@ static void led_core1_main(void) {
             cyw43_arch_lwip_end();
             value = true;
         }
-        /* mode led solide: pas de cadence pwm necessaire — on dort a peine
-         * pour repoller le wi-fi quasi en continu (latence des touches) */
-        sleep_ms(mode == 1u ? 1 : on_ms);
+        /* mode led solide: pas de cadence pwm necessaire — le cyw43
+         * n'a plus rien à poller, on dort le strict minimum */
+        sleep_ms(mode == 1u ? LED_PWM_PERIOD_MS : on_ms);
         if (on_ms < LED_PWM_PERIOD_MS) {
             if (value) {
                 cyw43_arch_lwip_begin();
@@ -251,6 +237,8 @@ static void send_status(uint16_t sequence) {
     payload[24] = boot_validated ? 1u : 0u;
     payload[25] = kbd_active ? 1u : 0u;
     payload[26] = consumer_active ? 1u : 0u;
+    payload[27] = led_core1_available ? 1u : 0u;
+    pk_put_u16le(payload + 28, (uint16_t)cyw_init_rc);
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
@@ -268,6 +256,8 @@ static void send_stats(uint16_t sequence) {
     pk_put_u32le(payload + 28, hid_latency_max_us);
     pk_put_u32le(payload + 32, loop_usb_max_us);
     pk_put_u32le(payload + 36, loop_led_max_us);
+    pk_put_u32le(payload + 40, prev_boot_stage);
+    pk_put_u32le(payload + 44, prev_panic_stage);
     pk_uart_send(PK_MSG_GET_STATS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
@@ -293,11 +283,6 @@ static void bootctl_write_update_trampoline(void *param) {
  * core1 en plein trafic spi laissait un verrou tenu: core0 figé. */
 #define PK_UPDATE_SCRATCH_MAGIC 0x504b5550u /* 'PKUP' */
 
-/* diagnostic boot: étape courante en scratch[1] — survit au reset
- * watchdog; le boot suivant la relit pour rapporter où
- * le boot précédent a mouru. */
-static uint32_t prev_boot_stage;
-static uint32_t prev_panic_stage;
 static void boot_stage(uint32_t stage) {
     watchdog_hw->scratch[1] = stage;
 }
@@ -445,98 +430,6 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             }
             tx_frames++;
             break;
-        case PK_MSG_HID_UDP:
-            /* [udp_type:1][slot_destination:1][rapport hid] — le zero
-             * décide le routage trame par trame: ce message ne sort PAS
-             * sur usb, il est paquetisé en udp v2 et émis vers le seul
-             * destinataire désigné. aucun doublon possible, même en
-             * diffusion multi-pc. */
-            if (frame->payload_len >= 3) {
-                pk_wifi_emit_report(frame->payload[0], frame->payload[1],
-                                    frame->payload + 2, frame->payload_len - 2);
-                pk_uart_send_ack(frame->sequence, 0);
-            } else {
-                pk_uart_send_nack(frame->sequence, 2);
-            }
-            tx_frames++;
-            break;
-        case PK_MSG_WIFI_CONFIG: {
-            /* [flags:1][ssid:32][pass:64] — 97 octets en dhcp (forme actuelle
-             * du daemon); 109 octets si l'ip statique est jointe. le mot de
-             * passe ne ressort jamais. */
-            if (frame->payload_len != 97 && frame->payload_len != 109) {
-                pk_uart_send_nack(frame->sequence, 2);
-            } else {
-                pk_wifi_config_t cfg;
-                memset(&cfg, 0, sizeof(cfg));
-                cfg.use_static = frame->payload[0] & 1u;
-                memcpy(cfg.ssid, frame->payload + 1, PK_WIFI_SSID_LEN);
-                memcpy(cfg.pass, frame->payload + 33, PK_WIFI_PASS_LEN);
-                if (frame->payload_len == 109) {
-                    memcpy(cfg.static_ip, frame->payload + 97, 4);
-                    memcpy(cfg.static_gw, frame->payload + 101, 4);
-                    memcpy(cfg.static_mask, frame->payload + 105, 4);
-                } else {
-                    cfg.use_static = 0;
-                }
-                /* zéro-terminaison garantie quelle que soit la saisie */
-                cfg.ssid[PK_WIFI_SSID_LEN - 1] = 0;
-                cfg.pass[PK_WIFI_PASS_LEN - 1] = 0;
-                pk_wifi_set_config(&cfg);
-                pk_uart_send_ack(frame->sequence, 0);
-            }
-            tx_frames++;
-            break;
-        }
-        case PK_MSG_WIFI_CTRL:
-            /* [op:1] 0=stop 1=start — active/désactive le transport udp */
-            /* forme étendue: [op:1][generation:4le] attribuée par le zero;
-             * la forme 1 octet reste acceptée (compatibilité) */
-            if (frame->payload_len == 1 || frame->payload_len == 5) {
-                if (frame->payload_len == 5) pk_wifi_set_generation(pk_get_u32le(frame->payload + 1));
-                pk_wifi_set_enabled(frame->payload[0] == 1);
-                pk_uart_send_ack(frame->sequence, 0);
-            } else {
-                pk_uart_send_nack(frame->sequence, 2);
-            }
-            tx_frames++;
-            break;
-        case PK_MSG_UDP_DESTS:
-            /* n × [ip:4][port:2le] — table de diffusion, max 4 */
-            if (frame->payload_len % 6 != 0 || frame->payload_len > 24) {
-                pk_uart_send_nack(frame->sequence, 2);
-            } else {
-                pk_wifi_set_dests(frame->payload, frame->payload_len);
-                pk_uart_send_ack(frame->sequence, 0);
-            }
-            tx_frames++;
-            break;
-        case PK_MSG_WIFI_STATUS: {
-            pk_wifi_status_t st;
-            pk_wifi_get_status(&st);
-            uint8_t payload[48];
-            memset(payload, 0, sizeof(payload));
-            payload[0] = st.state;
-            payload[1] = (uint8_t)st.rssi;
-            memcpy(payload + 2, st.ip, 4);
-            pk_put_u32le(payload + 6, st.tx_packets);
-            pk_put_u32le(payload + 10, st.tx_dropped_ring);
-            pk_put_u32le(payload + 14, st.tx_dropped_link);
-            pk_put_u32le(payload + 18, st.tx_errors);
-            pk_put_u32le(payload + 22, st.reconnects);
-            pk_put_u32le(payload + 26, st.generation);
-            pk_put_u32le(payload + 30, st.uptime_ms);
-            payload[34] = (uint8_t)st.link;
-            payload[35] = st.core1_ok;
-            payload[36] = st.enabled;
-            payload[37] = st.has_ssid;
-            pk_put_u16le(payload + 38, (uint16_t)st.init_rc);
-            pk_put_u32le(payload + 40, prev_boot_stage);
-            pk_put_u32le(payload + 44, prev_panic_stage);
-            pk_uart_send(PK_MSG_WIFI_STATUS, frame->sequence, payload, sizeof(payload));
-            tx_frames++;
-            break;
-        }
         case PK_MSG_ENTER_UPDATE:
             enter_update_mode(frame->sequence);
             break;
@@ -668,10 +561,6 @@ int main(void) {
     }
     boot_validated = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, active_partition, 0);
     boot_stage(PK_STAGE_VALIDATED);
-    /* configuration wi-fi + génération monotone: persistance flash sur core0,
-     * avant tout lancement de core1 — écriture directe, zéro lockout */
-    pk_wifi_boot_init();
-    boot_stage(PK_STAGE_WIFI_INIT);
     led_mode_shared = 1u;
     multicore_launch_core1(led_core1_main);
     boot_stage(PK_STAGE_CORE1_UP);
