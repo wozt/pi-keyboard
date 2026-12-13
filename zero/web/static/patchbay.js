@@ -185,8 +185,9 @@ function pbRender(){
     const fns=shown.map(f=>`<div class="pb-row"><span class="pb-fn">${PKFN_LABEL[f.kind]||f.kind}</span><span class="pb-port out" data-port="fn:${f.id}"></span></div>`).join('');
     const aux=hidden?`<div class="pb-sub">+${hidden} hidden non-primary function${hidden>1?'s':''}</div>`:'';
     const raw=`<div class="pb-row"><span class="pb-fn">raw usb</span><span class="pb-port out raw" data-port="dev:${dev.id}"></span></div>`;
-    /* unreadable serial ids: display vid:pid instead */
-    const idLabel=dev.id.startsWith('s:')&&dev.vid?`${dev.vid}:${dev.pid}`:dev.id;
+    /* the label stays stable across enumerations: vid:pid, whatever
+     * the underlying id form (serial read is flaky on some devices) */
+    const idLabel=dev.vid?`${dev.vid}:${dev.pid}`:dev.id;
     const ust=dev.usbip||'available';
     const upill=ust==='attached'?'<span class="pill pill-active">usbip attached</span>'
       :ust==='exported'?'<span class="pill pill-available">usbip exported</span>'
@@ -430,6 +431,7 @@ function pbApplyCableSelection(){
   });
 }
 function pbCableById(cid){return PB.cables.find(c=>c.id===cid)}
+function pbDevBusid(id){const d=(PB.data?.devices||[]).find(v=>v.id===id);return d?.busid||id}
 
 /* delete selected cables: backend call → real route disabled → HID
  * states released → config persisted → graph refreshed */
@@ -440,10 +442,12 @@ async function pbDeleteSelected(){
   let ok=0,fail=0;
   for(const cid of ids){
     const c=pbCableById(cid);if(!c)continue;
+    /* usbip-real export links are keyed by the stable busid — the
+     * device id flips (serial may not enumerate) and refuses to match */
     const r=c.kind==='input'
       ?await api('/api/aggregation-link',{json:{op:'input-del',agg:c.agg,fn:c.fnKey}})
       :c.transport==='usbip-real'
-        ?await api('/api/link',{json:{op:'del',src:c.agg,transport:c.transport,pc:c.pc}})
+        ?await api('/api/link',{json:{op:'del',src:pbDevBusid(c.agg),transport:c.transport,pc:c.pc}})
         :await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}});
     ((r?.reply||'').startsWith('OK')?ok++:fail++);
   }
@@ -699,7 +703,7 @@ async function pbEpDel(iid){
     if(!confirm(`Remove the ${linked.length} link${linked.length>1?'s':''} wired to this box?`))return;
     for(const c of linked)
       await (c.transport==='usbip-real'
-        ?api('/api/link',{json:{op:'del',src:c.agg,transport:c.transport,pc:c.pc}})
+        ?api('/api/link',{json:{op:'del',src:pbDevBusid(c.agg),transport:c.transport,pc:c.pc}})
         :api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}}));
     pbToast('links removed');pbRefresh();return;
   }

@@ -92,13 +92,21 @@ struct pkg_pc_meta {
     uint16_t ssh_port;
     char secret[24];              /* PKCAP1 pairing token */
 };
+/* learned display name for a vid:pid — flaky devices enumerate with
+ * unreadable strings; the last good name keeps the label stable */
+struct pkg_devname_def {
+    char vid[8], pid[8];
+    char name[PKM_NAME_LEN];
+};
 struct pkg_graph_config {
     struct pkg_agg_def agg[PKM_MAX_AGGS - 1];
     struct pkg_agg_input_def input[PKM_MAX_AGG_INPUTS];
     struct pkg_agg_output_def output[PKM_MAX_LINKS];
     struct pkg_dev_output_def devout[PKM_MAX_LINKS];
     struct pkg_pc_meta pc_meta[PKM_MAX_PCS];
+    struct pkg_devname_def devname[PKM_MAX_DEVS];
     int agg_count, input_count, output_count, devout_count, pc_meta_count;
+    int devname_count;
     int seen_schema;   /* file already in graph format → no migration */
 };
 
@@ -112,5 +120,11 @@ void pkg_build(struct pkmodel *m,
 /* json serialization of the graph (devices/fns/transports/pcs/links/caps). */
 int pkg_json(const struct pkmodel *m, const struct pkrouter *router,
              const struct pkg_state *st, char *buf, int cap);
+
+/* learned display names (vid:pid → name) */
+const char *pkg_cfg_devname(const struct pkg_graph_config *cfg,
+                            uint16_t vid, uint16_t pid);
+int pkg_cfg_learn_devname(struct pkg_graph_config *cfg,
+                          uint16_t vid, uint16_t pid, const char *name);
 
 #endif

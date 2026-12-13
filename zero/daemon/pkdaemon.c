@@ -2338,6 +2338,21 @@ static void config_apply(const char *key, const char *val) {
             struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
             if (pc) pc->broadcast = sep[1] == '1' ? 1 : 0;
         }
+    } else if (!strcmp(key, "devname")) {
+        /* devname=<vid>:<pid>|<display name> — learned labels */
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *sep = strchr(buf, '|');
+        if (sep) {
+            *sep = 0;
+            char *colon = strchr(buf, ':');
+            if (colon) {
+                *colon = 0;
+                pkg_cfg_learn_devname(&graph_cfg,
+                    (uint16_t)strtol(buf, NULL, 16),
+                    (uint16_t)strtol(colon + 1, NULL, 16), sep + 1);
+            }
+        }
     } else if (!strcmp(key, "routemode")) {
         router.mode = !strcmp(val, "broadcast") ? PKRT_BROADCAST : PKRT_SINGLE;
     } else if (!strcmp(key, "activepc")) {
@@ -2404,6 +2419,9 @@ static void config_save(void) {
         fprintf(f, "devout=%s|%s|%s|%s|%d\n", graph_cfg.devout[i].dev_id,
                 graph_cfg.devout[i].transport, graph_cfg.devout[i].pc_id,
                 graph_cfg.devout[i].target, graph_cfg.devout[i].backup);
+    for (int i = 0; i < graph_cfg.devname_count; i++)
+        fprintf(f, "devname=%s:%s|%s\n", graph_cfg.devname[i].vid,
+                graph_cfg.devname[i].pid, graph_cfg.devname[i].name);
     for (int i = 0; i < graph_cfg.pc_meta_count; i++)
         fprintf(f, "pcmeta=%s|%s|%s|%s|%d|%s\n", graph_cfg.pc_meta[i].id,
                 graph_cfg.pc_meta[i].addr, graph_cfg.pc_meta[i].os,
@@ -2920,6 +2938,30 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
                     uvr_failed()   ? PKU_ERROR : PKU_PREPARING;
                 break;
             }
+    /* learned-name table: a device enumerated without its product
+     * string falls back on the last good name seen for its vid:pid
+     * (the busid fallback is only a last resort); good names get
+     * learned for future flaky enumerations */
+    int dirty = 0;
+    for (int d = 0; d < m->dev_count; d++) {
+        struct pkdevice *dv = &m->dev[d];
+        if (!dv->active || !dv->vid || !dv->pid) continue;
+        if (!strcmp(dv->name, dv->busid)) {
+            const char *kn = pkg_cfg_devname(&graph_cfg, dv->vid, dv->pid);
+            if (kn) snprintf(dv->name, sizeof(dv->name), "%s", kn);
+        } else {
+            if (pkg_cfg_learn_devname(&graph_cfg, dv->vid, dv->pid,
+                                      dv->name))
+                dirty = 1;
+            /* display the richest known label — a generic sysfs
+             * 'Controller' must not shadow the learned evdev name */
+            const char *kn = pkg_cfg_devname(&graph_cfg, dv->vid,
+                                             dv->pid);
+            if (kn && strlen(kn) > strlen(dv->name))
+                snprintf(dv->name, sizeof(dv->name), "%s", kn);
+        }
+    }
+    if (dirty) config_save();
 }
 
 /* resolves src → (dev_idx, fn_idx), pc_id → pc_idx, transport → tr in m */
@@ -3725,18 +3767,34 @@ static void control_handle_command(int fd, char *line) {
                 !strcmp(graph_cfg.devout[i].pc_id, f[2]))
                 { found = i; break; }
         if (found < 0) {
-            /* the caller may name the device by busid too */
+            /* dev_id is unstable (serial may fail to enumerate and the id
+             * flips s:/v:); the devout target holds the stable busid, and
+             * the 'v:<vid>:<pid>@<busid>' id embeds it too */
+            const char *at = strrchr(f[0], '@');
+            for (int i = 0; i < graph_cfg.devout_count; i++)
+                if (!strcmp(graph_cfg.devout[i].transport, f[1]) &&
+                    !strcmp(graph_cfg.devout[i].pc_id, f[2]) &&
+                    (!strcmp(graph_cfg.devout[i].target, f[0]) ||
+                     (at && !strcmp(graph_cfg.devout[i].target, at + 1))))
+                    { found = i; break; }
+        }
+        if (found < 0) {
+            /* the caller may name the device by busid too, or by an id
+             * form the stored devout predates */
             struct pkmodel m; struct pkg_state st;
             graph_build_current(&m, &st);
             for (int i = 0; i < graph_cfg.devout_count; i++) {
                 int di = -1;
                 for (int d = 0; d < m.dev_count; d++)
-                    if (m.dev[d].active && !strcmp(m.dev[d].id,
-                                                 graph_cfg.devout[i].dev_id))
+                    if (m.dev[d].active &&
+                        (!strcmp(m.dev[d].id, graph_cfg.devout[i].dev_id) ||
+                         !strcmp(m.dev[d].id, f[0]) ||
+                         !strcmp(m.dev[d].busid, f[0])))
                         { di = d; break; }
-                if (di >= 0 && !strcmp(m.dev[di].busid, f[0]) &&
-                    !strcmp(graph_cfg.devout[i].transport, f[1]) &&
-                    !strcmp(graph_cfg.devout[i].pc_id, f[2]))
+                if (di >= 0 && !strcmp(graph_cfg.devout[i].transport, f[1]) &&
+                    !strcmp(graph_cfg.devout[i].pc_id, f[2]) &&
+                    (!strcmp(m.dev[di].busid, f[0]) ||
+                     !strcmp(graph_cfg.devout[i].target, m.dev[di].busid)))
                     { found = i; break; }
             }
         }

@@ -390,6 +390,17 @@ static void uvr_bind(const char *busid) {
             wtext(up, (char *)busid);
         }
     }
+    /* deconfigure the device before export: the client always issues
+     * SET_CONFIGURATION, and some firmwares stall a redundant set_config
+     * (observed: Xbox pad answers -EPIPE → client port reset → drop).
+     * With bConfigurationValue=0 the client's set_config is the first
+     * one and succeeds. Harmless when already unconfigured. */
+    {
+        char cp[PATH_MAX];
+        snprintf(cp, sizeof(cp),
+                 "/sys/bus/usb/devices/%s/bConfigurationValue", busid);
+        wtext(cp, "0");
+    }
     char p[PATH_MAX];
     snprintf(p, sizeof(p), "%s", busid);
     if (wtext(UVR_DRV "/bind", p) < 0)

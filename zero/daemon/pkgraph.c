@@ -403,6 +403,43 @@ static void attach_configured_aggregators(struct pkmodel *m,
     }
 }
 
+const char *pkg_cfg_devname(const struct pkg_graph_config *cfg,
+                            uint16_t vid, uint16_t pid)
+{
+    char q[16];
+    snprintf(q, sizeof(q), "%04x:%04x", vid, pid);
+    for (int i = 0; i < cfg->devname_count; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "%s:%s",
+                 cfg->devname[i].vid, cfg->devname[i].pid);
+        if (!strcmp(k, q)) return cfg->devname[i].name;
+    }
+    return NULL;
+}
+
+int pkg_cfg_learn_devname(struct pkg_graph_config *cfg,
+                          uint16_t vid, uint16_t pid, const char *name)
+{
+    if (!vid || !pid || !name || !name[0]) return 0;
+    for (int i = 0; i < cfg->devname_count; i++) {
+        struct pkg_devname_def *d = &cfg->devname[i];
+        if ((uint16_t)strtol(d->vid, NULL, 16) == vid &&
+            (uint16_t)strtol(d->pid, NULL, 16) == pid) {
+            /* keep the richest label seen: sysfs 'Controller' must
+             * not overwrite evdev's 'Microsoft Xbox … Controller' */
+            if (strlen(name) <= strlen(d->name)) return 0;
+            snprintf(d->name, sizeof(d->name), "%s", name);
+            return 1;
+        }
+    }
+    if (cfg->devname_count >= PKM_MAX_DEVS) return 0;
+    struct pkg_devname_def *d = &cfg->devname[cfg->devname_count++];
+    snprintf(d->vid, sizeof(d->vid), "%04x", vid);
+    snprintf(d->pid, sizeof(d->pid), "%04x", pid);
+    snprintf(d->name, sizeof(d->name), "%s", name);
+    return 1;
+}
+
 void pkg_build(struct pkmodel *m,
                const struct pkg_input *inputs, int n_inputs,
                const struct pkrouter *router,
