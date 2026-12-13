@@ -452,12 +452,14 @@ function renderMachDetail() {
     { t: 'usbip-virt', comp: 'usbip',  unit: null, acts: ['install','uninstall'] },
     { t: 'usbip-real', comp: 'usbip',  unit: null, acts: [] },
     { t: 'bt-zero',    comp: null,     unit: null, acts: [] },
-    { t: 'usb-pico',   comp: null,     unit: null, acts: [] },
+    { t: 'usb-pico',   comp: null,     unit: null, acts: ['claim-usb'] },
     { t: 'companion',  comp: 'companion', unit: null, acts: ['uninstall'] },
   ];
   const svcRows = SVC_DEFS.map(d => {
     const c = caps[d.t] || { s: 'unknown' };
     const btns = d.acts.map(a => {
+      if (a === 'claim-usb')
+        return `<button class="mini" data-claim-usb="1">claim usb pico</button>`;
       if (a === 'install' || a === 'uninstall')
         return `<button class="mini ${a==='uninstall'?'danger':''}" data-comp="${d.comp}" data-op="${a}">${a}</button>`;
       return `<button class="mini" data-unit="${d.unit}" data-act="${a}">${a}</button>`;
@@ -526,6 +528,9 @@ function renderMachDetail() {
   }));
   det.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click',
     remote('svc', { unit: b.dataset.unit, act: b.dataset.act })));
+  det.querySelectorAll('[data-claim-usb]').forEach(b => b.addEventListener('click', async () => {
+    await pcCmd('PCUSB ' + pc.id); refreshPcs();
+  }));
   det.querySelector('#det-del').addEventListener('click', async () => {
     if (!confirm(`Remove ${pc.id} from the Zero? Routes and cables are deleted. Software on the PC is left untouched.`)) return;
     await pcCmd('PCDEL ' + pc.id); MACH.sel = null; refreshPcs();

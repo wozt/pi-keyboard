@@ -2205,6 +2205,37 @@ static void caps_set(struct pc_capinfo *c, int t, int state, const char *why) {
  * backend state and companion reports. */
 static void caps_update(void) {
     uint64_t now_ms = now_us() / 1000;
+
+    /* presence facts expire: a companion that stopped reporting can no
+     * longer vouch for "the pico is plugged HERE" or "service active" —
+     * install/config facts stay durable */
+    for (int i = 0; i < PKRT_MAX_PCS; i++) {
+        struct pc_capinfo *c = &pc_caps[i];
+        if (!c->in_use || !c->has_report) continue;
+        if (now_ms - c->report_ms > 30000) {
+            c->rep_pico = 0;
+            for (int t = 0; t < PKT_COUNT; t++) c->rep_active[t] = 0;
+        }
+    }
+
+    /* usb-pico binding — where the physical cable lands. precedence:
+     *  1. explicit usb_owner (pcusb= config / PCUSB / shortcut)
+     *  2. exactly one fresh companion claiming the pico → auto-bind
+     *  3. several claimants → conflict: bind nothing, flag all
+     *  4. nothing → no port anywhere. never guess from names/ips */
+    {
+        int owner_idx = -1, claimant = -1, n_claim = 0;
+        for (int i = 0; i < router.pc_count; i++) {
+            if (router.pc[i].usb_owner) owner_idx = i;
+            struct pc_capinfo *c = caps_find(router.pc[i].id);
+            if (c && c->rep_pico) { claimant = i; n_claim++; }
+        }
+        if (owner_idx < 0 && n_claim == 1) {
+            select_usb_owner(claimant, "companion pico detection");
+            config_save();
+        }
+    }
+
     for (int i = 0; i < router.pc_count; i++) {
         struct pkrt_pc *pc = &router.pc[i];
         struct pc_capinfo *c = caps_slot(pc->id);
