@@ -53,6 +53,21 @@ enum pkt_transport {
     PKT_COUNT
 };
 
+/* per-pc availability state of one transport — the patchbay renders
+ * one input port per transport the pc can actually use. fed by
+ * companion reports (PKCAP1) and daemon observation. */
+enum pkcap_state {
+    PKCS_UNKNOWN = 0,      /* never probed, no companion report */
+    PKCS_UNSUPPORTED,      /* hardware/os cannot do it */
+    PKCS_NOT_INSTALLED,    /* required software absent on the pc */
+    PKCS_UNCONFIGURED,     /* installed, not set up */
+    PKCS_DISCONNECTED,     /* configured, currently unreachable */
+    PKCS_AVAILABLE,        /* ready to carry a link */
+    PKCS_ACTIVE,           /* carrying traffic right now */
+    PKCS_ERROR,
+    PKCS_COUNT
+};
+
 /* support level — any value < PLANNED can be refused
  * as "not usable yet"; the matrix distinguishes planned
  * from implemented and experimental from validated. */
@@ -78,6 +93,7 @@ const char *pkfn_name(int fn_kind);
 const char *pkt_name(int transport);
 const char *pkdev_name(int dev_class);
 const char *pks_name(int status);
+const char *pkcs_name(int cap_state);
 
 /* a logical transport rebuilds hid reports; real usb/ip
  * exports the raw device (exclusive, no local capture) */

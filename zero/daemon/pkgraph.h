@@ -15,6 +15,26 @@ struct pkg_input {
     uint8_t fns_primary;      /* functions actually carried by this node */
 };
 
+/* per-pc transport capabilities observed by the daemon — companion
+ * reports (PKCAP1) + inference (udp acks, pkbt, usb owner, backends).
+ * matched to model pcs by id. */
+struct pkg_caps {
+    char pc_id[PKM_ID_LEN];
+    uint8_t state[PKT_COUNT];         /* enum pkcap_state */
+    uint8_t reported[PKT_COUNT];      /* set by a companion report */
+    char reason[PKT_COUNT][64];
+    char machine_id[40];
+    char os_ver[48];
+    char arch[16];
+    char companion_ver[16];
+    uint8_t companion_online;
+    uint64_t last_seen_ms;
+    uint8_t pico_local;               /* companion detects the pico usb dev */
+    uint8_t usb_owner;                /* router-declared pico attachment */
+    uint8_t uart_ok;                  /* copy for cap derivation display */
+    uint8_t ssh_ok;                   /* key-based ssh verified */
+};
+
 /* backend state observed by the daemon (uart, bt, usbip) */
 struct pkg_state {
     int uart_ok;              /* pico reachable and healthy */
@@ -22,6 +42,8 @@ struct pkg_state {
     int udp_enabled;
     int usbip_host;           /* usbip-host module loaded */
     int usbip_vudc;           /* virtual udc present */
+    const struct pkg_caps *caps;      /* per-pc capabilities, or NULL */
+    int caps_count;
 };
 
 /* Declarative graph configuration persisted by the daemon — routing
@@ -48,6 +70,9 @@ struct pkg_pc_meta {
     char id[PKM_ID_LEN];
     char addr[PKM_ADDR_LEN];
     char os[24];
+    char ssh_user[32];            /* remote access provisioning */
+    uint16_t ssh_port;
+    char secret[24];              /* PKCAP1 pairing token */
 };
 struct pkg_graph_config {
     struct pkg_agg_def agg[PKM_MAX_AGGS - 1];

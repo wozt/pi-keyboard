@@ -370,9 +370,60 @@ static size_t run_capture(char *const argv[], char *out, size_t cap, double time
     return total;
 }
 
-/* ------------------------------------------------------------------ */
-/* HTTP layer                                                         */
-/* ------------------------------------------------------------------ */
+/* same, plus SSHPASS exported in the child only (password auth through
+ * sshpass -e — the password never reaches argv or the command line) */
+static size_t run_capture_pw(char *const argv[], const char *sshpass,
+                             char *out, size_t cap, double timeout_s) {
+    out[0] = 0;
+    int pipefd[2];
+    if (pipe(pipefd) < 0) return 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
+        close(pipefd[1]);
+        if (sshpass && *sshpass) setenv("SSHPASS", sshpass, 1);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    size_t total = 0;
+    double end = now_s() + timeout_s;
+    while (total < cap - 1 && now_s() < end) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(pipefd[0], &rfds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+        if (select(pipefd[0] + 1, &rfds, NULL, NULL, &tv) <= 0) {
+            int st;
+            if (waitpid(pid, &st, WNOHANG) == pid) break;
+            continue;
+        }
+        ssize_t r = read(pipefd[0], out + total, cap - 1 - total);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    out[total] = 0;
+    close(pipefd[0]);
+    int st;
+    waitpid(pid, &st, 0);
+    return total;
+}
+
+/* args destined for ssh/user@host must be boring printable strings —
+ * remote commands are fixed in pk-remote but a hostile value could
+ * still inject ssh options (-oProxyCommand=...) */
+static bool safe_remote_arg(const char *s) {
+    if (!s || !*s || strlen(s) > 128) return false;
+    for (const char *c = s; *c; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+              (*c >= '0' && *c <= '9') ||
+              *c == '.' || *c == '_' || *c == '-' || *c == '@' || *c == ':'))
+            return false;
+    return s[0] != '-';
+}
 
 typedef struct {
     int fd;
@@ -702,7 +753,7 @@ static void route_api(request_t *r) {
          * explicit whitelist, nothing else goes through */
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
-            "RELEASEALL", "RESYNC",
+            "RELEASEALL", "RESYNC", "PCMETA ", "PCSECRET ", "PCSSHOK ",
             NULL
         };
         char cmd[200] = {0};
@@ -726,6 +777,103 @@ static void route_api(request_t *r) {
         char resp[4400];
         snprintf(resp, sizeof(resp), "{\"reply\":\"%s\"}", esc);
         send_json(r->fd, 200, resp);
+        return;
+    }
+
+    if (is_post && !strcmp(path, "/api/pc-remote")) {
+        /* remote provisioning over ssh — every op runs pk-remote with a
+         * fixed argv; no shell, no arbitrary remote commands */
+        static const char *PKREMOTE = "/usr/local/lib/pi-keyboard/pk-remote";
+        char op[24] = {0}, pcid[64] = {0}, host[128] = {0}, user[64] = {0};
+        char port[8] = "22", pw[128] = {0}, comp[32] = {0}, unit[48] = {0};
+        char act[16] = {0}, target[160] = {0};
+        json_get_string(r->body, "op", op, sizeof(op));
+        json_get_string(r->body, "pc", pcid, sizeof(pcid));
+        json_get_string(r->body, "host", host, sizeof(host));
+        json_get_string(r->body, "user", user, sizeof(user));
+        json_get_string(r->body, "port", port, sizeof(port));
+        json_get_string(r->body, "password", pw, sizeof(pw));
+        json_get_string(r->body, "comp", comp, sizeof(comp));
+        json_get_string(r->body, "unit", unit, sizeof(unit));
+        json_get_string(r->body, "act", act, sizeof(act));
+        if (user[0] && host[0]) snprintf(target, sizeof(target), "%s@%s", user, host);
+
+        char *argv[8];
+        argv[0] = (char *)PKREMOTE;
+        int n = 1;
+        bool usepw = false;
+        double tmo = 20;
+
+        if (!strcmp(op, "pubkey")) {
+            argv[n++] = "pubkey";
+        } else if (!strcmp(op, "fingerprint") || !strcmp(op, "trust")) {
+            if (!safe_remote_arg(host)) { send_json(r->fd, 400, "{\"error\":\"bad-host\"}"); return; }
+            argv[n++] = (char *)op;
+            argv[n++] = host;
+            argv[n++] = port;
+        } else if (!strcmp(op, "key-install")) {
+            if (!safe_remote_arg(target) || !pw[0]) { send_json(r->fd, 400, "{\"error\":\"bad-args\"}"); return; }
+            argv[n++] = "key-install";
+            argv[n++] = target;
+            argv[n++] = port;
+            usepw = true;
+        } else if (!strcmp(op, "probe")) {
+            if (!safe_remote_arg(target)) { send_json(r->fd, 400, "{\"error\":\"bad-args\"}"); return; }
+            argv[n++] = "probe";
+            argv[n++] = target;
+            argv[n++] = port;
+            usepw = pw[0] != 0;
+        } else if (!strcmp(op, "install") || !strcmp(op, "uninstall")) {
+            if (!safe_remote_arg(target) || !safe_remote_arg(comp)) { send_json(r->fd, 400, "{\"error\":\"bad-args\"}"); return; }
+            argv[n++] = (char *)op;
+            argv[n++] = target;
+            argv[n++] = comp;
+            argv[n++] = port;
+            tmo = 120;
+        } else if (!strcmp(op, "svc")) {
+            if (!safe_remote_arg(target) || !safe_remote_arg(unit) || !safe_remote_arg(act)) {
+                send_json(r->fd, 400, "{\"error\":\"bad-args\"}"); return;
+            }
+            argv[n++] = "svc";
+            argv[n++] = target;
+            argv[n++] = unit;
+            argv[n++] = act;
+            argv[n++] = port;
+        } else {
+            send_json(r->fd, 400, "{\"error\":\"bad-op\"}");
+            return;
+        }
+        argv[n] = NULL;
+
+        char out[12288];
+        run_capture_pw(argv, usepw ? pw : NULL, out, sizeof(out), tmo);
+        memset(pw, 0, sizeof(pw));
+
+        /* post-op bookkeeping toward the daemon */
+        if (!strcmp(op, "probe") && strstr(out, "os_id=") && pcid[0]) {
+            char oscopy[96] = {0}, *o = strstr(out, "os_id=");
+            sscanf(o + 6, "%95[^\n]", oscopy);
+            char cmd[320], rep[512];
+            snprintf(cmd, sizeof(cmd), "PCMETA %s|%s|%s|%s|%s", pcid, host, oscopy, user, port);
+            daemon_cmd(cmd, rep, sizeof(rep));
+            snprintf(cmd, sizeof(cmd), "PCSSHOK %s 1", pcid);
+            daemon_cmd(cmd, rep, sizeof(rep));
+        }
+        if ((*comp && (!strcmp(op, "install") || !strcmp(op, "svc") ||
+                       !strcmp(op, "uninstall"))) && pcid[0] && strstr(out, "=")) {
+            /* a managed component changed — refresh ssh reachability;
+             * caps themselves come from the next probe/companion report */
+            char cmd[96], rep[256];
+            snprintf(cmd, sizeof(cmd), "PCSSHOK %s 1", pcid);
+            daemon_cmd(cmd, rep, sizeof(rep));
+        }
+
+        char esc[24700];
+        json_escape(esc, sizeof(esc), out, strlen(out));
+        char *resp = malloc(strlen(esc) + 64);
+        snprintf(resp, strlen(esc) + 64, "{\"out\":\"%s\"}", esc);
+        send_json(r->fd, 200, resp);
+        free(resp);
         return;
     }
 

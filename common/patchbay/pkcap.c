@@ -99,3 +99,13 @@ const char *pks_name(int status)
     if (status < 0 || status > PKS_TESTED) return "?";
     return n[status];
 }
+
+const char *pkcs_name(int cap_state)
+{
+    static const char *n[] = {
+        "unknown", "unsupported", "not-installed", "unconfigured",
+        "disconnected", "available", "active", "error",
+    };
+    if (cap_state < 0 || cap_state >= PKCS_COUNT) return "?";
+    return n[cap_state];
+}

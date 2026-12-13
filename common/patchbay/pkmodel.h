@@ -92,6 +92,14 @@ enum pkusbip_state {
     PKU_RECOVERING
 };
 
+/* one transport's availability on one pc (enum pkcap_state) — the
+ * patchbay renders an input port per present transport. */
+struct pkpc_cap {
+    uint8_t state;                /* enum pkcap_state */
+    uint8_t reported;             /* confirmed by a companion report */
+    char    reason[64];           /* why not usable, for the inspector */
+};
+
 struct pkpc {
     char    id[PKM_ID_LEN];
     char    name[PKM_NAME_LEN];
@@ -100,6 +108,19 @@ struct pkpc {
     uint8_t active;
     uint8_t online;
     uint32_t transports_mask;     /* PKT_* bits: transports usable by this pc */
+    struct pkpc_cap cap[PKT_COUNT];
+    /* machine identity + companion (PKCAP1 reports) */
+    char    machine_id[40];
+    char    os_ver[48];           /* reported, e.g. "debian 13" */
+    char    arch[16];
+    char    companion_ver[16];    /* empty = no companion heard */
+    uint8_t companion_online;     /* report seen < 30s ago */
+    uint64_t last_seen_ms;        /* last companion report, monotonic */
+    uint8_t pico_local;           /* companion detects the pico usb device */
+    /* remote access provisioning */
+    char    ssh_user[32];
+    uint16_t ssh_port;
+    uint8_t ssh_ok;               /* key-based ssh verified */
 };
 
 #define PKM_LINK_ID_LEN 160         /* "<src>.<transport>><pc>" */

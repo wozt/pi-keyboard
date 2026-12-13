@@ -364,59 +364,62 @@ function statePill(state) {
   return `<span class="pill ${cls}">${label}</span>`;
 }
 
+/* ---- Machines manager ---- */
+
+const CAP_LABEL = {
+  'usb-pico':'USB Pico', 'udp-zero':'UDP', 'usbip':'USB/IP',
+  'bt-zero':'Bluetooth', 'companion':'Companion', 'ssh':'SSH',
+};
+const CAP_PILL = {
+  unsupported:'pill-dim', 'not-installed':'pill-dim', unconfigured:'pill-warn',
+  disconnected:'pill-warn', available:'pill-available', active:'pill-active',
+  error:'pill-error', unknown:'pill-dim',
+};
+let MACH = { pcs: [], sel: null, add: { trusted: false } };
+
+function capPill(c) {
+  const s = c?.s || 'unknown';
+  return `<span class="pill ${CAP_PILL[s]||'pill-dim'}">${s}</span>`;
+}
+function pcCaps(pc) {
+  return pc.caps || {};
+}
+async function pcRemote(payload) {
+  const r = await api('/api/pc-remote', { json: payload });
+  return r;
+}
+
 async function refreshPcs() {
+  /* pcs with caps/meta live in the graph — single source */
+  const g = await api('/api/graph');
   const r = await api('/api/pcs');
-  const list = document.getElementById('pcs-list');
+  const d = r.raw ? parsePcs(r.raw) : { pcs: [] };
+  MACH.pcs = (g.pcs || []).map(pc => {
+    const raw = d.pcs.find(p => p.id === pc.id) || {};
+    return { ...pc, eps: raw.eps || [], cur: raw.cur ?? -1 };
+  });
+  const list = document.getElementById('mach-list');
   if (!list) return;
   list.innerHTML = '';
-  if (!r.raw) {
-    return;
+  for (const pc of MACH.pcs) {
+    const caps = pcCaps(pc);
+    const nAvail = Object.values(caps).filter(c => c.s === 'available' || c.s === 'active').length;
+    const el = document.createElement('div');
+    el.className = 'mach-item' + (MACH.sel === pc.id ? ' sel' : '');
+    el.innerHTML =
+      `<div class="nm">${pc.name || pc.id} ${caps.companion?.s === 'active' ? '<span class="pill pill-active">companion</span>' : ''}` +
+      `${pc.cur !== -1 ? ' <span class="pill pill-active">receiving</span>' : ''}</div>` +
+      `<div class="meta">${pc.id} · ${pc.addr || 'no addr'} · ${pc.os || '?'}</div>` +
+      `<div class="meta">${nAvail} transport${nAvail === 1 ? '' : 's'} usable${caps.ssh?.s === 'available' ? ' · ssh ok' : ''}</div>`;
+    el.addEventListener('click', () => { MACH.sel = pc.id; refreshPcs(); });
+    list.appendChild(el);
   }
-  const d = parsePcs(r.raw);
+  renderMachDetail();
 
-  for (const pc of d.pcs) {
-    const card = document.createElement('div');
-    card.className = 'pc-card' + (pc.cur !== -1 ? ' current' : '');
-
-    const badges =
-      (pc.usb ? '<span class="pill pill-available">usb here</span>' : '') +
-      (pc.cur !== -1 ? '<span class="pill pill-active">receiving stream</span>' : '');
-
-    /* endpoints: read-only — their activation follows the patchbay
-     * links, there is no parallel priority engine anymore */
-    const epsHtml = pc.eps.length ? pc.eps.map(e => {
-      const state = !e.enabled ? 'disabled' : e.state;
-      const isCur = pc.cur === e.idx;
-      return `<div class="tp-row">` +
-        `<span class="tp-type">${e.type}</span>` +
-        `<span class="tp-target">${e.target}</span>` +
-        (isCur ? '<span class="pill pill-active">← transport in use</span>' : statePill(state)) +
-        `</div>`;
-    }).join('') : '<div class="hint">no transport — wire links in the Routing tab</div>';
-
-    card.innerHTML =
-      `<div class="pc-head"><b>${pc.name}</b><small>${pc.id}</small>${badges}` +
-      `<span class="pc-actions">` +
-      `<button class="mini" data-usb="${pc.id}">usb here</button>` +
-      `<button class="mini danger" data-del="${pc.id}">delete</button>` +
-      `</span></div>` +
-      epsHtml;
-    list.appendChild(card);
-  }
-
-  /* actions */
-  list.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
-    if (!confirm('delete pc ' + b.dataset.del + ' and its links?')) return;
-    await pcCmd('PCDEL ' + b.dataset.del); refreshPcs();
-  }));
-  list.querySelectorAll('[data-usb]').forEach(b => b.addEventListener('click', async () => {
-    await pcCmd('PCUSB ' + b.dataset.usb); refreshPcs();
-  }));
-
-  /* bluetooth state derived from the bt-zero endpoints of pclist */
+  /* bluetooth (zero side) state still derived from pclist endpoints */
   const btEps = [];
   for (const pc of d.pcs)
-    for (const e of pc.eps)
+    for (const e of pc.eps || [])
       if (e.type === 'bt-zero') btEps.push({ pc: pc.id, ...e });
   const epEl = document.getElementById('bt-endpoint');
   const hostEl = document.getElementById('bt-host');
@@ -424,27 +427,174 @@ async function refreshPcs() {
   if (epEl) {
     const live = btEps.find(e => e.state === 'active' || e.state === 'proven');
     if (!btEps.length) {
-      epEl.textContent = 'none';
-      hostEl.textContent = 'no';
+      epEl.textContent = 'none'; hostEl.textContent = 'no';
       if (svcPill) { svcPill.textContent = 'no endpoint'; svcPill.className = 'pill pill-dim'; }
     } else {
       epEl.textContent = btEps.map(e => `${e.target} [${e.state}]`).join(', ');
       hostEl.textContent = live ? `yes — ${live.target}` : 'no';
-      if (svcPill) { svcPill.textContent = live ? 'connected' : 'listening'; svcPill.className = 'pill ' + (live ? 'pill-active' : 'pill-available'); }
+      if (svcPill) { svcPill.textContent = live ? 'connected' : 'listening';
+        svcPill.className = 'pill ' + (live ? 'pill-active' : 'pill-available'); }
     }
   }
 }
 
+function renderMachDetail() {
+  const det = document.getElementById('mach-detail');
+  const pc = MACH.pcs.find(p => p.id === MACH.sel);
+  if (!det) return;
+  if (!pc) { det.innerHTML = '<div class="hint">Select a PC on the left, or add one via SSH.</div>'; return; }
+  const caps = pcCaps(pc);
+  const svcRows = ['udp-zero','usbip','bt-zero','usb-pico','companion'].map(t => {
+    const c = caps[t] || { s: 'unknown' };
+    return `<div class="svc-row"><span class="nm">${CAP_LABEL[t]||t}</span>${capPill(c)}` +
+      `<span class="why">${c.why || ''}</span><span class="acts"></span></div>`;
+  }).join('');
+  const sshc = caps.ssh || { s: 'unknown' };
+  det.innerHTML =
+    `<div class="mach-sec"><h3>Information</h3>` +
+      `<div class="svc-row"><span class="nm">Name</span><input id="det-name" value="${pc.name || ''}"></div>` +
+      `<div class="svc-row"><span class="nm">Identifier</span><span>${pc.id}</span></div>` +
+      `<div class="svc-row"><span class="nm">OS</span><span>${pc.os || 'unknown'}</span></div>` +
+      `<div class="svc-row"><span class="nm">Address</span><input id="det-addr" value="${pc.addr || ''}"></div>` +
+      `<div class="svc-row"><button id="det-save" class="mini">Save info</button><span id="det-save-out" class="hint"></span></div>` +
+    `</div>` +
+    `<div class="mach-sec"><h3>Remote access</h3>` +
+      `<div class="svc-row"><span class="nm">SSH</span>${capPill(sshc)}<span class="why">${sshc.why || ''}</span></div>` +
+      `<div class="svc-row"><span class="nm">User</span><input id="det-user" value="${pc.ssh_user || ''}">` +
+      `<span class="nm" style="width:auto">Port</span><input id="det-port" value="${pc.ssh_port || 22}" style="width:60px"></div>` +
+      `<div class="svc-row"><button id="det-probe" class="mini">Test access + discover services</button>` +
+      `<span id="det-probe-out" class="hint"></span></div>` +
+      `<pre class="probe-out" id="det-probe-log" style="display:none"></pre>` +
+    `</div>` +
+    `<div class="mach-sec"><h3>Services</h3>${svcRows}</div>` +
+    `<div class="mach-sec"><h3>Actions</h3><div class="mach-actions">` +
+      `<button class="mini" id="det-inst-recv">Install pkrecv (UDP)</button>` +
+      `<button class="mini" id="det-inst-usbip">Install usbip</button>` +
+      `<button class="mini" id="det-svc-restart">Restart pkrecv</button>` +
+      `<button class="mini" id="det-svc-stop">Stop pkrecv</button>` +
+      `<button class="mini danger" id="det-del">Remove from Zero</button>` +
+      `<button class="mini danger" id="det-del-full">Remove + uninstall pkrecv</button>` +
+    `</div><div id="det-act-out" class="hint" style="margin-top:6px"></div></div>`;
 
-document.getElementById('pcs-add').addEventListener('click', async () => {
-  const id = document.getElementById('pcs-new-id').value.trim();
-  const name = document.getElementById('pcs-new-name').value.trim();
-  if (!id) return;
-  await pcCmd('PCADD ' + id + '|' + (name || id));
-  document.getElementById('pcs-new-id').value = '';
-  document.getElementById('pcs-new-name').value = '';
-  refreshPcs();
+  const remote = (op, extra, outEl) => async () => {
+    const user = document.getElementById('det-user').value.trim() || pc.ssh_user || '';
+    const port = document.getElementById('det-port').value.trim() || '22';
+    const el = document.getElementById(outEl || 'det-act-out');
+    el.textContent = op + '…';
+    const r = await pcRemote({ op, pc: pc.id, host: pc.addr, user, port, ...extra });
+    el.textContent = r.out ? r.out.trim().slice(0, 400) : JSON.stringify(r);
+    refreshPcs();
+  };
+
+  det.querySelector('#det-save').addEventListener('click', async () => {
+    const name = document.getElementById('det-name').value.trim();
+    const addr = document.getElementById('det-addr').value.trim();
+    const user = document.getElementById('det-user').value.trim();
+    const port = document.getElementById('det-port').value.trim() || '22';
+    if (name && name !== pc.name) await pcCmd(`PCRENAME ${pc.id} ${name}`);
+    await pcCmd(`PCMETA ${pc.id}|${addr}|${(pc.os||'-').replace(/\s/g,'_')}|${user}|${port}`);
+    document.getElementById('det-save-out').textContent = 'saved';
+    refreshPcs();
+  });
+  det.querySelector('#det-probe').addEventListener('click', async () => {
+    const user = document.getElementById('det-user').value.trim() || pc.ssh_user;
+    const port = document.getElementById('det-port').value.trim() || '22';
+    const log = document.getElementById('det-probe-log');
+    document.getElementById('det-probe-out').textContent = 'probing…';
+    const r = await pcRemote({ op: 'probe', pc: pc.id, host: pc.addr, user, port });
+    document.getElementById('det-probe-out').textContent = r.out ? 'done' : 'failed';
+    if (r.out) { log.style.display = 'block'; log.textContent = r.out; }
+    refreshPcs();
+  });
+  det.querySelector('#det-inst-recv').addEventListener('click',
+    remote('install', { comp: 'pkrecv' }));
+  det.querySelector('#det-inst-usbip').addEventListener('click',
+    remote('install', { comp: 'usbip' }));
+  det.querySelector('#det-svc-restart').addEventListener('click',
+    remote('svc', { unit: 'pkrecv', act: 'restart' }));
+  det.querySelector('#det-svc-stop').addEventListener('click',
+    remote('svc', { unit: 'pkrecv', act: 'stop' }));
+  det.querySelector('#det-del').addEventListener('click', async () => {
+    if (!confirm(`Remove ${pc.id} from the Zero? Routes and cables are deleted. Software on the PC is left untouched.`)) return;
+    await pcCmd('PCDEL ' + pc.id); MACH.sel = null; refreshPcs();
+  });
+  det.querySelector('#det-del-full').addEventListener('click', async () => {
+    if (!confirm(`Remove ${pc.id} AND uninstall pkrecv on the remote PC?`)) return;
+    const user = document.getElementById('det-user').value.trim() || pc.ssh_user;
+    const port = document.getElementById('det-port').value.trim() || '22';
+    await pcRemote({ op: 'uninstall', pc: pc.id, host: pc.addr, user, port, comp: 'pkrecv' });
+    await pcCmd('PCDEL ' + pc.id); MACH.sel = null; refreshPcs();
+  });
+}
+
+/* ---- add-via-SSH wizard ---- */
+
+function addField(id) { return document.getElementById(id).value.trim(); }
+function addHost() { return { host: addField('add-host'), port: addField('add-port') || '22' }; }
+
+document.getElementById('mach-add-btn').addEventListener('click', () => {
+  const b = document.getElementById('mach-add');
+  b.style.display = b.style.display === 'none' ? 'block' : 'none';
 });
+document.getElementById('add-scan').addEventListener('click', async () => {
+  const out = document.getElementById('add-scan-out');
+  out.textContent = 'scanning…';
+  const r = await pcRemote({ op: 'fingerprint', ...addHost() });
+  const m = (r.out || '').match(/fingerprint=(\S+)\s+type=(\S+)/);
+  if (!m) { out.textContent = 'unreachable — ' + (r.out || '').trim().slice(0, 120); return; }
+  document.getElementById('add-fp').textContent = `${m[2]} ${m[1]} — ${addField('add-host')}`;
+  document.getElementById('add-fp-box').style.display = 'block';
+  out.textContent = 'verify this fingerprint, then trust it.';
+});
+document.getElementById('add-trust').addEventListener('click', async () => {
+  const r = await pcRemote({ op: 'trust', ...addHost() });
+  if ((r.out || '').includes('trusted=')) {
+    MACH.add.trusted = true;
+    document.getElementById('add-auth').style.display = 'block';
+    document.getElementById('add-scan-out').textContent = 'host key trusted.';
+  }
+});
+document.getElementById('add-pubkey').addEventListener('click', async () => {
+  const r = await pcRemote({ op: 'pubkey' });
+  const el = document.getElementById('add-pubkey-out');
+  el.style.display = 'block';
+  el.textContent = (r.out || '').trim() +
+    '\n\nCopy this key into ~/.ssh/authorized_keys on the PC, or use password below.';
+});
+document.getElementById('add-keyinst').addEventListener('click', async () => {
+  const pw = document.getElementById('add-pass').value;
+  const out = document.getElementById('add-scan-out');
+  if (!pw) { out.textContent = 'enter the remote password first.'; return; }
+  out.textContent = 'installing key…';
+  const r = await pcRemote({ op: 'key-install', ...addHost(), user: addField('add-user'), password: pw });
+  document.getElementById('add-pass').value = '';
+  out.textContent = (r.out || '').includes('key_installed')
+    ? 'key installed — passwordless ssh now works.'
+    : 'failed: ' + (r.out || 'auth refused').trim().slice(0, 120);
+});
+document.getElementById('add-probe').addEventListener('click', async () => {
+  const out = document.getElementById('add-probe-out');
+  document.getElementById('add-scan-out').textContent = 'probing…';
+  const pw = document.getElementById('add-pass').value;
+  const r = await pcRemote({ op: 'probe', ...addHost(), user: addField('add-user'),
+    password: pw, pc: addField('add-id') });
+  document.getElementById('add-pass').value = '';
+  document.getElementById('add-scan-out').textContent =
+    (r.out || '').includes('os_id=') ? 'probe ok — review below, then save.' : 'probe failed.';
+  out.style.display = 'block';
+  out.textContent = r.out || '';
+});
+document.getElementById('add-save').addEventListener('click', async () => {
+  const id = addField('add-id'), name = addField('add-name') || id;
+  if (!id) { document.getElementById('add-save-out').textContent = 'identifier required'; return; }
+  await pcCmd('PCADD ' + id + '|' + name);
+  await pcCmd(`PCMETA ${id}|${addField('add-host')}|-|${addField('add-user')}|${addField('add-port') || '22'}`);
+  await pcCmd(`PCSSHOK ${id} 1`);
+  document.getElementById('add-save-out').textContent = 'saved';
+  document.getElementById('mach-add').style.display = 'none';
+  MACH.sel = id; refreshPcs();
+});
+
 const machinesTab = document.querySelector('[data-tab="machines"]');
 if (machinesTab) machinesTab.addEventListener('click', refreshPcs);
 

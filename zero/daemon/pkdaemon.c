@@ -152,6 +152,39 @@ static struct pkrouter router;
 static int ep_udp_slot[PKRT_MAX_PCS][PKRT_MAX_EPS];
 static int udp_target_count;
 
+/* ---------- per-pc capability state ----------
+ * companion reports (PKCAP1 on udp/7214) are the authoritative source
+ * for "installed" facts; the daemon derives effective states from
+ * those + its own observations (ack flow, pkbt link, usb owner,
+ * backends). survives graph rebuilds — keyed by pc id. */
+struct pc_capinfo {
+    char id[PKRT_ID_LEN];
+    uint8_t in_use;
+    /* companion-reported facts (raw bits, trusted after secret check) */
+    uint8_t rep_installed[PKT_COUNT];
+    uint8_t rep_configured[PKT_COUNT];
+    uint8_t rep_active[PKT_COUNT];
+    uint8_t rep_pico;                 /* pico usb detected locally */
+    uint8_t has_report;               /* at least one valid report */
+    char companion_ver[16];
+    char machine_id[40];
+    char os_ver[48];
+    char arch[16];
+    uint64_t report_ms;               /* last report, monotonic ms */
+    /* pairing secret — authenticates PKCAP1 */
+    char secret[24];
+    /* remote access provisioning */
+    char ssh_user[32];
+    uint16_t ssh_port;
+    uint8_t ssh_ok;                   /* key access verified */
+    /* derived — recomputed by caps_update() */
+    uint8_t state[PKT_COUNT];         /* enum pkcap_state */
+    uint8_t reported[PKT_COUNT];
+    char reason[PKT_COUNT][64];
+};
+static struct pc_capinfo pc_caps[PKRT_MAX_PCS];
+static struct pc_capinfo *caps_slot(const char *id);
+
 /* ---------- graph engine ----------
  * per-aggregator composed HID state (each aggregator builds its own
  * NKRO/mouse/consumer reports from the functions wired to it) */
@@ -1819,15 +1852,31 @@ static void config_apply(const char *key, const char *val) {
         }
         if (nf == 5) graph_cfg_add_output(f[0], f[1], f[2], f[3], atoi(f[4]));
     } else if (!strcmp(key, "pcmeta")) {
-        char buf[PKM_ID_LEN + PKM_ADDR_LEN + 32];
+        /* pcmeta=<id>|<addr>|<os>[|<ssh_user>[|<ssh_port>[|<secret>]]] */
+        char buf[PKM_ID_LEN + PKM_ADDR_LEN + 96];
+        char *f[6] = {0}; int nf = 0;
         snprintf(buf, sizeof(buf), "%s", val);
-        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
-        if (a && b && graph_cfg.pc_meta_count < PKM_MAX_PCS) {
-            *a = *b = 0;
+        char *p = buf;
+        while (p && nf < 6) {
+            f[nf++] = p;
+            p = strchr(p, '|');
+            if (p) *p++ = 0;
+        }
+        if (nf >= 3 && graph_cfg.pc_meta_count < PKM_MAX_PCS) {
             struct pkg_pc_meta *m = &graph_cfg.pc_meta[graph_cfg.pc_meta_count++];
-            snprintf(m->id, sizeof(m->id), "%.*s", (int)sizeof(m->id) - 1, buf);
-            snprintf(m->addr, sizeof(m->addr), "%s", a + 1);
-            snprintf(m->os, sizeof(m->os), "%s", b + 1);
+            snprintf(m->id, sizeof(m->id), "%.*s", (int)sizeof(m->id) - 1, f[0]);
+            snprintf(m->addr, sizeof(m->addr), "%s", f[1]);
+            snprintf(m->os, sizeof(m->os), "%s", f[2]);
+            if (nf >= 4) snprintf(m->ssh_user, sizeof(m->ssh_user), "%s", f[3]);
+            if (nf >= 5) m->ssh_port = (uint16_t)atoi(f[4]);
+            if (nf >= 6) snprintf(m->secret, sizeof(m->secret), "%s", f[5]);
+            /* provision the runtime cap slot with persisted fields */
+            struct pc_capinfo *c = caps_slot(m->id);
+            if (c) {
+                snprintf(c->ssh_user, sizeof(c->ssh_user), "%s", m->ssh_user);
+                if (m->ssh_port) c->ssh_port = m->ssh_port;
+                snprintf(c->secret, sizeof(c->secret), "%s", m->secret);
+            }
         }
     } else if (!strcmp(key, "mode")) {
         /* legacy key: read only for migration to the graph,
@@ -1963,8 +2012,11 @@ static void config_save(void) {
                 graph_cfg.output[i].transport, graph_cfg.output[i].pc_id,
                 graph_cfg.output[i].target, graph_cfg.output[i].backup);
     for (int i = 0; i < graph_cfg.pc_meta_count; i++)
-        fprintf(f, "pcmeta=%s|%s|%s\n", graph_cfg.pc_meta[i].id,
-                graph_cfg.pc_meta[i].addr, graph_cfg.pc_meta[i].os);
+        fprintf(f, "pcmeta=%s|%s|%s|%s|%d|%s\n", graph_cfg.pc_meta[i].id,
+                graph_cfg.pc_meta[i].addr, graph_cfg.pc_meta[i].os,
+                graph_cfg.pc_meta[i].ssh_user,
+                graph_cfg.pc_meta[i].ssh_port,
+                graph_cfg.pc_meta[i].secret);
     fprintf(f, "mode=%s\n", legacy_mode_name());
     fprintf(f, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
     for (int i = 0; i < udp_target_count; i++)
@@ -2099,6 +2151,242 @@ static void control_reply(int fd, const char *msg) {
     }
 }
 
+/* ---------- pc capabilities: reports + derivation ---------- */
+
+static struct pc_capinfo *caps_find(const char *id) {
+    for (int i = 0; i < PKRT_MAX_PCS; i++)
+        if (pc_caps[i].in_use && !strcmp(pc_caps[i].id, id)) return &pc_caps[i];
+    return NULL;
+}
+
+static struct pc_capinfo *caps_slot(const char *id) {
+    struct pc_capinfo *c = caps_find(id);
+    if (c) return c;
+    for (int i = 0; i < PKRT_MAX_PCS; i++)
+        if (!pc_caps[i].in_use) {
+            memset(&pc_caps[i], 0, sizeof(pc_caps[i]));
+            pc_caps[i].in_use = 1;
+            pc_caps[i].ssh_port = 22;
+            snprintf(pc_caps[i].id, sizeof(pc_caps[i].id), "%s", id);
+            return &pc_caps[i];
+        }
+    return NULL;
+}
+
+static void caps_drop(const char *id) {
+    struct pc_capinfo *c = caps_find(id);
+    if (c) memset(c, 0, sizeof(*c));
+}
+
+/* pairing secret — proves a PKCAP1 sender is the pc it claims.
+ * generated once at pc registration, shown in the Machines UI for
+ * entry in the companion settings. */
+static void caps_gen_secret(char *out, size_t cap) {
+    uint8_t b[12];
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0 && read(fd, b, sizeof(b)) == (ssize_t)sizeof(b)) {
+        static const char h[] = "0123456789abcdef";
+        size_t n = 0;
+        for (int i = 0; i < 12 && n + 3 < cap; i++) {
+            out[n++] = h[b[i] >> 4]; out[n++] = h[b[i] & 15];
+        }
+        out[n] = 0;
+    } else snprintf(out, cap, "pk%08lx", (unsigned long)now_us());
+    if (fd >= 0) close(fd);
+}
+
+static void caps_set(struct pc_capinfo *c, int t, int state, const char *why) {
+    c->state[t] = (uint8_t)state;
+    if (why) snprintf(c->reason[t], sizeof(c->reason[t]), "%s", why);
+}
+
+/* derives each pc's per-transport states. runs before every model
+ * build: uses router facts (usb_owner, endpoints, proofs, cur),
+ * backend state and companion reports. */
+static void caps_update(void) {
+    uint64_t now_ms = now_us() / 1000;
+    for (int i = 0; i < router.pc_count; i++) {
+        struct pkrt_pc *pc = &router.pc[i];
+        struct pc_capinfo *c = caps_slot(pc->id);
+        if (!c) continue;
+        int emitting_ep = pc->cur;      /* -2 usb, -1 none, else ep idx */
+
+        /* --- usb-pico: exists only where the cable lands --- */
+        if (pc->usb_owner) {
+            if (!wired_healthy)
+                caps_set(c, PKT_USB_PICO, PKCS_DISCONNECTED, "uart link down");
+            else if (emitting_ep == -2)
+                caps_set(c, PKT_USB_PICO, PKCS_ACTIVE,
+                         c->rep_pico ? "verified by companion" : "usb bridge in use");
+            else
+                caps_set(c, PKT_USB_PICO, PKCS_AVAILABLE,
+                         c->rep_pico ? "verified by companion" : "");
+        } else if (c->rep_pico) {
+            caps_set(c, PKT_USB_PICO, PKCS_ERROR,
+                     "pico detected here but usb routed to another pc");
+        } else {
+            caps_set(c, PKT_USB_PICO, PKCS_UNSUPPORTED,
+                     "usb bridge not attached to this pc");
+        }
+
+        /* --- udp-zero: endpoint proofs (PKA2) + companion report --- */
+        {
+            int ep = -1;
+            for (int e = 0; e < pc->ep_count; e++)
+                if (pc->ep[e].type == PKRT_UDP_ZERO) { ep = e; break; }
+            if (ep >= 0) {
+                int slot = ep_udp_slot[i][ep];
+                const struct udp_target *t =
+                    (slot >= 0 && slot < udp_target_count) ? &udp_targets[slot] : NULL;
+                if (!udp_enabled)
+                    caps_set(c, PKT_UDP_ZERO, PKCS_UNCONFIGURED, "udp disabled globally");
+                else if (emitting_ep == ep)
+                    caps_set(c, PKT_UDP_ZERO, PKCS_ACTIVE, "stream flowing");
+                else if (t && t->ack_ever && now_us() - t->last_ack_us < 4000000ull)
+                    caps_set(c, PKT_UDP_ZERO, PKCS_AVAILABLE, "receiver acking");
+                else if (t && t->ack_ever)
+                    caps_set(c, PKT_UDP_ZERO, PKCS_DISCONNECTED, "acks interrupted");
+                else if (t)
+                    caps_set(c, PKT_UDP_ZERO, PKCS_DISCONNECTED,
+                             "no ack from receiver yet");
+                else
+                    caps_set(c, PKT_UDP_ZERO, PKCS_UNCONFIGURED, "endpoint without target");
+            } else if (c->rep_installed[PKT_UDP_ZERO]) {
+                caps_set(c, PKT_UDP_ZERO, PKCS_UNCONFIGURED,
+                         c->rep_configured[PKT_UDP_ZERO]
+                             ? "pkrecv installed — wire a link"
+                             : "pkrecv installed, service not configured");
+            } else {
+                caps_set(c, PKT_UDP_ZERO,
+                         c->has_report ? PKCS_NOT_INSTALLED : PKCS_UNKNOWN,
+                         c->has_report ? "pkrecv not installed" : "not probed");
+            }
+            c->reported[PKT_UDP_ZERO] = c->rep_installed[PKT_UDP_ZERO];
+        }
+
+        /* --- bluetooth: pkbt link + host state --- */
+        {
+            int ep = -1;
+            for (int e = 0; e < pc->ep_count; e++)
+                if (pc->ep[e].type == PKRT_BT_ZERO) { ep = e; break; }
+            if (ep >= 0) {
+                if (bt_fd < 0)
+                    caps_set(c, PKT_BT_ZERO, PKCS_ERROR, "pkbt service unreachable");
+                else if (!bt_host_connected)
+                    caps_set(c, PKT_BT_ZERO, PKCS_DISCONNECTED, "no bt host connected");
+                else if (emitting_ep == ep)
+                    caps_set(c, PKT_BT_ZERO, PKCS_ACTIVE, "stream flowing");
+                else
+                    caps_set(c, PKT_BT_ZERO, PKCS_AVAILABLE, "bt host connected");
+            } else if (c->rep_installed[PKT_BT_ZERO]) {
+                caps_set(c, PKT_BT_ZERO, PKCS_UNCONFIGURED,
+                         "bt adapter present — pair and wire a link");
+            } else {
+                caps_set(c, PKT_BT_ZERO,
+                         c->has_report ? PKCS_NOT_INSTALLED : PKCS_UNKNOWN,
+                         c->has_report ? "no bt adapter/companion info" : "not probed");
+            }
+            c->reported[PKT_BT_ZERO] = c->rep_installed[PKT_BT_ZERO];
+        }
+
+        /* --- usbip virtual + real: pc-side facts from the companion ---
+         * (PKT_BT_ZERO sits between the two enum values — no range loop) */
+        for (int k = 0; k < 2; k++) {
+            int t = k ? PKT_USBIP_REAL : PKT_USBIP_VIRT;
+            if (c->rep_installed[t]) {
+                if (!c->rep_configured[t])
+                    caps_set(c, t, PKCS_UNCONFIGURED,
+                             "usbip client installed, not configured");
+                else
+                    caps_set(c, t, PKCS_AVAILABLE, "usbip client ready");
+            } else {
+                caps_set(c, t,
+                         c->has_report ? PKCS_NOT_INSTALLED : PKCS_UNKNOWN,
+                         c->has_report ? "usbip client not installed" : "not probed");
+            }
+            c->reported[t] = c->rep_installed[t];
+        }
+    }
+}
+
+/* ---------- PKCAP1 capability reports (udp/7214) ----------
+ * 'PKCAP1|<pc_id>|<secret>|<k=v;k=v;…>' — fields:
+ *   comp=<version> mid=<machine-id> os=<...> arch=<...> pico=<0|1>
+ *   udp=<i,c,a> usbipv=<i,c,a> usbipr=<i,c,a> bt=<i,c,a>
+ * the secret is the pc's pairing token — a wrong secret rejects the
+ * whole report. no report → facts stay unprobed, never invented. */
+static int caps_fd = -1;
+
+static int caps_open(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sin = {0};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(7214);
+    sin.sin_addr.s_addr = INADDR_ANY;
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+        close(fd); return -1;
+    }
+    return fd;
+}
+
+static void caps_parse_flags(struct pc_capinfo *c, int t, const char *v) {
+    /* "i,c,a" — installed, configured, active */
+    c->rep_installed[t]  = v[0] == '1';
+    c->rep_configured[t] = v[2] == '1';
+    c->rep_active[t]     = v[4] == '1';
+    if (c->rep_active[t]) c->rep_installed[t] = c->rep_configured[t] = 1;
+    if (c->rep_configured[t]) c->rep_installed[t] = 1;
+}
+
+static void caps_pump(void) {
+    for (;;) {
+        char buf[768];
+        struct sockaddr_in src = {0};
+        socklen_t sl = sizeof(src);
+        ssize_t n = recvfrom(caps_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT,
+                             (struct sockaddr *)&src, &sl);
+        if (n <= 0) break;
+        buf[n] = 0;
+        if (n < 12 || memcmp(buf, "PKCAP1|", 7)) continue;
+        char *save;
+        char *id = strtok_r(buf + 7, "|", &save);
+        char *secret = strtok_r(NULL, "|", &save);
+        char *fields = save;
+        if (!id || !secret || !fields) continue;
+        struct pc_capinfo *c = caps_find(id);
+        if (!c) {
+            fprintf(stderr, "pkdaemon: PKCAP1 from unknown pc '%s' (%s)\n",
+                    id, inet_ntoa(src.sin_addr));
+            continue;
+        }
+        if (c->secret[0] && strcmp(c->secret, secret)) {
+            fprintf(stderr, "pkdaemon: PKCAP1 bad secret for '%s' — rejected\n", id);
+            continue;
+        }
+        c->has_report = 1;
+        c->report_ms = now_us() / 1000;
+        for (char *kv = strtok_r(fields, ";", &save); kv;
+             kv = strtok_r(NULL, ";", &save)) {
+            char *eq = strchr(kv, '=');
+            if (!eq) continue;
+            *eq = 0;
+            const char *v = eq + 1;
+            if (!strcmp(kv, "comp")) snprintf(c->companion_ver, sizeof(c->companion_ver), "%.15s", v);
+            else if (!strcmp(kv, "mid")) snprintf(c->machine_id, sizeof(c->machine_id), "%.39s", v);
+            else if (!strcmp(kv, "os")) snprintf(c->os_ver, sizeof(c->os_ver), "%.47s", v);
+            else if (!strcmp(kv, "arch")) snprintf(c->arch, sizeof(c->arch), "%.15s", v);
+            else if (!strcmp(kv, "pico")) c->rep_pico = v[0] == '1';
+            else if (!strcmp(kv, "udp")) caps_parse_flags(c, PKT_UDP_ZERO, v);
+            else if (!strcmp(kv, "usbipv")) caps_parse_flags(c, PKT_USBIP_VIRT, v);
+            else if (!strcmp(kv, "usbipr")) caps_parse_flags(c, PKT_USBIP_REAL, v);
+            else if (!strcmp(kv, "bt")) caps_parse_flags(c, PKT_BT_ZERO, v);
+        }
+    }
+}
+
 /* rebuilds the patchbay model from current state (evdev inputs,
  * sysfs inventory, router, backends) — shared by GRAPH/LINKVAL/LINKADD */
 static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
@@ -2124,6 +2412,37 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
             if (strstr(e->d_name, "usbip-vudc")) { st->usbip_vudc = 1; break; }
         closedir(ud);
     }
+    /* per-pc capabilities: fresh derivation, then expose to the model */
+    caps_update();
+    static struct pkg_caps gc[PKRT_MAX_PCS];
+    int n_caps = 0;
+    uint64_t now_ms = now_us() / 1000;
+    for (int i = 0; i < router.pc_count; i++) {
+        struct pc_capinfo *c = caps_find(router.pc[i].id);
+        if (!c || n_caps >= PKRT_MAX_PCS) continue;
+        memset(&gc[n_caps], 0, sizeof(gc[n_caps]));
+        snprintf(gc[n_caps].pc_id, sizeof(gc[n_caps].pc_id), "%s", c->id);
+        for (int t = 0; t < PKT_COUNT; t++) {
+            gc[n_caps].state[t] = c->state[t];
+            gc[n_caps].reported[t] = c->reported[t];
+            snprintf(gc[n_caps].reason[t], sizeof(gc[n_caps].reason[t]),
+                     "%s", c->reason[t]);
+        }
+        snprintf(gc[n_caps].machine_id, sizeof(gc[n_caps].machine_id), "%s", c->machine_id);
+        snprintf(gc[n_caps].os_ver, sizeof(gc[n_caps].os_ver), "%s", c->os_ver);
+        snprintf(gc[n_caps].arch, sizeof(gc[n_caps].arch), "%s", c->arch);
+        snprintf(gc[n_caps].companion_ver, sizeof(gc[n_caps].companion_ver), "%s", c->companion_ver);
+        gc[n_caps].companion_online =
+            c->has_report && now_ms - c->report_ms < 30000;
+        gc[n_caps].last_seen_ms = c->report_ms;
+        gc[n_caps].pico_local = c->rep_pico;
+        gc[n_caps].usb_owner = router.pc[i].usb_owner;
+        gc[n_caps].uart_ok = st->uart_ok ? 1 : 0;
+        gc[n_caps].ssh_ok = c->ssh_ok;
+        n_caps++;
+    }
+    st->caps = gc;
+    st->caps_count = n_caps;
     pkg_build(m, gin, n_in, &router, st, &graph_cfg);
 }
 
@@ -2708,6 +3027,11 @@ static void control_handle_command(int fd, char *line) {
         snprintf(meta->id, sizeof(meta->id), "%s", id);
         snprintf(meta->addr, sizeof(meta->addr), "%s", a + 1);
         snprintf(meta->os, sizeof(meta->os), "%s", b + 1);
+        caps_gen_secret(meta->secret, sizeof(meta->secret));
+        meta->ssh_port = 22;
+        /* runtime cap slot: provisioned with the persisted identity */
+        struct pc_capinfo *c = caps_slot(id);
+        if (c) snprintf(c->secret, sizeof(c->secret), "%s", meta->secret);
         config_save(); engine_recompile();
         char out[96]; snprintf(out, sizeof(out), "OK id=%s\n", id); control_reply(fd, out);
     } else if (!strncmp(line, "LINKVAL ", 8)) {
@@ -2807,8 +3131,64 @@ static void control_handle_command(int fd, char *line) {
         }
         memset(ep_udp_slot[router.pc_count], 0xff, sizeof(ep_udp_slot[0]));
         memset(eng_emitted[router.pc_count], 0, sizeof(eng_emitted[0]));
+        caps_drop(pc->id);
         engine_recompile();
         config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCMETA ", 7)) {
+        /* PCMETA <id>|<addr>|<os>|<ssh_user>|<ssh_port> — updates the
+         * pc's declarative metadata + ssh provisioning fields */
+        char buf[PKM_ID_LEN + PKM_ADDR_LEN + 96];
+        char *f[5] = {0}; int nf = 0;
+        snprintf(buf, sizeof(buf), "%s", line + 7);
+        char *p = buf;
+        while (p && nf < 5) { f[nf++] = p; p = strchr(p, '|'); if (p) *p++ = 0; }
+        if (nf < 5) { control_reply(fd, "ERR syntax\n"); return; }
+        struct pkrt_pc *pc = pkrt_pc_find(&router, f[0]);
+        if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        struct pkg_pc_meta *meta = NULL;
+        for (int i = 0; i < graph_cfg.pc_meta_count; i++)
+            if (!strcmp(graph_cfg.pc_meta[i].id, f[0])) { meta = &graph_cfg.pc_meta[i]; break; }
+        if (!meta && graph_cfg.pc_meta_count < PKM_MAX_PCS) {
+            meta = &graph_cfg.pc_meta[graph_cfg.pc_meta_count++];
+            snprintf(meta->id, sizeof(meta->id), "%s", f[0]);
+            caps_gen_secret(meta->secret, sizeof(meta->secret));
+        }
+        if (!meta) { control_reply(fd, "ERR full\n"); return; }
+        snprintf(meta->addr, sizeof(meta->addr), "%s", f[1]);
+        snprintf(meta->os, sizeof(meta->os), "%s", f[2]);
+        snprintf(meta->ssh_user, sizeof(meta->ssh_user), "%s", f[3]);
+        meta->ssh_port = (uint16_t)atoi(f[4]);
+        struct pc_capinfo *c = caps_slot(f[0]);
+        if (c) {
+            snprintf(c->ssh_user, sizeof(c->ssh_user), "%s", meta->ssh_user);
+            c->ssh_port = meta->ssh_port;
+            if (!c->secret[0])
+                snprintf(c->secret, sizeof(c->secret), "%s", meta->secret);
+        }
+        engine_recompile(); config_save();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCSECRET ", 9)) {
+        /* returns the pc's PKCAP1 pairing secret — for display in the
+         * Machines panel so it can be entered in the companion */
+        struct pc_capinfo *c = caps_find(line + 9);
+        const char *s = NULL;
+        if (c && c->secret[0]) s = c->secret;
+        if (!s)
+            for (int i = 0; i < graph_cfg.pc_meta_count; i++)
+                if (!strcmp(graph_cfg.pc_meta[i].id, line + 9) &&
+                    graph_cfg.pc_meta[i].secret[0]) {
+                    s = graph_cfg.pc_meta[i].secret; break;
+                }
+        char out[80];
+        snprintf(out, sizeof(out), "%s\n", s ? s : "ERR no secret");
+        control_reply(fd, out);
+    } else if (!strncmp(line, "PCSSHOK ", 8)) {
+        /* ssh key access verified by the provisioning flow */
+        struct pc_capinfo *c = caps_slot(line + 8);
+        if (!c) { control_reply(fd, "ERR unknown pc\n"); return; }
+        c->ssh_ok = 1;
+        engine_recompile();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCRENAME ", 9)) {
         char buf[128];
@@ -3124,6 +3504,14 @@ int main(int argc, char **argv) {
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, discovery_fd, &ev);
     }
 
+    /* capability reports from companions (PKCAP1, udp/7214) */
+    caps_fd = caps_open();
+    if (caps_fd >= 0) {
+        ev.events = EPOLLIN;
+        ev.data.u32 = 0x900;
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, caps_fd, &ev);
+    }
+
     /* sockets for udp targets configured at load: receive
      * acks (hot adds register themselves) */
     for (int i = 0; i < udp_target_count; i++) {
@@ -3172,6 +3560,10 @@ int main(int argc, char **argv) {
             }
             if (tag == 0x800) {
                 bt_client_io();
+                continue;
+            }
+            if (tag == 0x900) {
+                caps_pump();
                 continue;
             }
             int idx = (int)(tag & 0xff);

@@ -27,6 +27,7 @@ static void tray_setup(GtkWidget *win);
 #include <libayatana-appindicator/app-indicator.h>
 #endif
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@ static void tray_setup(GtkWidget *win);
 
 #define STATUS_PATH "/run/pi-keyboard-recv/status"
 #define CONF_PATH ".config/pi-keyboard-companion.conf"
+#define COMPANION_VER "0.2.0"
 
 typedef struct {
     GtkWidget *lb_state, *lb_packets, *lb_quality, *lb_emitter, *lb_age, *lb_dup;
@@ -82,6 +84,10 @@ static void conf_save(ui_t *ui) {
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "host=%s\n", gtk_entry_get_text(GTK_ENTRY(ui->entry_host)));
+    /* pairing fields written by hand or provisioned — keep them */
+    char v[128];
+    if (read_key(path, "pc_id", v, sizeof(v)) && v[0]) fprintf(f, "pc_id=%s\n", v);
+    if (read_key(path, "secret", v, sizeof(v)) && v[0]) fprintf(f, "secret=%s\n", v);
     fclose(f);
 }
 
@@ -90,6 +96,102 @@ static void conf_load(ui_t *ui) {
     conf_path(path, sizeof(path));
     if (read_key(path, "host", val, sizeof(val)) && val[0])
         gtk_entry_set_text(GTK_ENTRY(ui->entry_host), val);
+}
+
+/* ---------- PKCAP1 capability reporting ----------
+ * every CAPS_PERIOD the companion probes local facts (pkrecv, usbip,
+ * bluetooth, pico usb) and announces them to the zero on udp/7214:
+ *   PKCAP1|<pc_id>|<secret>|<k=v;k=v;…>
+ * the pc_id + secret come from the conf file — written when the pc is
+ * paired via the machines tab (PCSECRET shown there, copy it here). */
+#define CAPS_PORT 7214
+#define CAPS_PERIOD_MS 5000
+
+static gboolean caps_detect_pico(void) {
+    /* real usb identity: vid 1209 (pid.codes) + pid 0001, same check the
+     * zero-side probe runs — never inferred from names or network */
+    const char *base = "/sys/bus/usb/devices";
+    DIR *d = opendir(base);
+    if (!d) return FALSE;
+    struct dirent *de;
+    gboolean found = FALSE;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char p[512], vid[8] = {0}, pid[8] = {0};
+        snprintf(p, sizeof(p), "%s/%s/idVendor", base, de->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        if (!fgets(vid, sizeof(vid), f)) { fclose(f); continue; }
+        fclose(f);
+        snprintf(p, sizeof(p), "%s/%s/idProduct", base, de->d_name);
+        f = fopen(p, "r");
+        if (!f) continue;
+        if (!fgets(pid, sizeof(pid), f)) { fclose(f); continue; }
+        fclose(f);
+        if (!strncmp(vid, "1209", 4) && !strncmp(pid, "0001", 4)) {
+            found = TRUE;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static gboolean sys_probe(const char *sh, char *out, size_t cap) {
+    FILE *f = popen(sh, "r");
+    if (!f) return FALSE;
+    if (!fgets(out, cap, f)) out[0] = 0;
+    out[strcspn(out, "\n")] = 0;
+    return pclose(f) == 0;
+}
+
+static gboolean caps_tick(gpointer data) {
+    (void)data;
+    char path[512], host[128] = {0}, pcid[64] = {0}, secret[80] = {0};
+    conf_path(path, sizeof(path));
+    read_key(path, "host", host, sizeof(host));
+    read_key(path, "pc_id", pcid, sizeof(pcid));
+    read_key(path, "secret", secret, sizeof(secret));
+    if (!host[0] || !pcid[0]) return TRUE;   /* not paired yet — nothing to say */
+
+    char fields[700], tmp[128], *p = fields;
+    p += sprintf(p, "comp=%s", COMPANION_VER);
+    char mid[80] = {0};
+    FILE *f = fopen("/etc/machine-id", "r");
+    if (f) { if (!fgets(mid, sizeof(mid), f)) mid[0] = 0; fclose(f); }
+    mid[strcspn(mid, "\n")] = 0;
+    p += sprintf(p, ";mid=%.39s", mid);
+    if (sys_probe(". /etc/os-release; echo $ID-$VERSION_ID", tmp, sizeof(tmp)))
+        p += sprintf(p, ";os=%.47s", tmp);
+    if (sys_probe("uname -m", tmp, sizeof(tmp)))
+        p += sprintf(p, ";arch=%.15s", tmp);
+    p += sprintf(p, ";pico=%d", caps_detect_pico() ? 1 : 0);
+    /* udp: pkrecv installed (binary) / configured (unit) / active */
+    int u_i = sys_probe("command -v pkrecv >/dev/null && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    int u_c = sys_probe("systemctl cat pkrecv >/dev/null 2>&1 && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    int u_a = sys_probe("systemctl is-active --quiet pkrecv && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    p += sprintf(p, ";udp=%d,%d,%d", u_i, u_c, u_a);
+    int v_i = sys_probe("command -v usbip >/dev/null && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    int v_c = sys_probe("lsmod | grep -q '^vhci_hcd' && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    p += sprintf(p, ";usbipv=%d,%d,0;usbipr=%d,0,0", v_i, v_c, v_i);
+    int b_i = sys_probe("hciconfig 2>/dev/null | grep -q '^hci' && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    int b_a = sys_probe("bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    p += sprintf(p, ";bt=%d,%d,0", b_i, b_a);
+
+    char msg[900];
+    int n = snprintf(msg, sizeof(msg), "PKCAP1|%s|%s|%s", pcid, secret, fields);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return TRUE;
+    struct sockaddr_in sin = {0};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(CAPS_PORT);
+    struct hostent *he = gethostbyname(host);
+    if (he) {
+        memcpy(&sin.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
+        sendto(fd, msg, (size_t)n, 0, (struct sockaddr *)&sin, sizeof(sin));
+    }
+    close(fd);
+    return TRUE;
 }
 
 /* ---------- minimal http client to the zero's api ----------
@@ -585,6 +687,8 @@ static void activate(GtkApplication *app, gpointer data) {
 
     conf_load(ui);
     g_timeout_add(1000, refresh, ui);
+    g_timeout_add(CAPS_PERIOD_MS, caps_tick, NULL);
+    caps_tick(NULL);
     refresh(ui);
 #ifdef HAVE_APPINDICATOR
     tray_setup(win);
@@ -664,6 +768,17 @@ static void tray_setup(GtkWidget *win) {
 #endif
 
 int main(int argc, char **argv) {
+    /* --service: background capability reporter only, no window —
+     * for systemd --user; the gtk app keeps reporting while open */
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--service")) {
+            gtk_init(&argc, &argv);
+            g_timeout_add(CAPS_PERIOD_MS, caps_tick, NULL);
+            caps_tick(NULL);
+            GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+            g_main_loop_run(loop);
+            return 0;
+        }
     gtk_window_set_default_icon_name("pi-keyboard");
     GtkApplication *app = gtk_application_new("dev.wozt.pi-keyboard-companion", G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);

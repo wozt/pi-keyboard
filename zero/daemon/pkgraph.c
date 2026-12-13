@@ -245,7 +245,8 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
         if (!p) continue;
         p->online = 1;
         /* usb-pico is not a pc capability: the physical bridge can
-         * be replugged to any receiver (usb_owner) */
+         * be replugged to any receiver (usb_owner). the caps pass
+         * (attach_pc_caps) restricts this bit to the owner. */
         p->transports_mask = (1u << PKT_USB_PICO);
         /* capability = configured endpoint, even disabled (enabled reflects
          * being referenced by a link, not transport existence) */
@@ -257,6 +258,66 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
     }
     /* no more projection of the historical router: the declared graph
      * is the source of truth, pkm_project then marks what executes. */
+}
+
+/* companion reports + daemon inference → per-pc per-transport caps.
+ * a usable state (>= unconfigured) earns a transports_mask bit: the
+ * validation matrix then accepts wiring it. configured endpoints
+ * already carry their bit, which keeps persisted cables during a
+ * temporary outage — the cable degrades, it is never silently
+ * deleted. */
+static void attach_pc_caps(struct pkmodel *m, const struct pkg_state *st)
+{
+    for (int i = 0; i < m->pc_count; i++) {
+        struct pkpc *p = &m->pc[i];
+        if (!p->active) continue;
+        const struct pkg_caps *c = NULL;
+        for (int k = 0; k < st->caps_count; k++)
+            if (!strcmp(st->caps[k].pc_id, p->id)) { c = &st->caps[k]; break; }
+        for (int t = 0; t < PKT_COUNT; t++) {
+            p->cap[t].state = c ? c->state[t] : PKCS_UNKNOWN;
+            p->cap[t].reported = c ? c->reported[t] : 0;
+            if (c) snprintf(p->cap[t].reason, sizeof(p->cap[t].reason),
+                            "%s", c->reason[t]);
+            int s = p->cap[t].state;
+            if (s >= PKCS_UNCONFIGURED && s != PKCS_ERROR)
+                p->transports_mask |= (1u << t);
+        }
+        if (!c) continue;
+        snprintf(p->machine_id, sizeof(p->machine_id), "%s", c->machine_id);
+        snprintf(p->os_ver, sizeof(p->os_ver), "%s", c->os_ver);
+        snprintf(p->arch, sizeof(p->arch), "%s", c->arch);
+        snprintf(p->companion_ver, sizeof(p->companion_ver), "%s", c->companion_ver);
+        p->companion_online = c->companion_online;
+        p->last_seen_ms = c->last_seen_ms;
+        p->pico_local = c->pico_local;
+        p->ssh_ok = c->ssh_ok;
+        /* the physical usb-pico port exists only where the cable
+         * lands (usb_owner); a companion reporting the pico on a
+         * non-owner pc = conflicting identities, flagged */
+        if (c->usb_owner) {
+            p->cap[PKT_USB_PICO].state = c->uart_ok
+                ? (p->cap[PKT_USB_PICO].state == PKCS_ACTIVE
+                   ? PKCS_ACTIVE : PKCS_AVAILABLE)
+                : PKCS_DISCONNECTED;
+            snprintf(p->cap[PKT_USB_PICO].reason,
+                     sizeof(p->cap[PKT_USB_PICO].reason), "%s",
+                     c->uart_ok ? "" : "uart link down");
+            p->transports_mask |= (1u << PKT_USB_PICO);
+        } else if (c->pico_local) {
+            p->cap[PKT_USB_PICO].state = PKCS_ERROR;
+            snprintf(p->cap[PKT_USB_PICO].reason,
+                     sizeof(p->cap[PKT_USB_PICO].reason), "%s",
+                     "pico detected here but usb routed to another pc");
+            p->transports_mask &= ~(1u << PKT_USB_PICO);
+        } else {
+            p->cap[PKT_USB_PICO].state = PKCS_UNSUPPORTED;
+            snprintf(p->cap[PKT_USB_PICO].reason,
+                     sizeof(p->cap[PKT_USB_PICO].reason), "%s",
+                     "usb bridge not attached to this pc");
+            p->transports_mask &= ~(1u << PKT_USB_PICO);
+        }
+    }
 }
 
 static int transport_from_name(const char *name)
@@ -302,6 +363,9 @@ static void attach_configured_aggregators(struct pkmodel *m,
                      cfg->pc_meta[i].addr);
             snprintf(m->pc[pi].os, sizeof(m->pc[pi].os), "%s",
                      cfg->pc_meta[i].os);
+            snprintf(m->pc[pi].ssh_user, sizeof(m->pc[pi].ssh_user), "%s",
+                     cfg->pc_meta[i].ssh_user);
+            m->pc[pi].ssh_port = cfg->pc_meta[i].ssh_port;
         }
     }
     for (int i = 0; i < cfg->output_count; i++) {
@@ -326,6 +390,7 @@ void pkg_build(struct pkmodel *m,
     usb_scan(m);
     attach_captured(m, inputs, n_inputs);
     attach_router(m, router);
+    if (st->caps) attach_pc_caps(m, st);
     attach_configured_aggregators(m, cfg);
     /* graph → effective routes projection: each link gets a
      * pstatus (active/fallback/standby/unavailable) from real state */
@@ -441,11 +506,36 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
         jesc(esc, sizeof(esc), p->name);
         char addr[PKM_ADDR_LEN * 2];
         char os[sizeof(p->os) * 2];
+        char mid[sizeof(p->machine_id) * 2];
+        char osv[sizeof(p->os_ver) * 2];
+        char arch[sizeof(p->arch) * 2];
+        char cver[sizeof(p->companion_ver) * 2];
+        char su[sizeof(p->ssh_user) * 2];
         jesc(addr, sizeof(addr), p->addr);
         jesc(os, sizeof(os), p->os);
+        jesc(mid, sizeof(mid), p->machine_id);
+        jesc(osv, sizeof(osv), p->os_ver);
+        jesc(arch, sizeof(arch), p->arch);
+        jesc(cver, sizeof(cver), p->companion_ver);
+        jesc(su, sizeof(su), p->ssh_user);
         n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"name\":\"%s\","
-                      "\"addr\":\"%s\",\"os\":\"%s\",\"transports\":%u,\"online\":%d}",
-                      i ? "," : "", p->id, esc, addr, os, p->transports_mask, p->online);
+                      "\"addr\":\"%s\",\"os\":\"%s\",\"transports\":%u,\"online\":%d,"
+                      "\"mid\":\"%s\",\"os_ver\":\"%s\",\"arch\":\"%s\","
+                      "\"companion\":\"%s\",\"companion_online\":%d,"
+                      "\"seen_ms\":%llu,\"pico_local\":%d,"
+                      "\"ssh_user\":\"%s\",\"ssh_port\":%d,\"ssh_ok\":%d,\"caps\":{",
+                      i ? "," : "", p->id, esc, addr, os, p->transports_mask, p->online,
+                      mid, osv, arch, cver, p->companion_online,
+                      (unsigned long long)p->last_seen_ms, p->pico_local,
+                      su, p->ssh_port, p->ssh_ok);
+        for (int t = 0; t < PKT_COUNT; t++) {
+            char why[128];
+            jesc(why, sizeof(why), p->cap[t].reason);
+            n += snprintf(buf + n, cap - n, "%s\"%s\":{\"s\":\"%s\",\"rep\":%d,\"why\":\"%s\"}",
+                          t ? "," : "", pkt_name(t), pkcs_name(p->cap[t].state),
+                          p->cap[t].reported, why);
+        }
+        n += snprintf(buf + n, cap - n, "}}");
         if (n >= cap) return -1;
     }
     /* router details (endpoints, states) for the inspector — the mode

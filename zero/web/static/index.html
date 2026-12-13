@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0011">
+<link rel="stylesheet" href="/style.css?v=0012">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -71,16 +71,52 @@
   </section>
 
   <section id="tab-machines" class="cadre tab-pane"><h2 class="cadre-titre">Machines</h2>
-    <h2>Target PCs</h2>
-    <p class="hint">Destinations and transports are wired in the graph (Routing tab). The states below are read-only.</p>
-    <div id="pcs-list"></div>
-
-    <h2>Add a PC</h2>
-    <div class="pc-foot">
-      <input id="pcs-new-id" placeholder="identifier">
-      <input id="pcs-new-name" placeholder="display name">
-      <button id="pcs-add" class="action">Add</button>
-      <span id="pcs-result" class="hint"></span>
+    <div class="mach-wrap">
+      <div class="mach-list">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <h3 style="margin:0">PCs</h3>
+          <button id="mach-add-btn" class="mini">+ Add via SSH</button>
+        </div>
+        <div id="mach-list"></div>
+        <div class="mach-sec" id="mach-add" style="display:none">
+          <h3>Add a PC — SSH access</h3>
+          <div class="svc-row"><span class="nm">Identifier</span><input id="add-id" placeholder="bureau"></div>
+          <div class="svc-row"><span class="nm">Name</span><input id="add-name" placeholder="Office PC"></div>
+          <div class="svc-row"><span class="nm">Address</span><input id="add-host" placeholder="192.168.2.10"></div>
+          <div class="svc-row"><span class="nm">SSH port</span><input id="add-port" value="22" style="width:60px">
+            <span class="nm" style="width:auto">User</span><input id="add-user" placeholder="wozt"></div>
+          <div class="svc-row">
+            <button id="add-scan" class="mini">1. Scan host key</button>
+            <span id="add-scan-out" class="hint"></span>
+          </div>
+          <div id="add-fp-box" style="display:none">
+            <div class="fp-box" id="add-fp"></div>
+            <div class="svc-row"><button id="add-trust" class="mini">2. Trust this fingerprint</button></div>
+          </div>
+          <div id="add-auth" style="display:none">
+            <div class="svc-row">
+              <button id="add-pubkey" class="mini">Show Zero's public key</button>
+            </div>
+            <div class="fp-box" id="add-pubkey-out" style="display:none"></div>
+            <div class="svc-row"><span class="nm">or password</span>
+              <input id="add-pass" type="password" placeholder="remote password">
+              <button id="add-keyinst" class="mini">3. Install key (password)</button>
+            </div>
+            <div class="svc-row">
+              <button id="add-probe" class="mini">4. Probe (discover services)</button>
+              <span class="hint">read-only</span>
+            </div>
+            <pre class="probe-out" id="add-probe-out" style="display:none"></pre>
+            <div class="svc-row">
+              <button id="add-save" class="mini">5. Save PC</button>
+              <span id="add-save-out" class="hint"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="mach-detail" id="mach-detail">
+        <div class="hint">Select a PC on the left, or add one via SSH.</div>
+      </div>
     </div>
 
     <h2>Bluetooth HID (Zero)</h2>
@@ -165,8 +201,8 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0011"></script>
-<script src="/patchbay.js?v=0011"></script>
+<script src="/app.js?v=0012"></script>
+<script src="/patchbay.js?v=0012"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

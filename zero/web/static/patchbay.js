@@ -137,10 +137,31 @@ function pbRender(){
   y=24;
   (d.pcs||[]).forEach(pc=>{
     const[x,ny]=pbNodePos('pc:'+pc.id,930,y);
+    /* one input port per transport actually usable on this pc.
+     * temporarily-unavailable transports stay visible, greyed — their
+     * cables survive. not-installed/unsupported transports appear
+     * only while a configured link still references them (suspended
+     * cable), never as a suggestion. */
+    const linkedTr=new Set((d.links||[]).filter(l=>l.pc===pc.id).map(l=>l.transport));
+    const caps=pc.caps||{};
+    const rows=[];
+    for(const tr of['usb-pico','udp-zero','usbip-virt','bt-zero','usbip-real']){
+      const c=caps[tr]||{s:'unknown',why:''};
+      const usable=['unconfigured','disconnected','available','active'].includes(c.s);
+      const show=usable||c.s==='error'||linkedTr.has(tr);
+      if(!show)continue;
+      const cls=usable?'':' cap-off';
+      const why=c.why?` title="${esc(c.why)}"`:'';
+      const pill=c.s==='active'?'<span class="pill pill-active">active</span>'
+        :c.s==='available'?'<span class="pill pill-available">available</span>'
+        :`<span class="pill pill-dim"${why}>${c.s}</span>`;
+      rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}</span>${pill}</div>`);
+    }
+    const meta=(pc.addr?' · '+esc(pc.addr):'')+(pc.os?' · '+esc(pc.os):'')+(pc.companion_online?' · ⬤':''  );
     mk('pc:'+pc.id,x,ny,205,'pb-pc',
-      `<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${pc.addr?' · '+esc(pc.addr):''}${pc.os?' · '+esc(pc.os):''}</div>`+
-      `<div class="pb-row"><span class="pb-port in" data-port="pcin:${pc.id}"></span><span class="pb-fn">input</span></div>`);
-    y=ny+92;
+      `<div class="pb-title">▣ ${esc(pc.name)}</div><div class="pb-sub">${esc(pc.id)}${meta}</div>`+
+      (rows.join('')||'<div class="pb-row"><span class="pb-fn pb-dim">no transport — probe from Machines</span></div>'));
+    y=ny+80+24*rows.length;
   });
   pbMeasurePorts();
 
@@ -180,7 +201,7 @@ function pbRender(){
     const e1=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls,l.id);
     segs.push({el:e1,from,to:'tin:'+l.transport});
     const e2=mkPath(PB_COLORS[l.transport]||'#888',st.cls+selCls,l.id);
-    segs.push({el:e2,from:'tout:'+l.transport,to:'pcin:'+l.pc});
+    segs.push({el:e2,from:'tout:'+l.transport,to:`pcin:${l.pc}@${l.transport}`});
     PB.cables.push({id:l.id,kind:'output',agg:l.src,transport:l.transport,pc:l.pc,
                     status:l.status,backup:l.backup,target:l.target,segs});
   });
@@ -317,10 +338,14 @@ const PB_ACCEPT={
   fn:['agin'],dev:['tin'],agin:['fn'],aggout:['tin'],tin:['aggout'],tout:['pcin'],pcin:['tout'],
 };
 const PB_IN2OUT={agin:'fn',tin:'aggout',pcin:'tout'}; /* in-kind -> expected out-kind */
-function pbHotPorts(kind,on){
+function pbHotPorts(kind,on,srcId){
   document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
     const k=pbPort(p).kind;
-    p.classList.toggle('hot',!!on&&(PB_ACCEPT[kind]||[]).includes(k));
+    let hot=!!on&&(PB_ACCEPT[kind]||[]).includes(k);
+    /* a transport output only reaches the pc port of the same transport */
+    if(hot&&kind==='tout'&&k==='pcin')
+      hot=p.dataset.port.endsWith('@'+srcId);
+    p.classList.toggle('hot',hot);
   });
 }
 /* port nearest to the drop point within a radius (graph coords) */
@@ -346,7 +371,7 @@ function pbPortDown(ev,p){
   svg.appendChild(el);
   PB.dragCable={src,fromKey:p.dataset.port,to:pbToGraph(ev),el};
   PB.tempCables.push({el,from:p.dataset.port,to:PB.dragCable.to});
-  pbHotPorts(src.kind,true);
+  pbHotPorts(src.kind,true,src.id);
   const move=e=>{
     PB.dragCable.to=pbToGraph(e);
     /* also tracks the nearest port to preview snapping */
@@ -362,7 +387,7 @@ function pbPortDown(ev,p){
     const dst=t&&t.classList.contains('pb-port')?pbPort(t):null;
     el.remove();
     PB.tempCables=PB.tempCables.filter(x=>x.el!==el);
-    pbHotPorts(src.kind,false);
+    pbHotPorts(src.kind,false,src.id);
     PB.dragCable=null;
     pbDrop(src,dst,g);
     pbRender();
@@ -388,17 +413,24 @@ async function pbDrop(src,dst,g){
     pbToast('Now wire the transport output to the PC. Esc to cancel.');
     pbRender();return;
   }
-  if(src.kind==='tout'&&dst.kind==='pcin'&&PB.pending&&PB.pending.transport===src.id){
+  if(src.kind==='tout'&&dst.kind==='pcin'){
+    /* dst.id = "<pc>@<transport>" — the port is per-transport */
+    const[dpc,dtr]=dst.id.split('@');
+    if(dtr!==src.id)return pbToast(`${TR_LABEL[src.id]||src.id} output only reaches a ${TR_LABEL[src.id]||src.id} port.`);
+    /* the port must be in a usable state — the daemon validates too */
+    const pc=(PB.data.pcs||[]).find(p=>p.id===dpc);
+    const cap=(pc?.caps||{})[dtr]||{s:'unknown'};
+    if(!['unconfigured','disconnected','available','active'].includes(cap.s))
+      return pbToast(`${TR_LABEL[dtr]||dtr} on ${pc?.name||dpc}: ${cap.why||cap.s} — probe/fix it in the Machines tab.`);
+    if(!(PB.pending&&PB.pending.transport===src.id))
+      return pbToast('First wire an aggregator output to this transport.');
     /* default target: the pc's declared addr or the global udp target */
-    const pc=(PB.data.pcs||[]).find(p=>p.id===dst.id);
     const target=src.id==='udp-zero'
       ?(pc?.addr?pc.addr+':7210':(PB.cfg?.udp_target||''))
       :'';
-    const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:PB.pending.agg,transport:src.id,pc:dst.id,target,backup:'0'}});
+    const r=await api('/api/aggregation-link',{json:{op:'output-add',agg:PB.pending.agg,transport:src.id,pc:dpc,target,backup:'0'}});
     PB.pending=null;pbReply(r,'route enabled');pbRefresh();return;
   }
-  if(src.kind==='tout'&&dst.kind==='pcin')
-    return pbToast('First wire an aggregator output to this transport.');
   if((src.kind==='fn'||src.kind==='dev')&&dst.kind==='tin')
     return pbToast(dst.id==='usbip-real'
       ?'USB/IP real export: backend not integrated yet.'
