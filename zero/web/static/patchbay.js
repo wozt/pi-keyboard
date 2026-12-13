@@ -104,8 +104,12 @@ function pbRender(){
   (d.aggregators||[]).forEach(a=>{
     const[x,ny]=pbNodePos('agg:'+a.id,330,y);
     /* un port d'entrée par entrée déclarée — chaque câble aboutit à SON
-     * point ; la ligne "＋ entrée" reçoit les nouvelles entrées */
-    const rows=(a.inputs||[]).map((inp,k)=>{
+     * point ; la ligne "＋ entrée" reçoit les nouvelles entrées.
+     * lignes triées par type (clavier d'abord) pour aligner les câbles
+     * sans croisement ; l'ancre reste l'index réel de l'entrée */
+    const rank=inp=>inp==='*'?9:{keyboard:0,mouse:1,consumer:2}[((pbFunction(inp)||{}).kind)]??3;
+    const ordered=(a.inputs||[]).map((inp,k)=>({inp,k})).sort((x,y)=>rank(x.inp)-rank(y.inp)||x.k-y.k);
+    const rows=ordered.map(({inp,k})=>{
       const lbl=inp==='*'?'tout (wildcard)':((pbFunction(inp)||{}).kind?PKFN_LABEL[pbFunction(inp).kind]:inp);
       const key=inp==='*'?'*':'i'+k;
       return`<div class="pb-row"><span class="pb-port in" data-port="agin:${a.id}@${key}"></span><span class="pb-fn">${esc(lbl)}</span></div>`;
