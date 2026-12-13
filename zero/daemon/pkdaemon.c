@@ -1086,6 +1086,21 @@ static void reload_combos(void) {
 }
 
 /* returns true when the event must NOT be forwarded */
+/* is this hid usage the trigger key of any defined shortcut? while
+ * Pause is held such keys are chord candidates — they must never leak
+ * to a machine, whether the full combo matches or not */
+static bool shortcut_bound_key(uint8_t hid) {
+    if (!hid) return false;
+    for (int i = 0; i < 12; i++)
+        if (c_pc[i].valid && combo_key_matches(c_pc[i].key, hid)) return true;
+    for (int i = 0; i < 9; i++)
+        if (c_tr[i].valid && combo_key_matches(c_tr[i].key, hid)) return true;
+    if (c_trauto.valid && combo_key_matches(c_trauto.key, hid)) return true;
+    if (c_cycle.valid && combo_key_matches(c_cycle.key, hid)) return true;
+    if (c_btpair.valid && combo_key_matches(c_btpair.key, hid)) return true;
+    return false;
+}
+
 static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t modbit) {
     bool pressed = value != 0;
 
@@ -1094,7 +1109,18 @@ static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t m
         if (!pressed) swallow_remove(hid, modbit);
         return true;
     }
-    if (!shortcut_enabled || !pressed || !hid) return false;
+    /* chord mode: while Pause is held, a key bound to a shortcut is a
+     * shortcut candidate — intercept at the highest level, it is never
+     * forwarded even if the full combo doesn't match. Activity on a
+     * bound key also proves the chord is still in progress: refresh
+     * the latch so a keyboard that emits neither Pause repeats nor a
+     * release keeps the shortcut window open. */
+    if (pause_held && hid && shortcut_bound_key(hid)) {
+        pause_last_event_us = now_us();
+        if (!shortcut_enabled || !pressed) return true;
+    } else {
+        if (!shortcut_enabled || !pressed || !hid) return false;
+    }
     /* auto-repeat (value 2) of a swallowed key: swallow too */
     /* combo detection only on fresh key presses */
     const char *action = NULL;
@@ -1112,7 +1138,16 @@ static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t m
     if (!action && c_trauto.valid && combo_matches(&c_trauto, hid)) action = "tr-auto";
     if (!action && c_cycle.valid && combo_matches(&c_cycle, hid)) action = "cycle-pc";
     else if (!action && c_btpair.valid && combo_matches(&c_btpair, hid)) action = "bt-pair";
-    if (!action) return false;
+    /* a bound key pressed while Pause is held is swallowed even when
+     * no combo fires (extra modifiers, unmapped slot…) — it must never
+     * reach the machine; its release is swallowed too */
+    if (!action) {
+        if (pause_held && hid && shortcut_bound_key(hid)) {
+            swallow_add(hid, 0);
+            return true;
+        }
+        return false;
+    }
 
     /* a fired pause combo proves Pause is still physically held, even on
      * keyboards that emit neither repeats nor release: refresh the timeout */
@@ -1271,6 +1306,8 @@ static void handle_key_event(int idx, uint16_t code, int32_t value) {
     /* Pause/Break is the special modifier key replacing Fn: totally
      * intercepted, never forwarded to any recipient */
     if (code == KEY_PAUSE) {
+        fprintf(stderr, "pkdaemon: pause event idx=%d value=%d held=%d\n",
+                idx, value, pause_held ? 1 : 0);
         pause_held = value != 0;
         pause_last_event_us = now_us();
         return;
