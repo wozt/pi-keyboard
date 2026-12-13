@@ -804,8 +804,10 @@ static void uv_solicit_sync(void) {
     char key[160];
     snprintf(key, sizeof(key), "%s|%s|%s",
              pi >= 0 ? router.pc[pi].id : "", seed, name);
-    if (!strcmp(key, uv_solicit_key)) return;
-    snprintf(uv_solicit_key, sizeof(uv_solicit_key), "%s", key);
+    bool changed = strcmp(key, uv_solicit_key) != 0;
+    if (changed) snprintf(uv_solicit_key, sizeof(uv_solicit_key), "%s", key);
+    /* re-assert every sync: an interrupted bind/udc loss must heal,
+     * uv_wanted is idempotent and only touches configfs on drift */
     uv_wanted(seed[0] != 0, name);
     uv_owner_pi = seed[0] ? pi : -1;
     if (seed[0] && arm_ep >= 0 &&

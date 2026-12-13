@@ -1,0 +1,13 @@
+[Unit]
+Description=usbipd host exports (usbip-real, :3240)
+After=network.target
+
+[Service]
+Type=simple
+ExecStartPre=/sbin/modprobe usbip-host
+ExecStart=/usr/sbin/usbipd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -106,39 +106,51 @@ static void pathg(char *b, size_t n, const char *tail) {
     snprintf(b, n, UV_GDIR "/" UV_GNAME "%s", tail ? tail : "");
 }
 
-/* open /dev/hidgN whose dev matches the function's "dev" file */
+/* open /dev/hidgN whose dev matches the function's "dev" file —
+ * devtmpfs can lag a few ms behind the UDC bind, poll briefly */
 static int hidg_open_fn(const char *fn_name) {
     char p[PATH_MAX], buf[32];
     pathg(p, sizeof(p), "/functions/");
     strncat(p, fn_name, sizeof(p) - strlen(p) - 1);
     strncat(p, "/dev", sizeof(p) - strlen(p) - 1);
-    FILE *f = fopen(p, "r");
-    if (!f) return -1;
-    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return -1; }
-    fclose(f);
     unsigned maj = 0, min = 0;
-    if (sscanf(buf, "%u:%u", &maj, &min) != 2) return -1;
-    DIR *d = opendir("/dev");
-    if (!d) return -1;
-    int fd = -1;
-    struct dirent *e;
-    while ((e = readdir(d)) && fd < 0) {
-        if (strncmp(e->d_name, "hidg", 4)) continue;
-        char dp[PATH_MAX];
-        snprintf(dp, sizeof(dp), "/dev/%s", e->d_name);
-        struct stat st;
-        if (stat(dp, &st) || !S_ISCHR(st.st_mode)) continue;
-        if (st.st_rdev != makedev(maj, min)) continue;
-        fd = open(dp, O_RDWR | O_NONBLOCK);
+    for (int try = 0; try < 50; try++) {
+        FILE *f = fopen(p, "r");
+        if (f && fgets(buf, sizeof(buf), f) &&
+            sscanf(buf, "%u:%u", &maj, &min) == 2) {
+            fclose(f);
+            break;
+        }
+        if (f) fclose(f);
+        usleep(20000);
     }
-    closedir(d);
-    return fd;
+    if (!maj) return -1;
+    for (int try = 0; try < 50; try++) {
+        int fd = -1;
+        DIR *d = opendir("/dev");
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) && fd < 0) {
+                if (strncmp(e->d_name, "hidg", 4)) continue;
+                char dp[PATH_MAX];
+                snprintf(dp, sizeof(dp), "/dev/%s", e->d_name);
+                struct stat st;
+                if (stat(dp, &st) || !S_ISCHR(st.st_mode)) continue;
+                if (st.st_rdev != makedev(maj, min)) continue;
+                fd = open(dp, O_RDWR | O_NONBLOCK);
+            }
+            closedir(d);
+        }
+        if (fd >= 0) return fd;
+        usleep(20000);
+    }
+    return -1;
 }
 
 static void uv_unbind(void) {
     char p[PATH_MAX];
     pathg(p, sizeof(p), "/UDC");
-    if (uv.bound) wtext(p, "");
+    if (uv.bound) { wtext(p, ""); fprintf(stderr, "pkuv: released\n"); }
     uv.bound = false;
     hidg_close_all();
 }
@@ -224,13 +236,21 @@ static bool uv_build(const char *prod_name) {
 static bool uv_bind(void) {
     char p[PATH_MAX];
     pathg(p, sizeof(p), "/UDC");
-    if (wtext(p, UV_UDC)) return false;
-    /* hidgN appear right after bind */
+    if (wtext(p, UV_UDC)) {
+        fprintf(stderr, "pkuv: UDC bind write failed: %s\n", strerror(errno));
+        return false;
+    }
     for (int k = 0; k < 3; k++) {
         uv.hidg[k] = hidg_open_fn(UV_FNS[k].cfg);
-        if (uv.hidg[k] < 0) { hidg_close_all(); wtext(p, ""); return false; }
+        if (uv.hidg[k] < 0) {
+            fprintf(stderr, "pkuv: %s — no hidg node, unbinding\n",
+                    UV_FNS[k].cfg);
+            hidg_close_all(); wtext(p, "");
+            return false;
+        }
     }
     uv.bound = true;
+    fprintf(stderr, "pkuv: armed on %s\n", UV_UDC);
     return true;
 }
 

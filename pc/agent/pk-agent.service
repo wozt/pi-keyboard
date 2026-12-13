@@ -1,7 +1,7 @@
 [Unit]
-Description=pi-keyboard bluetooth auto-pair agent
+Description=pi-keyboard host agent (bt auto-pair + usbip attach)
 After=bluetooth.service
-Requires=bluetooth.service
+Wants=bluetooth.service
 
 [Service]
 Type=simple
