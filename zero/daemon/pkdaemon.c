@@ -2066,22 +2066,46 @@ static void config_apply(const char *key, const char *val) {
                      (tr == PKT_USBIP_VIRT || tr == PKT_USBIP_REAL)
                          ? PKRT_USBIP : -1;
             if (pc && rt >= 0) {
-                /* udp needs its target registered to actually emit */
-                int e = (rt == PKRT_UDP_ZERO) ? router_attach_udp(pc, b + 1)
-                                            : pkrt_ep_add(pc, rt, b + 1);
+                int e;
+                if (rt == PKRT_UDP_ZERO)
+                    /* udp needs its target registered to actually emit */
+                    e = router_attach_udp(pc, b + 1);
+                else if (rt == PKRT_BT_ZERO) {
+                    /* one bt endpoint per pc — replace the target */
+                    e = -1;
+                    for (int i = 0; i < pc->ep_count; i++)
+                        if (pc->ep[i].type == PKRT_BT_ZERO) { e = i; break; }
+                    if (e >= 0)
+                        snprintf(pc->ep[e].target,
+                                 sizeof(pc->ep[e].target), "%s", b + 1);
+                    else
+                        e = pkrt_ep_add(pc, rt, b + 1);
+                } else
+                    e = pkrt_ep_add(pc, rt, b + 1);
                 if (e >= 0 && tr == PKT_USBIP_REAL)
                     pc->ep[e].usbip_real = 1;
             }
         }
     } else if (!strcmp(key, "pcbt")) {
-        /* pcbt=<id>|<target> — "any" target = first paired host */
+        /* pcbt=<id>|<target> — "any" target = first paired host;
+         * bt is a single host link: one endpoint per pc, a second
+         * declaration replaces the target */
         char buf[128];
         snprintf(buf, sizeof(buf), "%s", val);
         char *sep = strchr(buf, '|');
         if (sep) {
             *sep = 0;
             struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
-            if (pc) pkrt_ep_add(pc, PKRT_BT_ZERO, sep + 1);
+            if (pc) {
+                int e = -1;
+                for (int i = 0; i < pc->ep_count; i++)
+                    if (pc->ep[i].type == PKRT_BT_ZERO) { e = i; break; }
+                if (e >= 0)
+                    snprintf(pc->ep[e].target, sizeof(pc->ep[e].target),
+                             "%s", sep + 1);
+                else
+                    pkrt_ep_add(pc, PKRT_BT_ZERO, sep + 1);
+            }
         }
     } else if (!strcmp(key, "pcusb")) {
         /* exactly one physical cable — clear any stale claim first */
@@ -3560,6 +3584,14 @@ static void control_handle_command(int fd, char *line) {
                      ? PKRT_USBIP : -1;
         if (rt < 0) { control_reply(fd, "ERR transport must be udp-zero/bt-zero/usbip-*\n"); return; }
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
+        if (rt == PKRT_BT_ZERO) {
+            /* bt is a single host link: one endpoint per pc — the
+             * active connection follows the selected pc */
+            for (int e = 0; e < pc->ep_count; e++)
+                if (pc->ep[e].type == PKRT_BT_ZERO) {
+                    control_reply(fd, "ERR bt is unique per pc\n"); return;
+                }
+        }
         /* udp needs its target registered to actually emit */
         int e = (rt == PKRT_UDP_ZERO) ? router_attach_udp(pc, b + 1)
                                     : pkrt_ep_add(pc, rt, b + 1);

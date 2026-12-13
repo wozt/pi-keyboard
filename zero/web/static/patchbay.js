@@ -120,7 +120,12 @@ function pbRender(){
   };
   ((d.router&&d.router.pcs)||[]).forEach(rp=>
     (rp.eps||[]).forEach(e=>{if(e.tr&&e.tr!=='?')addInst(rp.id,e.tr,e.target,e)}));
-  (d.links||[]).forEach(l=>addInst(l.pc,l.transport,l.target));
+  (d.links||[]).forEach(l=>{
+    /* singleton transports: don't duplicate the endpoint's box when
+     * the link target differs ("any"/mac vs empty) */
+    if(SINGLE[l.transport]&&PB.instances.some(i=>i.pc===l.pc&&i.tr===l.transport))return;
+    addInst(l.pc,l.transport,l.target);
+  });
   /* boxes for not-yet-wired singletons: present whenever the pc
    * could own them, so the first link can be drawn */
   (d.pcs||[]).forEach(pc=>{
@@ -602,7 +607,12 @@ async function pbEpAdd(tr){
   }
   const p=pcs.find(x=>x.id===pc);
   let target='';
-  if(tr==='udp-zero'){
+  if(tr==='bt-zero'){
+    /* one host link per pc — "any" pairs with the first known host */
+    target=prompt(`Bluetooth host address for ${p?.name||pc} (empty = "any"):`,'any');
+    if(target===null)return;
+    if(!target.trim())target='any';
+  }else if(tr==='udp-zero'){
     target=prompt(`Target host:port for the new UDP instance on ${p?.name||pc}:`,p?.addr?p.addr+':7210':'');
     if(target===null)return;
     if(!target.trim())return pbToast('UDP needs a host:port target.');
@@ -874,5 +884,6 @@ function pbInit(){
   document.getElementById('pb-add-udp').onclick=()=>pbEpAdd('udp-zero');
   document.getElementById('pb-add-uvirt').onclick=()=>pbEpAdd('usbip-virt');
   document.getElementById('pb-add-ureal').onclick=()=>pbEpAdd('usbip-real');
+  document.getElementById('pb-add-bt').onclick=()=>pbEpAdd('bt-zero');
   pbRefresh();
 }
