@@ -31,11 +31,19 @@ function pbPathD(a,b){return`M ${a[0]} ${a[1]} C ${a[0]+65} ${a[1]}, ${b[0]-65} 
 function pbPortPos(key){const n=PB.portNode[key],o=PB.portOff[key];if(!n||!o)return null;const p=PB.pos[n];return p?[p[0]+o[0],p[1]+o[1]]:null}
 function pbMeasurePorts(){
   PB.portNode={};PB.portOff={};
+  /* mesure du centre réel rendu (inclut translateY, bordures, paddings) —
+   * ramené en coordonnées graphe puis en offset relatif au noeud pour
+   * que les câbles suivent le noeud pendant un drag sans re-mesure DOM */
+  pbVPT();/* la vue doit porter la transform courante avant la mesure */
+  const vr=document.getElementById('pb-view').getBoundingClientRect();
   document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
     const node=p.closest('.pb-node');if(!node)return;
-    PB.portNode[p.dataset.port]=node.dataset.nid;
-    /* offsetLeft/offsetTop = coordonnées layout (non zoomées) relatives au noeud */
-    PB.portOff[p.dataset.port]=[p.offsetLeft+p.offsetWidth/2,p.offsetTop+p.offsetHeight/2];
+    const nid=node.dataset.nid,np=PB.pos[nid];if(!np)return;
+    const r=p.getBoundingClientRect();
+    PB.portNode[p.dataset.port]=nid;
+    PB.portOff[p.dataset.port]=[
+      (r.left+r.width/2-vr.left)/PB.zoom-np[0],
+      (r.top+r.height/2-vr.top)/PB.zoom-np[1]];
   });
 }
 function pbScheduleCables(){if(!PB.raf)PB.raf=requestAnimationFrame(()=>{PB.raf=0;pbUpdateCables()})}
