@@ -687,6 +687,22 @@ async function pbPcDel(id){
   const r=await api('/api/pc-cmd',{json:{cmd:`PCDEL ${id}`}});
   pbReply(r,'PC deleted');PB.selNode=null;pbRefresh();
 }
+/* context-menu actions — same overrides as the Pause shortcuts:
+ * "control now" selects the pc (Pause+Fn), "choose now" forces a
+ * transport on that pc (Pause+1..9), selecting the pc first when it
+ * isn't the active one */
+async function pbCtlNow(pc){
+  const r=await api('/api/pc-cmd',{json:{cmd:'PCSELECT '+pc}});
+  pbReply(r,'controlling '+pc);pbRefresh();
+}
+async function pbChooseNow(pc,tr){
+  if(pc!==((PB.data&&PB.data.router)||{}).active_pc){
+    const r=await api('/api/pc-cmd',{json:{cmd:'PCSELECT '+pc}});
+    if(!r?.reply?.trim().startsWith('OK')){pbReply(r);return}
+  }
+  const r2=await api('/api/pc-cmd',{json:{cmd:'PCTR '+tr}});
+  pbReply(r2,'protocol → '+tr);pbRefresh();
+}
 
 /* ---------- right-click context menu ---------- */
 
@@ -714,6 +730,7 @@ function pbNodeMenu(ev,nid){
     const[pc,tr,target]=id.split('@');
     const inst=(PB.instances||[]).find(i=>i.pc===pc&&i.tr===tr&&i.target===(target||''));
     const nLinked=PB.cables.filter(c=>c.kind==='output'&&c.pc===pc&&c.transport===tr&&(c.target||'')===(target||'')).length;
+    items.push({label:'Choose now',fn:()=>pbChooseNow(pc,tr)});
     if(inst?.ep)
       items.push({label:'Delete instance'+(nLinked?` (+${nLinked} link${nLinked>1?'s':''})`:''),danger:true,fn:()=>pbEpDel(id)});
     else if(nLinked)
@@ -725,7 +742,8 @@ function pbNodeMenu(ev,nid){
     items.push({label:'Rename aggregator',fn:()=>pbAggRename(id)},
                {label:'Delete aggregator',danger:true,fn:()=>pbAggDel(id)});
   else if(kind==='pc')
-    items.push({label:'Rename PC',fn:()=>pbPcRename(id)},
+    items.push({label:'Control now',fn:()=>pbCtlNow(id)},
+               {label:'Rename PC',fn:()=>pbPcRename(id)},
                {label:'Delete PC',danger:true,fn:()=>pbPcDel(id)});
   if(items.length)pbMenu(items,ev.clientX,ev.clientY);
 }
