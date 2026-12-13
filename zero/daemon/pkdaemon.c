@@ -3218,8 +3218,11 @@ static void control_handle_command(int fd, char *line) {
     } else if (!strncmp(line, "PCSTATE", 7)) {
         /* PCSTATE — tiny selection snapshot for fast ui polling:
          * {"active_pc","pc_switching","tr_switching","tr_pending",
-         *  "cur_tr"} — tr_pending is the requested transport while
-         * tr_switching, the resolved emitting transport afterwards */
+         *  "cur_tr","tr_override"} — tr_pending is the requested
+         * transport while tr_switching, tr_override the manual pick
+         * held on this pc (Pause+1..9, "" = auto), cur_tr what
+         * actually emits. the override is what the ui flashes: it
+         * stays visible the whole time a link takes to come up */
         char out[320], esc[PKRT_ID_LEN * 2];
         const char *ap = router.active_pc;
         int n = 0;
@@ -3230,13 +3233,15 @@ static void control_handle_command(int fd, char *line) {
         for (int i = 0; i < router.pc_count; i++)
             if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
         int cur = pi >= 0 ? pc_cur_transport(pi) : -1;
+        int ovr = pi >= 0 ? eng_manual_tr[pi] : -1;
         snprintf(out, sizeof(out),
                  "{\"active_pc\":\"%s\",\"pc_switching\":%d,"
                  "\"tr_switching\":%d,\"tr_pending\":\"%s\","
-                 "\"cur_tr\":\"%s\"}\n",
+                 "\"tr_override\":\"%s\",\"cur_tr\":\"%s\"}\n",
                  esc, router.pc_switching ? 1 : 0,
                  router.tr_switching ? 1 : 0,
                  router.tr_pending >= 0 ? pkt_name(router.tr_pending) : "",
+                 ovr >= 0 ? pkt_name(ovr) : "",
                  cur >= 0 ? pkt_name(cur) : "");
         control_reply(fd, out);
     } else if (!strncmp(line, "PCLIST", 6)) {

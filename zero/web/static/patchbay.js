@@ -940,8 +940,11 @@ function pbInit(){
       if(!st.active_pc)return;
       const sel=st.active_pc;
       /* transport to flash: the requested one while tr_switching,
-       * the resolved emitting one otherwise (auto settles on it) */
-      const tr=st.tr_switching?(st.tr_pending||''):(st.cur_tr||'');
+       * the manual override while it holds (a bt link can take
+       * seconds to emit — the request must stay visible), the
+       * resolved emitting one in auto */
+      const tr=st.tr_switching?(st.tr_pending||'')
+        :(st.tr_override||st.cur_tr||'');
       const trKey=sel+'|'+tr;
       if(lastSel===null){lastSel=sel;lastTr=trKey;return;}
       const sw=!!st.pc_switching||!!st.tr_switching;
