@@ -754,6 +754,7 @@ static void route_api(request_t *r) {
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
             "RELEASEALL", "RESYNC", "PCMETA ", "PCSECRET ", "PCSSHOK ",
+            "PCCAP ",
             NULL
         };
         char cmd[200] = {0};
@@ -853,10 +854,36 @@ static void route_api(request_t *r) {
         if (!strcmp(op, "probe") && strstr(out, "os_id=") && pcid[0]) {
             char oscopy[96] = {0}, *o = strstr(out, "os_id=");
             sscanf(o + 6, "%95[^\n]", oscopy);
-            char cmd[320], rep[512];
+            char cmd[1200], rep[512];
             snprintf(cmd, sizeof(cmd), "PCMETA %s|%s|%s|%s|%s", pcid, host, oscopy, user, port);
             daemon_cmd(cmd, rep, sizeof(rep));
             snprintf(cmd, sizeof(cmd), "PCSSHOK %s 1", pcid);
+            daemon_cmd(cmd, rep, sizeof(rep));
+            /* publish discovered facts as capabilities — the probe
+             * output is trusted (ssh, strict host key) so it feeds the
+             * same parser as PKCAP1 companion reports */
+            char fields[900] = {0}, *fp = fields, tmp[96];
+            const char *k;
+            if ((k = strstr(out, "arch=")) && sscanf(k + 5, "%95[^\n]", tmp) == 1)
+                fp += sprintf(fp, "arch=%.15s;", tmp);
+            if ((k = strstr(out, "machine_id=")) && sscanf(k + 11, "%95[^\n]", tmp) == 1)
+                fp += sprintf(fp, "mid=%.39s;", tmp);
+            if ((k = strstr(out, "pico=")))
+                fp += sprintf(fp, "pico=%c;", k[5] == 'y' ? '1' : '0');
+            int u_i = strstr(out, "pkrecv_bin=/") != NULL;
+            int u_c = strstr(out, "pkrecv_unit=enabled") != NULL ||
+                      strstr(out, "pkrecv_unit=disabled") != NULL;
+            int u_a = strstr(out, "pkrecv_active=active") != NULL;
+            fp += sprintf(fp, "udp=%d,%d,%d;", u_i, u_c, u_a);
+            int v_i = strstr(out, "usbip_bin=/") != NULL;
+            int v_c = strstr(out, "vhci_hcd=yes") != NULL;
+            fp += sprintf(fp, "usbipv=%d,%d,0;usbipr=%d,0,0;", v_i, v_c, v_i);
+            int b_i = strstr(out, "bt_adapter=hci") != NULL;
+            int b_c = strstr(out, "bt_powered=yes") != NULL;
+            fp += sprintf(fp, "bt=%d,%d,0;", b_i, b_c);
+            if ((k = strstr(out, "companion=/")))
+                fp += sprintf(fp, "comp=installed;");
+            snprintf(cmd, sizeof(cmd), "PCCAP %s|%s", pcid, fields);
             daemon_cmd(cmd, rep, sizeof(rep));
         }
         if ((*comp && (!strcmp(op, "install") || !strcmp(op, "svc") ||

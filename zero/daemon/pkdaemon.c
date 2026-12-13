@@ -2341,6 +2341,26 @@ static void caps_parse_flags(struct pc_capinfo *c, int t, const char *v) {
     if (c->rep_configured[t]) c->rep_installed[t] = 1;
 }
 
+static void caps_parse_fields(struct pc_capinfo *c, char *fields) {
+    char *save;
+    for (char *kv = strtok_r(fields, ";", &save); kv;
+         kv = strtok_r(NULL, ";", &save)) {
+        char *eq = strchr(kv, '=');
+        if (!eq) continue;
+        *eq = 0;
+        const char *v = eq + 1;
+        if (!strcmp(kv, "comp")) snprintf(c->companion_ver, sizeof(c->companion_ver), "%.15s", v);
+        else if (!strcmp(kv, "mid")) snprintf(c->machine_id, sizeof(c->machine_id), "%.39s", v);
+        else if (!strcmp(kv, "os")) snprintf(c->os_ver, sizeof(c->os_ver), "%.47s", v);
+        else if (!strcmp(kv, "arch")) snprintf(c->arch, sizeof(c->arch), "%.15s", v);
+        else if (!strcmp(kv, "pico")) c->rep_pico = v[0] == '1';
+        else if (!strcmp(kv, "udp")) caps_parse_flags(c, PKT_UDP_ZERO, v);
+        else if (!strcmp(kv, "usbipv")) caps_parse_flags(c, PKT_USBIP_VIRT, v);
+        else if (!strcmp(kv, "usbipr")) caps_parse_flags(c, PKT_USBIP_REAL, v);
+        else if (!strcmp(kv, "bt")) caps_parse_flags(c, PKT_BT_ZERO, v);
+    }
+}
+
 static void caps_pump(void) {
     for (;;) {
         char buf[768];
@@ -2368,22 +2388,7 @@ static void caps_pump(void) {
         }
         c->has_report = 1;
         c->report_ms = now_us() / 1000;
-        for (char *kv = strtok_r(fields, ";", &save); kv;
-             kv = strtok_r(NULL, ";", &save)) {
-            char *eq = strchr(kv, '=');
-            if (!eq) continue;
-            *eq = 0;
-            const char *v = eq + 1;
-            if (!strcmp(kv, "comp")) snprintf(c->companion_ver, sizeof(c->companion_ver), "%.15s", v);
-            else if (!strcmp(kv, "mid")) snprintf(c->machine_id, sizeof(c->machine_id), "%.39s", v);
-            else if (!strcmp(kv, "os")) snprintf(c->os_ver, sizeof(c->os_ver), "%.47s", v);
-            else if (!strcmp(kv, "arch")) snprintf(c->arch, sizeof(c->arch), "%.15s", v);
-            else if (!strcmp(kv, "pico")) c->rep_pico = v[0] == '1';
-            else if (!strcmp(kv, "udp")) caps_parse_flags(c, PKT_UDP_ZERO, v);
-            else if (!strcmp(kv, "usbipv")) caps_parse_flags(c, PKT_USBIP_VIRT, v);
-            else if (!strcmp(kv, "usbipr")) caps_parse_flags(c, PKT_USBIP_REAL, v);
-            else if (!strcmp(kv, "bt")) caps_parse_flags(c, PKT_BT_ZERO, v);
-        }
+        caps_parse_fields(c, fields);
     }
 }
 
@@ -3183,11 +3188,34 @@ static void control_handle_command(int fd, char *line) {
         char out[80];
         snprintf(out, sizeof(out), "%s\n", s ? s : "ERR no secret");
         control_reply(fd, out);
-    } else if (!strncmp(line, "PCSSHOK ", 8)) {
-        /* ssh key access verified by the provisioning flow */
-        struct pc_capinfo *c = caps_slot(line + 8);
+    } else if (!strncmp(line, "PCCAP ", 6)) {
+        /* PCCAP <id>|<k=v;k=v;…> — capability facts discovered by the
+         * provisioning flow (ssh probe), same field parser as PKCAP1;
+         * the control socket is already the trusted channel, so no
+         * secret is needed here */
+        char buf[768];
+        snprintf(buf, sizeof(buf), "%s", line + 6);
+        char *sep = strchr(buf, '|');
+        if (!sep) { control_reply(fd, "ERR syntax\n"); return; }
+        *sep++ = 0;
+        struct pc_capinfo *c = caps_slot(buf);
         if (!c) { control_reply(fd, "ERR unknown pc\n"); return; }
-        c->ssh_ok = 1;
+        c->has_report = 1;
+        c->report_ms = now_us() / 1000;
+        caps_parse_fields(c, sep);
+        engine_recompile();
+        control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCSSHOK ", 8)) {
+        /* PCSSHOK <id> <0|1> — ssh key access verified (or cleared)
+         * by the provisioning flow */
+        char buf[PKM_ID_LEN + 8];
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *sp = strrchr(buf, ' ');
+        if (!sp) { control_reply(fd, "ERR syntax\n"); return; }
+        *sp = 0;
+        struct pc_capinfo *c = caps_slot(buf);
+        if (!c) { control_reply(fd, "ERR unknown pc\n"); return; }
+        c->ssh_ok = sp[1] == '1';
         engine_recompile();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCRENAME ", 9)) {

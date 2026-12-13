@@ -216,6 +216,23 @@ uninstall)
                  sudo -n rm -f /usr/local/bin/pkrecv /etc/systemd/system/pkrecv.service; \
                  sudo -n systemctl daemon-reload; echo uninstalled=pkrecv"
             ;;
+        usbip)
+            ssh -o ConnectTimeout=8 -o BatchMode=yes \
+                -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes \
+                -i "$KEY" -p "$port" "$target" \
+                "sudo -n modprobe -r vhci-hcd 2>/dev/null; \
+                 sudo -n apt-get remove -y usbip 2>&1 | tail -2; \
+                 echo uninstalled=usbip"
+            ;;
+        companion)
+            ssh -o ConnectTimeout=8 -o BatchMode=yes \
+                -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes \
+                -i "$KEY" -p "$port" "$target" \
+                "systemctl --user disable --now pi-keyboard-companion 2>/dev/null; \
+                 rm -f ~/.local/bin/pi-keyboard-companion \
+                    ~/.config/systemd/user/pi-keyboard-companion.service 2>/dev/null; \
+                 echo uninstalled=companion"
+            ;;
         *) echo "error=unknown-component"; exit 2 ;;
     esac
     ;;

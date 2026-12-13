@@ -367,7 +367,8 @@ function statePill(state) {
 /* ---- Machines manager ---- */
 
 const CAP_LABEL = {
-  'usb-pico':'USB Pico', 'udp-zero':'UDP', 'usbip':'USB/IP',
+  'usb-pico':'USB Pico', 'udp-zero':'UDP (pkrecv)',
+  'usbip-virt':'USB/IP virtual', 'usbip-real':'USB/IP real',
   'bt-zero':'Bluetooth', 'companion':'Companion', 'ssh':'SSH',
 };
 const CAP_PILL = {
@@ -444,10 +445,25 @@ function renderMachDetail() {
   if (!det) return;
   if (!pc) { det.innerHTML = '<div class="hint">Select a PC on the left, or add one via SSH.</div>'; return; }
   const caps = pcCaps(pc);
-  const svcRows = ['udp-zero','usbip','bt-zero','usb-pico','companion'].map(t => {
-    const c = caps[t] || { s: 'unknown' };
-    return `<div class="svc-row"><span class="nm">${CAP_LABEL[t]||t}</span>${capPill(c)}` +
-      `<span class="why">${c.why || ''}</span><span class="acts"></span></div>`;
+  /* per-service actions — only supported ops are offered */
+  const SVC_DEFS = [
+    { t: 'udp-zero',   comp: 'pkrecv', unit: 'pkrecv',
+      acts: ['install','uninstall','start','stop','restart'] },
+    { t: 'usbip-virt', comp: 'usbip',  unit: null, acts: ['install','uninstall'] },
+    { t: 'usbip-real', comp: 'usbip',  unit: null, acts: [] },
+    { t: 'bt-zero',    comp: null,     unit: null, acts: [] },
+    { t: 'usb-pico',   comp: null,     unit: null, acts: [] },
+    { t: 'companion',  comp: 'companion', unit: null, acts: ['uninstall'] },
+  ];
+  const svcRows = SVC_DEFS.map(d => {
+    const c = caps[d.t] || { s: 'unknown' };
+    const btns = d.acts.map(a => {
+      if (a === 'install' || a === 'uninstall')
+        return `<button class="mini ${a==='uninstall'?'danger':''}" data-comp="${d.comp}" data-op="${a}">${a}</button>`;
+      return `<button class="mini" data-unit="${d.unit}" data-act="${a}">${a}</button>`;
+    }).join('');
+    return `<div class="svc-row"><span class="nm">${CAP_LABEL[d.t]||d.t}</span>${capPill(c)}` +
+      `<span class="why">${c.why || ''}</span><span class="acts">${btns}</span></div>`;
   }).join('');
   const sshc = caps.ssh || { s: 'unknown' };
   det.innerHTML =
@@ -468,10 +484,6 @@ function renderMachDetail() {
     `</div>` +
     `<div class="mach-sec"><h3>Services</h3>${svcRows}</div>` +
     `<div class="mach-sec"><h3>Actions</h3><div class="mach-actions">` +
-      `<button class="mini" id="det-inst-recv">Install pkrecv (UDP)</button>` +
-      `<button class="mini" id="det-inst-usbip">Install usbip</button>` +
-      `<button class="mini" id="det-svc-restart">Restart pkrecv</button>` +
-      `<button class="mini" id="det-svc-stop">Stop pkrecv</button>` +
       `<button class="mini danger" id="det-del">Remove from Zero</button>` +
       `<button class="mini danger" id="det-del-full">Remove + uninstall pkrecv</button>` +
     `</div><div id="det-act-out" class="hint" style="margin-top:6px"></div></div>`;
@@ -506,14 +518,14 @@ function renderMachDetail() {
     if (r.out) { log.style.display = 'block'; log.textContent = r.out; }
     refreshPcs();
   });
-  det.querySelector('#det-inst-recv').addEventListener('click',
-    remote('install', { comp: 'pkrecv' }));
-  det.querySelector('#det-inst-usbip').addEventListener('click',
-    remote('install', { comp: 'usbip' }));
-  det.querySelector('#det-svc-restart').addEventListener('click',
-    remote('svc', { unit: 'pkrecv', act: 'restart' }));
-  det.querySelector('#det-svc-stop').addEventListener('click',
-    remote('svc', { unit: 'pkrecv', act: 'stop' }));
+  /* per-service buttons */
+  det.querySelectorAll('[data-comp]').forEach(b => b.addEventListener('click', () => {
+    const comp = b.dataset.comp, op = b.dataset.op;
+    if (op === 'uninstall' && !confirm(`Uninstall ${comp} on ${pc.id}?`)) return;
+    remote(op, { comp })();
+  }));
+  det.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click',
+    remote('svc', { unit: b.dataset.unit, act: b.dataset.act })));
   det.querySelector('#det-del').addEventListener('click', async () => {
     if (!confirm(`Remove ${pc.id} from the Zero? Routes and cables are deleted. Software on the PC is left untouched.`)) return;
     await pcCmd('PCDEL ' + pc.id); MACH.sel = null; refreshPcs();
