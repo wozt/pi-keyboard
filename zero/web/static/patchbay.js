@@ -159,6 +159,12 @@ function pbRender(){
     return i?i.split('@').join('|'):null};
   const liveInst=new Set(selLinks.filter(l=>l.status==='active'||l.status==='fallback')
     .map(instKey).filter(Boolean));
+  /* usbip-real is a parallel path: pink on the selected pc, yellow
+   * live elsewhere — it never follows the hid transport switch */
+  const realLive=new Set((d.links||[]).filter(l=>l.transport==='usbip-real'&&
+    (l.status==='active'||l.status==='fallback')));
+  const realInstSel=new Set([...realLive].filter(l=>l.pc===selPc).map(instKey).filter(Boolean));
+  const realInstFar=new Set([...realLive].filter(l=>l.pc!==selPc).map(instKey).filter(Boolean));
   /* solicited bt link waiting for its host — orange while connecting */
   const connInst=new Set(selLinks.filter(l=>l.status==='connecting')
     .map(instKey).filter(Boolean));
@@ -228,7 +234,8 @@ function pbRender(){
       const k=t.pc+'|'+t.tr+'|'+t.target;
       const trCls=(t.pc===selPc&&t.tr===trPend)?' hl-pending'
         :connInst.has(k)?' hl-conn'
-        :liveInst.has(k)?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
+        :realInstSel.has(k)?' hl-real'
+        :(liveInst.has(k)||realInstFar.has(k))?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
       const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
         `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}</div>`+
@@ -311,6 +318,8 @@ function pbRender(){
     const hl=l.status==='unavailable'?' hl-off'
       :trPend&&l.pc===selPc&&l.transport===trPend?' hl-pending'
       :l.status==='connecting'?' hl-conn'
+      :l.transport==='usbip-real'&&(l.status==='active'||l.status==='fallback')
+        ?(l.pc===selPc?' hl-real':' hl-live')
       :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'
       :l.pc===selPc?selCls:'';
     const from=PB.portNode['aggout:'+l.src]?'aggout:'+l.src:(PB.portNode['fn:'+l.src]?'fn:'+l.src:'dev:'+l.src);
@@ -328,7 +337,8 @@ function pbRender(){
   /* temporary cable: being dragged or first half of a pending link */
   if(PB.pending){
     const el=mkPath(PB_COLORS[PB.pending.transport]||'#888','pending','');
-    PB.tempCables.push({el,from:'aggout:'+PB.pending.agg,to:'tin:'+PB.pending.transport});
+    const from=PB.pending.dev?'dev:'+PB.pending.dev:'aggout:'+PB.pending.agg;
+    PB.tempCables.push({el,from,to:'tin:'+PB.pending.transport});
   }
   if(PB.dragCable&&PB.dragCable.el&&!PB.dragCable.el.parentNode){
     /* the drag survives a refresh: reattach the provisional cable */
@@ -339,7 +349,7 @@ function pbRender(){
    * transport's in/out ports yellow (win over green) */
   document.querySelectorAll('#pb-node-layer .pb-port').forEach(p=>{
     const k=p.dataset.port||'';
-    p.classList.remove('hl-sel','hl-live','hl-pending','hl-conn');
+    p.classList.remove('hl-sel','hl-live','hl-real','hl-pending','hl-conn');
     if(k.startsWith('pcin:')&&k.slice(5).split('@')[0]===selPc)p.classList.add(selCls.trim());
     /* tin:/tout: base ids are "<tr>", instance ids "<pc>@<tr>@<target>" */
     const tid=k.slice(5),inst=tid.includes('@');
@@ -355,8 +365,14 @@ function pbRender(){
     const selKey=inst?tid.split('@').join('|'):tid;
     const liveKey=selKey,selSet=inst?selInst:selTr,liveSet=inst?liveInst:liveTr;
     if(k.startsWith('tout:')&&selSet.has(selKey))p.classList.add(selCls.trim());
-    if((k.startsWith('tout:')||k.startsWith('tin:'))&&liveSet.has(liveKey))p.classList.add('hl-live');
-    if(k.startsWith('pcin:')&&liveTr.has(tid.split('@')[1]||'')&&tid.split('@')[0]===selPc)
+    if((k.startsWith('tout:')||k.startsWith('tin:'))){
+      if(realInstSel.has(liveKey))p.classList.add('hl-real');
+      else if(liveSet.has(liveKey)||realInstFar.has(liveKey))p.classList.add('hl-live');
+    }
+    if(k.startsWith('pcin:')&&tid.split('@')[1]==='usbip-real'&&
+       [...realLive].some(l=>l.pc===tid.split('@')[0])){
+      p.classList.add(tid.split('@')[0]===selPc?'hl-real':'hl-live');
+    }else if(k.startsWith('pcin:')&&liveTr.has(tid.split('@')[1]||'')&&tid.split('@')[0]===selPc)
       p.classList.add('hl-live');
   });
   pbVPT();pbUpdateCables();
@@ -421,7 +437,9 @@ async function pbDeleteSelected(){
     const c=pbCableById(cid);if(!c)continue;
     const r=c.kind==='input'
       ?await api('/api/aggregation-link',{json:{op:'input-del',agg:c.agg,fn:c.fnKey}})
-      :await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}});
+      :c.transport==='usbip-real'
+        ?await api('/api/link',{json:{op:'del',src:c.agg,transport:c.transport,pc:c.pc}})
+        :await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}});
     ((r?.reply||'').startsWith('OK')?ok++:fail++);
   }
   PB.selCables.clear();
@@ -593,7 +611,13 @@ async function pbDrop(src,dst,g){
     if(!['unconfigured','disconnected','available','active'].includes(cap.s))
       return pbToast(`${TR_LABEL[dtr]||dtr} on ${pc?.name||dpc}: ${cap.why||cap.s} — probe/fix it in the Machines tab.`);
     if(!(PB.pending&&PB.pending.transport===src.id))
-      return pbToast('First wire an aggregator output to this transport.');
+      return pbToast(src.id==='usbip-real'
+        ?'First wire a physical device to this transport.'
+        :'First wire an aggregator output to this transport.');
+    if(PB.pending.dev){
+      const r=await api('/api/link',{json:{op:'add',src:PB.pending.dev,transport:'usbip-real',pc:dpc,target:'',backup:0}});
+      PB.pending=null;pbReply(r,'export wired');pbRefresh();return;
+    }
     /* default target: the pc's declared addr or the global udp target */
     const target=src.id==='udp-zero'
       ?(pc?.addr?pc.addr+':7210':(PB.cfg?.udp_target||''))
@@ -603,9 +627,18 @@ async function pbDrop(src,dst,g){
   }
   if((src.kind==='fn'||src.kind==='dev')&&dst.kind==='tin'){
     const dtr=dst.id.includes('@')?dst.id.split('@')[1]:dst.id;
-    return pbToast(dtr==='usbip-real'
-      ?'USB/IP real export: backend not integrated yet.'
-      :'A function goes through an aggregator first (input port on the left), then the aggregator wires to the transport.');
+    if(dtr!=='usbip-real'||src.kind==='fn')
+      return pbToast('A function goes through an aggregator first (input port on the left), then the aggregator wires to the transport.');
+    /* physical device → usbip-real: base box = two gestures
+     * (device → box → pc port); an instance box knows its pc */
+    if(!dst.id.includes('@')){
+      PB.pending={dev:src.id,transport:'usbip-real'};
+      pbToast('Now wire the transport output to the PC. Esc to cancel.');
+      pbRender();return;
+    }
+    const dpc=dst.id.split('@')[0];
+    const r=await api('/api/link',{json:{op:'add',src:src.id,transport:'usbip-real',pc:dpc,target:'',backup:0}});
+    pbReply(r,'export wired');pbRefresh();return;
   }
   if(src.kind==='aggout'&&dst.kind==='pcin')
     return pbToast('An aggregator links to a transport box; the box reaches the PC.');
@@ -660,7 +693,9 @@ async function pbEpDel(iid){
     if(!linked.length)return pbToast('Nothing to remove — the box is only a wiring hint.');
     if(!confirm(`Remove the ${linked.length} link${linked.length>1?'s':''} wired to this box?`))return;
     for(const c of linked)
-      await api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}});
+      await (c.transport==='usbip-real'
+        ?api('/api/link',{json:{op:'del',src:c.agg,transport:c.transport,pc:c.pc}})
+        :api('/api/aggregation-link',{json:{op:'output-del',agg:c.agg,transport:c.transport,pc:c.pc,target:c.target||''}}));
     pbToast('links removed');pbRefresh();return;
   }
   if(!confirm(`Remove ${TR_LABEL[tr]||tr}${target?' → '+target:''} on ${pc}?`+

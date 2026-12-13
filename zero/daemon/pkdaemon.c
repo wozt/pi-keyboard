@@ -621,7 +621,14 @@ static uint64_t route_now_ms(void) {
 #define BT_MSG_DOWN 31              /* daemon → pkbt: power off */
 static char bt_solicit_key[192];
 static bool bt_solicited;
+static bool uvr_master = true;   /* usbip-real master switch (Pause+5) */
 static void bt_solicit_sync(void);
+static void uvr_toggle(const char *reason) {
+    uvr_master = !uvr_master;
+    fprintf(stderr, "pkdaemon: usbip-real export %s (%s)\n",
+            uvr_master ? "ON" : "OFF", reason);
+    engine_recompile();
+}
 
 static void bt_client_connect(void) {
     if (bt_fd >= 0) return;
@@ -1230,8 +1237,11 @@ static void fire_combo_action(const char *action) {
         if (n >= 1 && n <= 12) select_pc(n - 1, "shortcut");
     }
     else if (action[0] == 't' && action[1] == 'r' && action[2] >= '0' && action[2] <= '9'
-        && !action[3])
-        select_transport(action[2] - '1', "shortcut");
+        && !action[3]) {
+        int n = action[2] - '1';
+        if (n == PKT_USBIP_REAL) uvr_toggle("shortcut");
+        else select_transport(n, "shortcut");
+    }
     else if (!strcmp(action, "tr-auto"))
         select_transport(-1, "shortcut");
     else if (!strcmp(action, "cycle-pc")) {
@@ -2126,6 +2136,25 @@ static int graph_cfg_add_output(const char *agg, const char *tr, const char *pc,
     return 0;
 }
 
+/* whole-device output (usbip-real) — dev_id keyed, raw passthrough */
+static int graph_cfg_add_devout(const char *dev, const char *tr, const char *pc,
+                                const char *target, int backup) {
+    if (!dev[0] || !tr[0] || !pc[0]) return -1;
+    for (int i = 0; i < graph_cfg.devout_count; i++)
+        if (!strcmp(graph_cfg.devout[i].dev_id, dev) &&
+            !strcmp(graph_cfg.devout[i].transport, tr) &&
+            !strcmp(graph_cfg.devout[i].pc_id, pc) &&
+            !strcmp(graph_cfg.devout[i].target, target ? target : "")) return 0;
+    if (graph_cfg.devout_count >= PKM_MAX_LINKS) return -1;
+    struct pkg_dev_output_def *d = &graph_cfg.devout[graph_cfg.devout_count++];
+    snprintf(d->dev_id, sizeof(d->dev_id), "%s", dev);
+    snprintf(d->transport, sizeof(d->transport), "%s", tr);
+    snprintf(d->pc_id, sizeof(d->pc_id), "%s", pc);
+    snprintf(d->target, sizeof(d->target), "%s", target ? target : "");
+    d->backup = backup ? 1 : 0;
+    return 0;
+}
+
 static void config_apply(const char *key, const char *val) {
     if (!strcmp(key, "graph_schema")) {
         /* the file already uses the graph format: no legacy
@@ -2152,6 +2181,17 @@ static void config_apply(const char *key, const char *val) {
             if (p) *p++ = 0;
         }
         if (nf == 5) graph_cfg_add_output(f[0], f[1], f[2], f[3], atoi(f[4]));
+    } else if (!strcmp(key, "devout")) {
+        char buf[PKM_ID_LEN * 2 + PKM_ADDR_LEN + 40];
+        char *f[5] = {0}; int nf = 0;
+        snprintf(buf, sizeof(buf), "%s", val);
+        char *p = buf;
+        while (p && nf < 5) {
+            f[nf++] = p;
+            p = strchr(p, '|');
+            if (p) *p++ = 0;
+        }
+        if (nf == 5) graph_cfg_add_devout(f[0], f[1], f[2], f[3], atoi(f[4]));
     } else if (!strcmp(key, "pcmeta")) {
         /* pcmeta=<id>|<addr>|<os>[|<ssh_user>[|<ssh_port>[|<secret>]]] */
         char buf[PKM_ID_LEN + PKM_ADDR_LEN + 96];
@@ -2359,6 +2399,10 @@ static void config_save(void) {
         fprintf(f, "aggout=%s|%s|%s|%s|%d\n", graph_cfg.output[i].agg_id,
                 graph_cfg.output[i].transport, graph_cfg.output[i].pc_id,
                 graph_cfg.output[i].target, graph_cfg.output[i].backup);
+    for (int i = 0; i < graph_cfg.devout_count; i++)
+        fprintf(f, "devout=%s|%s|%s|%s|%d\n", graph_cfg.devout[i].dev_id,
+                graph_cfg.devout[i].transport, graph_cfg.devout[i].pc_id,
+                graph_cfg.devout[i].target, graph_cfg.devout[i].backup);
     for (int i = 0; i < graph_cfg.pc_meta_count; i++)
         fprintf(f, "pcmeta=%s|%s|%s|%s|%d|%s\n", graph_cfg.pc_meta[i].id,
                 graph_cfg.pc_meta[i].addr, graph_cfg.pc_meta[i].os,
@@ -2802,6 +2846,9 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     st->bt_host = bt_host_connected ? 1 : 0;
     st->uv_solicit = uv_owner_pi >= 0 ? 1 : 0;
     st->uv_ready = uv_ready() ? 1 : 0;
+    st->uvr_exported = uvr_exported() ? 1 : 0;
+    st->uvr_attached = uvr_attached() ? 1 : 0;
+    st->uvr_on = uvr_master ? 1 : 0;
     st->udp_enabled = udp_enabled ? 1 : 0;
     st->usbip_host = access("/sys/bus/usb/drivers/usbip-host", F_OK) == 0;
     DIR *ud = opendir("/sys/class/udc");
@@ -3137,6 +3184,31 @@ static void engine_recompile(void) {
      * up when a bt link is solicited on the selected pc, off else */
     bt_solicit_sync();
     uv_solicit_sync();
+    /* usbip-real: a wired dev link exports the whole device — the
+     * armed busid is bound to usbip-host (reset-surviving retries
+     * inside pkuv). NEVER a captured input: the model already
+     * refuses it, this is a second wall. */
+    {
+        const char *want = NULL;
+        for (int li = 0; li < eng_model.link_count && !want; li++) {
+            const struct pklink *l = &eng_model.link[li];
+            if (!l->active || l->transport != PKT_USBIP_REAL || l->dev < 0)
+                continue;
+            const char *busid = eng_model.dev[l->dev].busid;
+            if (!busid[0]) continue;
+            /* refuse only a device feeding hid control functions —
+             * a captured gamepad is fine: the export takes it whole */
+            bool captive = false;
+            for (int i = 0; i < PKD_MAX_INPUTS; i++)
+                if (inputs[i].fd >= 0 && inputs[i].busid[0] &&
+                    !strcmp(inputs[i].busid, busid) &&
+                    (inputs[i].fns_primary &
+                     ((1u << PKFN_KEYBOARD) | (1u << PKFN_MOUSE) |
+                      (1u << PKFN_CONSUMER)))) { captive = true; break; }
+            if (!captive) want = busid;
+        }
+        uvr_wanted(uvr_master ? want : NULL);
+    }
 }
 
 /* merges the states of all aggregators feeding an endpoint, then
@@ -3583,22 +3655,82 @@ static void control_handle_command(int fd, char *line) {
             control_reply(fd, "ERR hid functions go through an aggregator (AGGINPUTADD/AGGOUTADD)\n");
             return;
         }
+        if (tr != PKT_USBIP_REAL) {
+            control_reply(fd, "ERR only usbip-real carries a whole device\n");
+            return;
+        }
+        /* the export target = the device busid — materialize the export
+         * point first: one usbip-real endpoint per (pc, busid), which is
+         * also what earns the pc its usbip-real capability bit */
+        const char *tgt = m.dev[dev_idx].busid;
+        struct pkrt_pc *rpc = pkrt_pc_find(&router, f[2]);
+        int new_ep = -1;
+        if (rpc) {
+            for (int e = 0; e < rpc->ep_count; e++)
+                if (rpc->ep[e].type == PKRT_USBIP &&
+                    rpc->ep[e].usbip_real &&
+                    !strcmp(rpc->ep[e].target, tgt)) { new_ep = -2; break; }
+            if (new_ep != -2) {
+                new_ep = pkrt_ep_add(rpc, PKRT_USBIP, tgt);
+                if (new_ep >= 0) rpc->ep[new_ep].usbip_real = 1;
+            }
+            m.pc[pc_idx].transports_mask |= (1u << PKT_USBIP_REAL);
+        }
         int rc = pkm_link_validate(&m, dev_idx, -1, tr, pc_idx,
                                    nf > 4 ? atoi(f[4]) : 0, f[3],
                                    reason, sizeof(reason));
         if (rc != PKL_OK && rc != PKL_OK_EXPERIMENTAL) {
+            if (new_ep >= 0) pkrt_ep_del(rpc, new_ep);   /* rollback the box */
             char out[300];
             snprintf(out, sizeof(out), "ERR %s : %s\n", pkl_rc_name(rc), reason);
             control_reply(fd, out);
             return;
         }
-        /* real usbip: dedicated state machine — step E */
-        control_reply(fd, "ERR usbip-real not applied yet (step E)\n");
+        if (graph_cfg_add_devout(m.dev[dev_idx].id, f[1], f[2],
+                               tgt, nf > 4 ? atoi(f[4]) : 0) < 0) {
+            control_reply(fd, "ERR unable to save link\n");
+        } else {
+            engine_recompile(); config_save();
+            control_reply(fd, "OK device exported\n");
+        }
     } else if (!strncmp(line, "LINKDEL ", 8)) {
-        /* hid links live in the graph — removal goes through
-         * AGGOUTDEL; only a real usbip export would make sense
-         * here, and its backend is step E */
-        control_reply(fd, "ERR removal via the graph (AGGOUTDEL)\n");
+        /* LINKDEL <dev>|<transport>|<pc> — drop a whole-device export */
+        char buf[360];
+        snprintf(buf, sizeof(buf), "%s", line + 8);
+        char *f[4] = {0}; int nf = 0;
+        char *p = buf;
+        while (nf < 4 && p) { f[nf++] = p; p = strchr(p, '|'); if (p) *p++ = 0; }
+        if (nf < 3) { control_reply(fd, "ERR syntax\n"); return; }
+        int found = -1;
+        for (int i = 0; i < graph_cfg.devout_count; i++)
+            if (!strcmp(graph_cfg.devout[i].dev_id, f[0]) &&
+                !strcmp(graph_cfg.devout[i].transport, f[1]) &&
+                !strcmp(graph_cfg.devout[i].pc_id, f[2]))
+                { found = i; break; }
+        if (found < 0) {
+            /* the caller may name the device by busid too */
+            struct pkmodel m; struct pkg_state st;
+            graph_build_current(&m, &st);
+            for (int i = 0; i < graph_cfg.devout_count; i++) {
+                int di = -1;
+                for (int d = 0; d < m.dev_count; d++)
+                    if (m.dev[d].active && !strcmp(m.dev[d].id,
+                                                 graph_cfg.devout[i].dev_id))
+                        { di = d; break; }
+                if (di >= 0 && !strcmp(m.dev[di].busid, f[0]) &&
+                    !strcmp(graph_cfg.devout[i].transport, f[1]) &&
+                    !strcmp(graph_cfg.devout[i].pc_id, f[2]))
+                    { found = i; break; }
+            }
+        }
+        if (found < 0) control_reply(fd, "ERR unknown link\n");
+        else {
+            memmove(&graph_cfg.devout[found], &graph_cfg.devout[found + 1],
+                    (size_t)(graph_cfg.devout_count - found - 1) *
+                    sizeof(graph_cfg.devout[0]));
+            graph_cfg.devout_count--;
+            engine_recompile(); config_save(); control_reply(fd, "OK\n");
+        }
     } else if (!strncmp(line, "PCDEL ", 6)) {
         /* neutralize before removal if this pc was receiving traffic */
         struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
@@ -3774,7 +3906,10 @@ static void control_handle_command(int fd, char *line) {
         if (tr < 0 && strcmp(line + 5, "auto")) {
             control_reply(fd, "ERR unknown transport\n"); return;
         }
-        select_transport(tr, "api");
+        /* usbip-real is a parallel path, not a hid transport — its
+         * "choice" toggles the export on/off */
+        if (tr == PKT_USBIP_REAL) uvr_toggle("api");
+        else select_transport(tr, "api");
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCEPADD ", 8)) {
         /* PCEPADD <pc>|<transport>|<target> — spawn a transport

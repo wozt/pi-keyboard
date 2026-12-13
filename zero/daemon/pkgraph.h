@@ -43,6 +43,9 @@ struct pkg_state {
     int bt_host;              /* bt host fully connected (2 channels) */
     int uv_solicit;           /* usbip-virt gadget armed (solicited) */
     int uv_ready;             /* gadget bound + hidg writable */
+    int uvr_exported;         /* usbip-real device bound to usbip-host */
+    int uvr_attached;         /* remote client holds it (usbip_status 2) */
+    int uvr_on;               /* master switch (Pause+5) — export armed */
     int udp_enabled;
     int usbip_host;           /* usbip-host module loaded */
     int usbip_vudc;           /* virtual udc present */
@@ -72,6 +75,15 @@ struct pkg_agg_output_def {
     char target[PKM_ADDR_LEN];
     uint8_t backup;
 };
+/* whole-device link (usbip-real) — src is a device id, never an
+ * aggregator: raw passthrough, no failover group */
+struct pkg_dev_output_def {
+    char dev_id[PKM_ID_LEN];
+    char transport[24];
+    char pc_id[PKM_ID_LEN];
+    char target[PKM_ADDR_LEN];   /* the exported busid, e.g. "1-1.2" */
+    uint8_t backup;
+};
 struct pkg_pc_meta {
     char id[PKM_ID_LEN];
     char addr[PKM_ADDR_LEN];
@@ -84,8 +96,9 @@ struct pkg_graph_config {
     struct pkg_agg_def agg[PKM_MAX_AGGS - 1];
     struct pkg_agg_input_def input[PKM_MAX_AGG_INPUTS];
     struct pkg_agg_output_def output[PKM_MAX_LINKS];
+    struct pkg_dev_output_def devout[PKM_MAX_LINKS];
     struct pkg_pc_meta pc_meta[PKM_MAX_PCS];
-    int agg_count, input_count, output_count, pc_meta_count;
+    int agg_count, input_count, output_count, devout_count, pc_meta_count;
     int seen_schema;   /* file already in graph format → no migration */
 };
 

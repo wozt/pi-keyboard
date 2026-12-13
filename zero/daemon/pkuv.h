@@ -28,4 +28,17 @@ int uv_emit(int kind, const uint8_t *payload, size_t len);
 /* the device name a remote client attaches (e.g. "usbip-vudc.0") */
 const char *uv_device(void);
 
+/* ---------- usbip-real: passthrough of a physical device ----------
+ *
+ * busid != NULL: the device must be claimed by usbip-host (bound,
+ * exported on :3240). bind forces a ~1.3 s reset then the driver is
+ * re-asserted if a local driver stole it back. busid = NULL releases
+ * whatever we bound — local drivers re-claim it automatically.
+ * safety: the caller refuses captured inputs; uvr also never binds
+ * a busid twice claimed wrong (bounded retries with backoff). */
+void uvr_wanted(const char *busid);
+bool uvr_exported(void);          /* bound to usbip-host, waiting */
+bool uvr_attached(void);          /* a remote client holds it (status 2) */
+const char *uvr_busid(void);      /* armed busid or "" */
+
 #endif

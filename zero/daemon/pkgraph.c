@@ -252,7 +252,11 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
          * being referenced by a link, not transport existence) */
         for (int e = 0; e < rp->ep_count; e++) {
             int t = rp->ep[e].type;
-            if (t >= 0 && t < PKRT_TYPE_COUNT)
+            if (t == PKRT_USBIP)
+                p->transports_mask |=
+                    (1u << (rp->ep[e].usbip_real ? PKT_USBIP_REAL
+                                                : PKT_USBIP_VIRT));
+            else if (t >= 0 && t < PKRT_TYPE_COUNT)
                 p->transports_mask |= (1u << rt_to_pkt[t]);
         }
     }
@@ -377,6 +381,19 @@ static void attach_configured_aggregators(struct pkmodel *m,
             pkm_agg_link_add(m, (int)(a - m->agg), tr, pi,
                              cfg->output[i].backup, cfg->output[i].target, 0,
                              reason, sizeof(reason));
+    }
+    /* whole-device links (usbip-real) — raw passthrough */
+    for (int i = 0; i < cfg->devout_count; i++) {
+        int di = -1;
+        for (int d = 0; d < m->dev_count; d++)
+            if (m->dev[d].active && !strcmp(m->dev[d].id, cfg->devout[i].dev_id))
+                { di = d; break; }
+        int pi = pc_index(m, cfg->devout[i].pc_id);
+        int tr = transport_from_name(cfg->devout[i].transport);
+        char reason[PKM_REASON_LEN];
+        if (di >= 0 && pi >= 0 && tr >= 0)
+            pkm_link_add(m, di, -1, tr, pi, cfg->devout[i].backup,
+                         cfg->devout[i].target, reason, sizeof(reason));
     }
 }
 
@@ -597,6 +614,13 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                 ls = "connecting";
             if (l->transport == PKT_USBIP_VIRT && st->uv_solicit &&
                 !st->uv_ready && !strcmp(m->pc[l->pc].id, r->active_pc))
+                ls = "connecting";
+            /* real export: the parallel path — pink when attached,
+             * orange while bound-but-unattached, quiet when the
+             * master switch is off */
+            if (l->transport == PKT_USBIP_REAL && !st->uvr_on)
+                ls = "standby";
+            else if (l->transport == PKT_USBIP_REAL && !st->uvr_attached)
                 ls = "connecting";
             n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"src\":\"%s\","
                           "\"transport\":\"%s\",\"pc\":\"%s\",\"backup\":%d,"

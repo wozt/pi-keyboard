@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 
 #define UV_GDIR   "/sys/kernel/config/usb_gadget"
@@ -285,3 +286,117 @@ int uv_emit(int kind, const uint8_t *payload, size_t len) {
 }
 
 const char *uv_device(void) { return UV_UDC; }
+
+/* ---------- usbip-real: whole-device passthrough ----------
+ *
+ * sysfs only: write the busid to usbip-host/bind (+ match_busid so the
+ * post-bind reset re-claims it), read usbip_status for attach state.
+ * the bind triggers a device reset ~1.3 s later; if a local driver
+ * wins the re-enumeration we re-bind with backoff, bounded. */
+#define UVR_DRV   "/sys/bus/usb/drivers/usbip-host"
+#define UVR_MAXRETRY 3
+/* settle window: a usbip bind claims the device, then a usb reset
+ * re-enumerates it (~1.3s+ observed, worse on flaky hardware) — during
+ * that window the driver bounces through 'usb'/local drivers and a new
+ * bind would only queue another reset. match_busid re-claims it on
+ * its own once enumeration completes. */
+#define UVR_RETRY_MS 6000
+
+static struct {
+    char want[16];                /* armed busid, "" = release */
+    int  retries;
+    uint64_t next_try_ms;
+    bool bound;                   /* driver == usbip-host right now */
+    bool attached;                /* usbip_status == 2 */
+} uvr;
+
+static uint64_t uvr_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static bool uvr_is_bound(const char *busid) {
+    char p[PATH_MAX], lnk[PATH_MAX];
+    snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s/driver", busid);
+    ssize_t n = readlink(p, lnk, sizeof(lnk) - 1);
+    return n > 0 && (lnk[n] = 0, strstr(lnk, "usbip-host") != NULL);
+}
+
+static int uvr_status(const char *busid) {
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), UVR_DRV "/%s/usbip_status", busid);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    int s = -1;
+    if (fscanf(f, "%d", &s) != 1) s = -1;
+    fclose(f);
+    return s;
+}
+
+static void uvr_bind(const char *busid) {
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s", busid);
+    wtext(UVR_DRV "/bind", p);
+    fprintf(stderr, "pkuv: real bind %s\n", busid);
+}
+
+static void uvr_match(const char *busid) {
+    char line[24];
+    snprintf(line, sizeof(line), "add %s", busid);
+    wtext(UVR_DRV "/match_busid", line);          /* keep through resets */
+}
+
+static void uvr_unbind(const char *busid) {
+    /* NEVER 'del' the match_busid entry: del only marks it
+     * STUB_BUSID_REMOV and 'add' early-returns on the existing name —
+     * the slot stays poisoned and stub_probe refuses every later
+     * claim. A leftover ADDED entry is inert (the usb skeleton wins
+     * enumeration probes anyway), so just unbind. */
+    wtext(UVR_DRV "/unbind", (char *)busid);
+    fprintf(stderr, "pkuv: real unbind %s\n", busid);
+}
+
+void uvr_wanted(const char *busid) {
+    if (busid && !busid[0]) busid = NULL;
+    /* release when the armed device loses its link or changed */
+    if (uvr.want[0] && (!busid || strcmp(busid, uvr.want))) {
+        uvr_unbind(uvr.want);
+        uvr.want[0] = 0;
+        uvr.retries = 0;
+        uvr.bound = uvr.attached = false;
+    }
+    if (!busid) { uvr.bound = uvr.attached = false; return; }
+    if (!uvr.want[0]) {
+        snprintf(uvr.want, sizeof(uvr.want), "%s", busid);
+        uvr.retries = 0;
+        uvr.next_try_ms = 0;
+        uvr_match(uvr.want);         /* re-plugs auto-bind while armed */
+    }
+    /* fresh enumeration ⇒ fresh retry budget: the bind claim never
+     * survives a reset (the 'usb' skeleton wins every probe), so a
+     * re-plugged device needs another bind attempt */
+    {
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s", uvr.want);
+        if (access(p, F_OK) != 0) uvr.retries = 0;
+    }
+    uvr.bound = uvr_is_bound(uvr.want);
+    if (!uvr.bound && uvr.retries < UVR_MAXRETRY &&
+        uvr_now_ms() >= uvr.next_try_ms) {
+        uvr_bind(uvr.want);
+        uvr.retries++;
+        uvr.next_try_ms = uvr_now_ms() + UVR_RETRY_MS;
+    }
+}
+
+/* fresh reads — the graph asks these on demand, no recompile lag */
+bool uvr_exported(void) {
+    return uvr.want[0] && uvr_is_bound(uvr.want) &&
+           uvr_status(uvr.want) != 2;
+}
+bool uvr_attached(void) {
+    return uvr.want[0] && uvr_is_bound(uvr.want) &&
+           uvr_status(uvr.want) == 2;
+}
+const char *uvr_busid(void) { return uvr.want; }

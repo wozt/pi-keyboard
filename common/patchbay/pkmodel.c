@@ -278,6 +278,23 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
         return PKL_ERR_UNSUPPORTED;
     }
 
+    /* real export of a captured device: refuse only when it feeds hid
+     * control functions — a captured gamepad is fine, the export takes
+     * it whole (the daemon releases its evdev grab during the bind) */
+    if (PKT_IS_RAW(transport) && d->captured) {
+        for (i = 0; i < m->fn_count; i++)
+            if (m->fn[i].active && m->fn[i].dev == dev_idx &&
+                m->fn[i].primary &&
+                (m->fn[i].kind == PKFN_KEYBOARD ||
+                 m->fn[i].kind == PKFN_MOUSE ||
+                 m->fn[i].kind == PKFN_CONSUMER)) {
+                set_reason(reason, reason_len,
+                           "%s feeds local hid control — real export "
+                           "requires a confirmed switch", d->name, 0, 0);
+                return PKL_ERR_CAPTURE_CONFLICT;
+            }
+    }
+
     /* exclusivity + conflicts (walks existing links) */
     for (i = 0; i < m->link_count; i++) {
         const struct pklink *l = &m->link[i];
@@ -293,19 +310,12 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
         }
 
         if (PKT_IS_RAW(transport)) {
-            /* real export: a single pc at a time, never during
-             * local capture */
+            /* real export: a single pc at a time */
             if (l->dev == dev_idx && PKT_IS_RAW(l->transport)) {
                 set_reason(reason, reason_len,
                            "%s already exported to %s", d->name,
                            m->pc[l->pc].name, 0);
                 return PKL_ERR_EXCLUSIVE;
-            }
-            if (d->captured) {
-                set_reason(reason, reason_len,
-                           "%s is locally captured — real export "
-                           "requires a confirmed switch", d->name, 0, 0);
-                return PKL_ERR_CAPTURE_CONFLICT;
             }
             if (l->dev == dev_idx && l->fn >= 0) {
                 set_reason(reason, reason_len,

@@ -123,16 +123,22 @@ def bt_wanted(g, cfg):
 
 
 def uv_wanted(g, cfg):
-    """usbip-virt devices exported for our pc: {device name}."""
+    """usbip exports wanted for our pc: {device: (port, flag)} —
+    virt: -d <vudc> on :3250, real: -b <busid> on :3240."""
     pc = cfg.get("pc_id")
     if g is None or not pc:
         return None
-    out = set()
+    out = {}
     for l in g.get("links", []):
-        if (l.get("transport") == "usbip-virt" and l.get("pc") == pc
-                and l.get("status") in ("connecting", "active")):
-            t = l.get("target", "")
-            out.add(t if t and t != "any" else USBIP_DEF_DEV)
+        tr, status = l.get("transport"), l.get("status")
+        if l.get("pc") != pc or status not in ("connecting", "active"):
+            continue
+        t = l.get("target", "")
+        if tr == "usbip-virt":
+            out[t if t and t != "any" else USBIP_DEF_DEV] = \
+                (cfg.get("usbip_port", USBIP_DEF_PORT), "-d")
+        elif tr == "usbip-real" and t and t != "any":
+            out[t] = (cfg.get("usbip_real_port", "3240"), "-b")
     return out
 
 
@@ -253,26 +259,27 @@ class Uv:
         want = uv_wanted(g, cfg)
         if want is None:               # graph unreadable — keep state
             return True
-        port = cfg.get("usbip_port", USBIP_DEF_PORT)
         host = cfg.get("host", "")
         known = self.ports()
-        for dev in sorted(want - self.attached):
+        for dev in sorted(set(want) - self.attached):
             if dev in known:           # already attached (not by us)
                 self.attached.add(dev)
                 continue
+            port, flag = want[dev]
             r = subprocess.run(
-                [USBIP, "--tcp-port", port, "attach", "-r", host, "-d", dev],
+                [USBIP, "--tcp-port", port, "attach", "-r", host, flag, dev],
                 capture_output=True, text=True, timeout=10)
             if r.returncode == 0:
                 self.attached.add(dev)
-                print(f"pk-agent: usbip attached {dev}", flush=True)
+                print(f"pk-agent: usbip attached {dev} (:{port})",
+                      flush=True)
             else:
                 # vhci may have been lost — retry the load once
                 subprocess.run(["modprobe", "vhci_hcd"],
                                capture_output=True, timeout=5)
                 print(f"pk-agent: usbip attach {dev} failed "
                       f"({r.stderr.strip()})", flush=True)
-        for dev in sorted(self.attached - want):
+        for dev in sorted(self.attached - set(want)):
             p = known.get(dev)
             if p is not None:
                 subprocess.run([USBIP, "detach", "-p", p],
