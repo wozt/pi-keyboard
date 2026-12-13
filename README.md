@@ -1,23 +1,23 @@
 # pi-keyboard
 
-Clavier/souris hybride Raspberry Pi Zero 2 W ↔ Raspberry Pi Pico 2 W.
+Hybrid keyboard/mouse — Raspberry Pi Zero 2 W ↔ Raspberry Pi Pico 2 W.
 
-**Architecture** : le Pico est un pont USB HID physique pur — il reçoit
-les rapports HID par UART et les émet vers le PC en USB (NKRO, souris,
-consumer control). Le Zero porte toute l'intelligence : capture,
-routage multi-PC, failover, transports réseau (UDP wi-fi, Bluetooth HID,
-USB/IP à venir). Les transports natifs du Pico (wi-fi, bluetooth, usbip)
-sont abandonnés — voir `docs/phase-0004-progress.md` (dead end matériel).
+**Architecture**: the Pico is a pure physical USB HID bridge — it receives
+HID reports over UART and emits them to the PC over USB (NKRO, mouse,
+consumer control). The Zero carries all the intelligence: capture,
+multi-PC routing, failover, network transports (wi-fi UDP, Bluetooth HID,
+USB/IP coming). The Pico's native transports (wi-fi, bluetooth, usbip)
+are abandoned — see `docs/phase-0004-progress.md` (hardware dead end).
 
-## Commandes principales
+## Main commands
 
 ```sh
 ./tools/build/install-deps-debian.sh
 ./tools/build/verify-build.sh
-./tools/build/flash-initial.sh   # Pico en BOOTSEL
+./tools/build/flash-initial.sh   # Pico in BOOTSEL
 ```
 
-Sur le Zero, après synchronisation du dépôt :
+On the Zero, after syncing the repo:
 
 ```sh
 pi-keyboard-flash info
@@ -25,7 +25,7 @@ pi-keyboard-flash update build/pico/pk_firmware_0001b.bin
 pi-keyboard-flash reboot
 ```
 
-Documentation :
+Documentation:
 
-- `docs/build-environment.md` : versions, sources, dépendances, procédure de flash ;
-- `docs/phase-0001-validation.md` : résultats expérimentaux et limites.
+- `docs/build-environment.md`: versions, sources, dependencies, flash procedure;
+- `docs/phase-0001-validation.md`: experimental results and limits.

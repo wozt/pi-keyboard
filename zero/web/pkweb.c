@@ -455,7 +455,7 @@ static void route_api(request_t *r) {
                      is_default_password() ? "true" : "false");
             send_json(r->fd, 200, resp);
         } else {
-            send_json(r->fd, 401, "{\"error\":\"mot de passe incorrect\"}");
+            send_json(r->fd, 401, "{\"error\":\"wrong password\"}");
         }
         return;
     }
@@ -507,9 +507,9 @@ static void route_api(request_t *r) {
     }
 
     if (is_post && !strcmp(path, "/api/mode")) {
-        /* les modes filaire/sans-fil/simultané sont supprimés — le routage
-         * est piloté par les liaisons du patchbay */
-        send_json(r->fd, 410, "{\"error\":\"modes supprimes — utilisez le patchbay\"}");
+        /* the wired/wireless/both modes are removed — routing
+         * is driven by patchbay links */
+        send_json(r->fd, 410, "{\"error\":\"modes removed — use the patchbay\"}");
         return;
     }
 
@@ -559,7 +559,7 @@ static void route_api(request_t *r) {
 
 
     if (!strcmp(path, "/api/graph")) {
-        /* graphe patchbay : le daemon émet directement du json */
+        /* patchbay graph: the daemon emits json directly */
         char kv[25600];
         if (daemon_cmd("GRAPH", kv, sizeof(kv)) < 0) {
             send_json(r->fd, 200, "{\"_daemon\":\"offline\"}");
@@ -641,7 +641,7 @@ static void route_api(request_t *r) {
     }
 
     if (is_post && !strcmp(path, "/api/link")) {
-        /* validation/création de liaisons du patchbay — commandes dédiées */
+        /* patchbay link validation/creation — dedicated commands */
         char op[16] = {0}, src[96] = {0}, tr[24] = {0}, pc[48] = {0};
         char target[128] = {0};
         json_get_string(r->body, "op", op, sizeof(op));
@@ -651,7 +651,7 @@ static void route_api(request_t *r) {
         json_get_string(r->body, "target", target, sizeof(target));
         int backup = 0; { char b[8] = {0};
             if (json_get_string(r->body, "backup", b, sizeof(b))) backup = atoi(b); }
-        /* whitelist stricte + caractères propres (le socket est ligne-par-ligne) */
+        /* strict whitelist + clean characters (the socket is line-based) */
         bool ok = !strcmp(op, "validate") || !strcmp(op, "add") || !strcmp(op, "del");
         const char *fields[] = { src, tr, pc, target };
         for (int i = 0; i < 4 && ok; i++)
@@ -681,8 +681,8 @@ static void route_api(request_t *r) {
     }
 
     if (!strcmp(path, "/api/pcs")) {
-        /* liste brute du moteur de routage, passée au frontend qui sait
-         * la parser (format lignes key=value du daemon) */
+        /* raw list from the routing engine, passed to the frontend which
+         * knows how to parse it (daemon key=value line format) */
         char kv[8192];
         if (daemon_cmd("PCLIST", kv, sizeof(kv)) < 0) {
             send_json(r->fd, 200, "{\"_daemon\":\"offline\"}");
@@ -698,8 +698,8 @@ static void route_api(request_t *r) {
     }
 
     if (is_post && !strcmp(path, "/api/pc-cmd")) {
-        /* passthrough contrôlé des commandes du moteur multi-PC —
-         * whitelist explicite, rien d'autre ne passe */
+        /* controlled passthrough of multi-PC engine commands —
+         * explicit whitelist, nothing else goes through */
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
             "RELEASEALL", "RESYNC",
@@ -809,15 +809,15 @@ static void route_api(request_t *r) {
         json_get_string(r->body, "current", cur, sizeof(cur));
         json_get_string(r->body, "new", nw, sizeof(nw));
         if (!check_password(cur)) {
-            send_json(r->fd, 403, "{\"error\":\"mot de passe actuel incorrect\"}");
+            send_json(r->fd, 403, "{\"error\":\"incorrect current password\"}");
             return;
         }
         if (strlen(nw) < 4) {
-            send_json(r->fd, 400, "{\"error\":\"mot de passe trop court (min 4)\"}");
+            send_json(r->fd, 400, "{\"error\":\"password too short (min 4)\"}");
             return;
         }
         if (!strcmp(nw, cur)) {
-            send_json(r->fd, 400, "{\"error\":\"le nouveau mot de passe doit etre different\"}");
+            send_json(r->fd, 400, "{\"error\":\"the new password must differ\"}");
             return;
         }
         mkdir("/etc/pi-keyboard", 0755);

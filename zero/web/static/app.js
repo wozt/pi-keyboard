@@ -53,7 +53,7 @@ async function doLogin() {
       enterApp();
     }
   } catch (e) {
-    err.textContent = 'serveur injoignable';
+    err.textContent = 'server unreachable';
   }
 }
 
@@ -75,14 +75,14 @@ async function doChangePassword(currentField, newField, confirmField, errEl) {
   err.textContent = '';
   if (confirmField) {
     const conf = document.getElementById(confirmField).value;
-    if (nw !== conf) { err.textContent = 'la confirmation ne correspond pas'; return; }
+    if (nw !== conf) { err.textContent = 'passwords do not match'; return; }
   }
-  if (nw.length < 4) { err.textContent = 'mot de passe trop court (min 4)'; return; }
+  if (nw.length < 4) { err.textContent = 'password too short (min 4)'; return; }
   const r = await api('/api/password', { json: { current: cur, new: nw } });
   if (r.error) { err.textContent = r.error; return; }
   // password changed: the bearer credential is now invalid, force re-login
   logout();
-  document.getElementById('login-error').textContent = 'mot de passe changé — reconnectez-vous';
+  document.getElementById('login-error').textContent = 'password changed — please sign in again';
 }
 
 document.getElementById('chp-btn').addEventListener('click', () =>
@@ -117,38 +117,30 @@ document.querySelectorAll('.tab').forEach(btn => {
   });
 });
 
-function transportState(st) {
-  const t = [];
-  t.push(['USB (filaire)', 'opérationnel']);
-  t.push(['UDP via Zero', st.udp_enabled === '1' ? 'opérationnel' : 'désactivé']);
-  t.push(['Bluetooth Zero', 'voir section pc & routage']);
-  return t;
-}
-
 async function refresh() {
   let st;
   try {
     st = await api('/api/status');
   } catch (e) {
-    document.getElementById('conn').textContent = 'hors ligne';
+    document.getElementById('conn').textContent = 'offline';
     document.getElementById('conn').className = 'pill pill-bad';
     return;
   }
   const conn = document.getElementById('conn');
   const ok = st._daemon === 'ok';
-  conn.textContent = ok ? 'daemon connecté' : 'daemon hors ligne';
+  conn.textContent = ok ? 'daemon connected' : 'daemon offline';
   conn.className = 'pill ' + (ok ? 'pill-ok' : 'pill-bad');
 
   const cards = [
-    ['Moteur', st.mode === 'graph' ? 'graphe' : (st.mode || '?')],
-    ['Événements', st.events ?? '?'],
-    ['Rapports émis', st.reports ?? '?'],
-    ['Entrées grabées', st.inputs ?? '?'],
-    ['Octets UART', st.uart_bytes ?? '?'],
-    ['Erreurs écriture UART', st.uart_write_errors ?? '0'],
-    ['Switchs de mode', st.mode_switches ?? '0'],
-    ['Raccourcis déclenchés', st.shortcuts ?? '0'],
-    ['Uptime daemon (s)', st.uptime_s ?? '?'],
+    ['Engine', st.mode === 'graph' ? 'graph' : (st.mode || '?')],
+    ['Events', st.events ?? '?'],
+    ['Reports sent', st.reports ?? '?'],
+    ['Grabbed inputs', st.inputs ?? '?'],
+    ['UART bytes', st.uart_bytes ?? '?'],
+    ['UART write errors', st.uart_write_errors ?? '0'],
+    ['Mode switches', st.mode_switches ?? '0'],
+    ['Shortcuts fired', st.shortcuts ?? '0'],
+    ['Daemon uptime (s)', st.uptime_s ?? '?'],
   ];
   document.getElementById('dash-cards').innerHTML = cards.map(([k, v]) =>
     `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
@@ -169,7 +161,7 @@ async function refresh() {
   const dashInputs = document.querySelector('#dash-inputs tbody');
   if (dashInputs) dashInputs.innerHTML = devRows.length
     ? devRows.map(x => `<tr><td colspan="2">${x}</td></tr>`).join('')
-    : '<tr><td colspan="2">aucun détail</td></tr>';
+    : '<tr><td colspan="2">no details</td></tr>';
 
   // latency table
   const latKeys = ['kernel_evdev_min_us', 'kernel_evdev_p50_us', 'kernel_evdev_p95_us', 'kernel_evdev_p99_us', 'kernel_evdev_max_us'];
@@ -182,7 +174,7 @@ async function refresh() {
     .map(k => {
       const parts = st[k].match(/^(.*) mouse=(\d) ev=(\d+) rel=(\d+)/);
       if (!parts) return '';
-      return `<tr><td>${k}</td><td>${parts[1]}</td><td>${parts[2] === '1' ? 'souris' : 'clavier'}</td><td>${parts[3]}</td><td>${parts[4]}</td></tr>`;
+      return `<tr><td>${k}</td><td>${parts[1]}</td><td>${parts[2] === '1' ? 'mouse' : 'keyboard'}</td><td>${parts[3]}</td><td>${parts[4]}</td></tr>`;
     }).join('');
 
 
@@ -193,19 +185,19 @@ async function refresh() {
   document.querySelector('#net-stats tbody').innerHTML = nstats.map(([k, v]) =>
     `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
 
-  // carte pico — pont usb hid filaire
+  // pico card — wired usb hid bridge
   const pbox = document.getElementById('pico-body');
   if (pbox) {
     const age = parseInt(st.pico_status_age_ms || '999999', 10);
     const alive = age < 15000;
     const rows = [
-      ['liaison uart', alive ? `<span class="pill pill-proven">connectée</span>`
-                             : `<span class="pill pill-error">sans réponse</span>`],
+      ['uart link', alive ? `<span class="pill pill-proven">connected</span>`
+                             : `<span class="pill pill-error">no response</span>`],
       ['firmware', st.pico_fw || '?'],
-      ['uptime pico', st.pico_uptime_ms ? Math.round(st.pico_uptime_ms / 1000) + ' s' : '?'],
-      ['débit uart', st.pico_baud ? st.pico_baud + ' bauds' : '?'],
-      ['usb hid', st.pico_usb === '1' ? 'monté sur le pc' : 'non monté'],
-      ['led', st.pico_led === '1' ? 'opérationnelle' : 'indisponible'],
+      ['pico uptime', st.pico_uptime_ms ? Math.round(st.pico_uptime_ms / 1000) + ' s' : '?'],
+      ['uart baud', st.pico_baud ? st.pico_baud + ' baud' : '?'],
+      ['usb hid', st.pico_usb === '1' ? 'mounted on pc' : 'not mounted'],
+      ['led', st.pico_led === '1' ? 'operational' : 'unavailable'],
     ];
     pbox.innerHTML = rows.map(([k, v]) =>
       `<div class="kv"><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
@@ -243,7 +235,7 @@ document.getElementById('sc-save').addEventListener('click', async () => {
     shortcut_btpair: document.getElementById('sc-btpair').value,
     shortcuts_enabled: document.getElementById('sc-enabled').value,
   }});
-  document.getElementById('sc-result').textContent = Object.values(r).every(v => v === 'OK') ? 'enregistré' : JSON.stringify(r);
+  document.getElementById('sc-result').textContent = Object.values(r).every(v => v === 'OK') ? 'saved' : JSON.stringify(r);
 });
 
 document.getElementById('sc-defaults').addEventListener('click', async () => {
@@ -251,7 +243,7 @@ document.getElementById('sc-defaults').addEventListener('click', async () => {
     shortcut_pc1: 'pause+1', shortcut_pc2: 'pause+2',
     shortcut_pc3: 'pause+3', shortcut_cycle: 'pause+0',
   }});
-  document.getElementById('sc-result').textContent = 'valeurs par défaut restaurées';
+  document.getElementById('sc-result').textContent = 'defaults restored';
   refreshConfig();
 });
 
@@ -277,12 +269,12 @@ document.getElementById('adm-chpass').addEventListener('click', async () => {
   const conf = document.getElementById('adm-confpass').value;
   const el = document.getElementById('adm-chpass-result');
   el.textContent = '';
-  if (nw !== conf) { el.textContent = 'la confirmation ne correspond pas'; return; }
-  if (nw.length < 4) { el.textContent = 'mot de passe trop court (min 4)'; return; }
+  if (nw !== conf) { el.textContent = 'passwords do not match'; return; }
+  if (nw.length < 4) { el.textContent = 'password too short (min 4)'; return; }
   const r = await api('/api/password', { json: { current: cur, new: nw } });
   if (r.error) { el.textContent = r.error; return; }
   logout();
-  document.getElementById('login-error').textContent = 'mot de passe changé — reconnectez-vous';
+  document.getElementById('login-error').textContent = 'password changed — please sign in again';
 });
 document.getElementById('adm-restart').addEventListener('click', async () => {
   const r = await api('/api/daemon/restart', { json: {} });
@@ -298,7 +290,7 @@ document.getElementById('adm-resync').addEventListener('click', async () => {
 });
 document.getElementById('fw-upload').addEventListener('click', async () => {
   const f = document.getElementById('fw-file').files[0];
-  if (!f) return alert('choisir un fichier .bin');
+  if (!f) return alert('choose a .bin file');
   const buf = await f.arrayBuffer();
   const r = await fetch('/api/pico/update', { method: 'POST', headers: authHeaders(), body: buf });
   const j = await r.json();
@@ -306,7 +298,7 @@ document.getElementById('fw-upload').addEventListener('click', async () => {
   const el = document.getElementById('fw-progress');
   const iv = setInterval(async () => {
     const st = await api('/api/update-status');
-    el.textContent = 'progression: ' + st.progress + '%\n' + (st.log || '').slice(-1500) + '\nrésultat: ' + (st.result || 'en cours');
+    el.textContent = 'progress: ' + st.progress + '%\n' + (st.log || '').slice(-1500) + '\nresult: ' + (st.result || 'running');
     if (!st.running) clearInterval(iv);
   }, 800);
 });
@@ -324,7 +316,7 @@ setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none') refreshLogs();
 }, 8000);
 
-/* ---------- PC & routage multi-transports ---------- */
+/* ---------- PCs & multi-transport routing ---------- */
 
 async function pcCmd(cmd) {
   const r = await api('/api/pc-cmd', { json: { cmd } });
@@ -358,17 +350,17 @@ function parsePcs(raw) {
   return out;
 }
 
-/* libellés et couleurs d'état unifiés — même langage partout */
+/* unified state labels and colors — same language everywhere */
 function statePill(state) {
   const map = {
-    active:    ['actif', 'pill-active'],
-    proven:    ['prouvé', 'pill-proven'],
-    available: ['disponible', 'pill-available'],
-    degraded:  ['dégradé', 'pill-degraded'],
-    error:     ['erreur', 'pill-error'],
-    disabled:  ['désactivé', 'pill-dim'],
+    active:    ['active', 'pill-active'],
+    proven:    ['proven', 'pill-proven'],
+    available: ['available', 'pill-available'],
+    degraded:  ['degraded', 'pill-degraded'],
+    error:     ['error', 'pill-error'],
+    disabled:  ['disabled', 'pill-dim'],
   };
-  const [label, cls] = map[state] || ['inconnu', 'pill-dim'];
+  const [label, cls] = map[state] || ['unknown', 'pill-dim'];
   return `<span class="pill ${cls}">${label}</span>`;
 }
 
@@ -387,26 +379,26 @@ async function refreshPcs() {
     card.className = 'pc-card' + (pc.cur !== -1 ? ' current' : '');
 
     const badges =
-      (pc.usb ? '<span class="pill pill-available">usb ici</span>' : '') +
-      (pc.cur !== -1 ? '<span class="pill pill-active">recevant du flux</span>' : '');
+      (pc.usb ? '<span class="pill pill-available">usb here</span>' : '') +
+      (pc.cur !== -1 ? '<span class="pill pill-active">receiving stream</span>' : '');
 
-    /* endpoints : lecture seule — leur activation suit les liaisons du
-     * patchbay, il n'y a plus de moteur de priorités parallèle */
+    /* endpoints: read-only — their activation follows the patchbay
+     * links, there is no parallel priority engine anymore */
     const epsHtml = pc.eps.length ? pc.eps.map(e => {
       const state = !e.enabled ? 'disabled' : e.state;
       const isCur = pc.cur === e.idx;
       return `<div class="tp-row">` +
         `<span class="tp-type">${e.type}</span>` +
         `<span class="tp-target">${e.target}</span>` +
-        (isCur ? '<span class="pill pill-active">← transport emprunté</span>' : statePill(state)) +
+        (isCur ? '<span class="pill pill-active">← transport in use</span>' : statePill(state)) +
         `</div>`;
-    }).join('') : '<div class="hint">aucun transport — câblez des liaisons dans l’onglet Routage</div>';
+    }).join('') : '<div class="hint">no transport — wire links in the Routing tab</div>';
 
     card.innerHTML =
       `<div class="pc-head"><b>${pc.name}</b><small>${pc.id}</small>${badges}` +
       `<span class="pc-actions">` +
-      `<button class="mini" data-usb="${pc.id}">usb ici</button>` +
-      `<button class="mini danger" data-del="${pc.id}">supprimer</button>` +
+      `<button class="mini" data-usb="${pc.id}">usb here</button>` +
+      `<button class="mini danger" data-del="${pc.id}">delete</button>` +
       `</span></div>` +
       epsHtml;
     list.appendChild(card);
@@ -414,14 +406,14 @@ async function refreshPcs() {
 
   /* actions */
   list.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
-    if (!confirm('supprimer le pc ' + b.dataset.del + ' et ses liaisons ?')) return;
+    if (!confirm('delete pc ' + b.dataset.del + ' and its links?')) return;
     await pcCmd('PCDEL ' + b.dataset.del); refreshPcs();
   }));
   list.querySelectorAll('[data-usb]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCUSB ' + b.dataset.usb); refreshPcs();
   }));
 
-  /* état bluetooth dérivé des endpoints bt-zero du pclist */
+  /* bluetooth state derived from the bt-zero endpoints of pclist */
   const btEps = [];
   for (const pc of d.pcs)
     for (const e of pc.eps)
@@ -432,13 +424,13 @@ async function refreshPcs() {
   if (epEl) {
     const live = btEps.find(e => e.state === 'active' || e.state === 'proven');
     if (!btEps.length) {
-      epEl.textContent = 'aucun';
-      hostEl.textContent = 'non';
-      if (svcPill) { svcPill.textContent = 'aucun endpoint'; svcPill.className = 'pill pill-dim'; }
+      epEl.textContent = 'none';
+      hostEl.textContent = 'no';
+      if (svcPill) { svcPill.textContent = 'no endpoint'; svcPill.className = 'pill pill-dim'; }
     } else {
       epEl.textContent = btEps.map(e => `${e.target} [${e.state}]`).join(', ');
-      hostEl.textContent = live ? `oui — ${live.target}` : 'non';
-      if (svcPill) { svcPill.textContent = live ? 'connecté' : 'en écoute'; svcPill.className = 'pill ' + (live ? 'pill-active' : 'pill-available'); }
+      hostEl.textContent = live ? `yes — ${live.target}` : 'no';
+      if (svcPill) { svcPill.textContent = live ? 'connected' : 'listening'; svcPill.className = 'pill ' + (live ? 'pill-active' : 'pill-available'); }
     }
   }
 }
@@ -463,21 +455,21 @@ if (btPairBtn) btPairBtn.addEventListener('click', async () => {
   const r = await api('/api/pc-cmd', { json: { cmd: 'BTPAIR' } });
   const w = document.getElementById('bt-window');
   const reply = (r.reply || '').split('\n')[0];
-  if (reply.startsWith('ERR')) { w.textContent = 'erreur : ' + reply; return; }
+  if (reply.startsWith('ERR')) { w.textContent = 'error: ' + reply; return; }
   let left = 60;
-  w.textContent = `fenêtre ouverte — ${left}s restantes`;
+  w.textContent = `pairing window open — ${left}s left`;
   if (btWindowTimer) clearInterval(btWindowTimer);
   btWindowTimer = setInterval(() => {
     left--;
-    if (left <= 0) { clearInterval(btWindowTimer); w.textContent = 'fenêtre refermée'; return; }
-    w.textContent = `fenêtre ouverte — ${left}s restantes`;
+    if (left <= 0) { clearInterval(btWindowTimer); w.textContent = 'pairing window closed'; return; }
+    w.textContent = `pairing window open — ${left}s left`;
   }, 1000);
 });
 
 
-/* ---------- transports réels dans la section modes ----------
- * usb filaire (pico) / udp zero / bluetooth zero avec leurs états
- * effectifs, usbip zero marqué à développer */
+/* ---------- real transports ----------
+ * wired usb (pico) / udp zero / bluetooth zero with their effective
+ * states, usbip zero marked as to-be-developed */
 function renderTransportCards(d) {
   const box = document.getElementById('tp-cards');
   if (!box) return;
@@ -485,8 +477,8 @@ function renderTransportCards(d) {
   const usbOk = d.usbHealthy === '1';
   const usbActive = d.pcs.some(pc => pc.cur === -2);
   cards.push({
-    name: 'USB filaire (Pico)', state: usbActive ? 'active' : usbOk ? 'available' : 'error',
-    detail: usbOk ? 'liaison uart opérationnelle' : 'liaison uart en défaut', cur: usbActive,
+    name: 'USB wired (Pico)', state: usbActive ? 'active' : usbOk ? 'available' : 'error',
+    detail: usbOk ? 'uart link operational' : 'uart link faulty', cur: usbActive,
   });
   const udp = [], bt = [];
   for (const pc of d.pcs) for (const e of pc.eps) {
@@ -498,17 +490,17 @@ function renderTransportCards(d) {
   cards.push(bestUdp ? {
     name: 'UDP Zero', state: bestUdp.isCur ? 'active' : !bestUdp.enabled ? 'disabled' : bestUdp.state,
     detail: bestUdp.target + (udp.length > 1 ? ` (+${udp.length - 1})` : ''), cur: bestUdp.isCur,
-  } : { name: 'UDP Zero', state: 'disabled', detail: 'aucun endpoint configuré' });
+  } : { name: 'UDP Zero', state: 'disabled', detail: 'no endpoint configured' });
   const bestBt = bt.find(e => e.isCur) || bt[0];
   cards.push(bestBt ? {
     name: 'Bluetooth Zero', state: bestBt.isCur ? 'active' : !bestBt.enabled ? 'disabled' : bestBt.state,
     detail: bestBt.target, cur: bestBt.isCur,
-  } : { name: 'Bluetooth Zero', state: 'disabled', detail: 'aucun endpoint — voir section bluetooth' });
-  cards.push({ name: 'USB/IP Zero', state: 'disabled', detail: 'à développer (0004-F)', ni: true });
-  const lbl = { active: 'actif', proven: 'prouvé', available: 'disponible', degraded: 'dégradé', error: 'erreur', disabled: 'non implémenté' };
+  } : { name: 'Bluetooth Zero', state: 'disabled', detail: 'no endpoint — see bluetooth section' });
+  cards.push({ name: 'USB/IP Zero', state: 'disabled', detail: 'to be developed (0004-F)', ni: true });
+  const lbl = { active: 'active', proven: 'proven', available: 'available', degraded: 'degraded', error: 'error', disabled: 'not implemented' };
   box.innerHTML = cards.map(c =>
     `<div class="tp-card${c.cur ? ' active-tp' : ''}"><h3>${c.name}` +
-    `<span class="pill pill-${c.state === 'active' ? 'active' : c.state === 'proven' ? 'proven' : c.state === 'available' ? 'available' : c.state === 'degraded' ? 'degraded' : c.state === 'error' ? 'error' : 'dim'}">${c.ni ? 'non implémenté' : (lbl[c.state] || c.state)}</span></h3>` +
+    `<span class="pill pill-${c.state === 'active' ? 'active' : c.state === 'proven' ? 'proven' : c.state === 'available' ? 'available' : c.state === 'degraded' ? 'degraded' : c.state === 'error' ? 'error' : 'dim'}">${c.ni ? 'not implemented' : (lbl[c.state] || c.state)}</span></h3>` +
     `<div class="detail">${c.detail}</div></div>`).join('');
 }
 

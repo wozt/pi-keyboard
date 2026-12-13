@@ -1,9 +1,9 @@
 #!/bin/sh
 # installation du compagnon pi-keyboard sur PC linux debian:
-# - binaire dans ~/.local/bin
-# - entree de menu applications (.desktop)
-# - regle polkit: controle de pkrecv sans mot de passe
-# - l'autostart se regle depuis le compagnon (case a cocher)
+# - binary in ~/.local/bin
+# - applications menu entry (.desktop)
+# - polkit rule: pkrecv control without password
+# - autostart is configured from the companion (checkbox)
 set -eu
 cd "$(dirname "$0")"
 [ -x pi-keyboard-companion ] || ./build.sh

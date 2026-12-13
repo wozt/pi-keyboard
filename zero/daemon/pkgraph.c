@@ -26,12 +26,12 @@ static int read_hex_or_dec(const char *dir, const char *name)
 {
     char buf[32] = {0};
     if (read_attr(dir, name, buf, sizeof(buf)) < 0) return -1;
-    return (int)strtol(buf, NULL, 16);     /* bDeviceClass est en hex */
+    return (int)strtol(buf, NULL, 16);     /* bDeviceClass is in hex */
 }
 
-/* première classe d'interface non-hid pertinente de <busid> —
- * bDeviceClass==0 signifie « classe définie par interface » :
- * 03=hid, ff=propriétaire (manette xpad & co), etc. */
+/* first relevant non-hid interface class of <busid> —
+ * bDeviceClass==0 means "class defined by interface":
+ * 03=hid, ff=proprietary (xpad gamepads & co), etc. */
 static int dev_interface_class(const char *busid, int *has_hid)
 {
     char base[300];
@@ -53,7 +53,7 @@ static int dev_interface_class(const char *busid, int *has_hid)
     return cls_out;
 }
 
-/* un volume bloc de ce périphérique est-il monté localement ? */
+/* is a block volume of this device mounted locally? */
 static int dev_has_mounted_block(const char *busid)
 {
     DIR *d = opendir("/sys/class/block");
@@ -68,7 +68,7 @@ static int dev_has_mounted_block(const char *busid)
         if (n <= 0) continue;
         target[n] = 0;
         if (!strstr(target, busid)) continue;
-        /* volume présent — est-il dans /proc/mounts ? */
+        /* volume present — is it in /proc/mounts? */
         FILE *m = fopen("/proc/mounts", "r");
         if (m) {
             char line[512], dev[128];
@@ -118,8 +118,8 @@ static void usb_scan(struct pkmodel *m)
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d))) {
-        /* entrées de périphériques usb : "1-1.2" ; on saute les racines
-         * "usbN" (hub interne implicite) et les interfaces "a-b:c.d" */
+        /* usb device entries: "1-1.2"; skip "usbN" roots
+         * (implicit internal hub) and "a-b:c.d" interfaces */
         if (e->d_name[0] == '.' || strchr(e->d_name, ':')) continue;
         if (!strncmp(e->d_name, "usb", 3)) continue;
         if (!isdigit((unsigned char)e->d_name[0])) continue;
@@ -131,7 +131,7 @@ static void usb_scan(struct pkmodel *m)
         read_attr(dir, "idProduct", pid, sizeof(pid));
         read_attr(dir, "product", name, sizeof(name));
         read_attr(dir, "serial", serial, sizeof(serial));
-        /* le pico est le pont hid lui-même, pas une source routable */
+        /* the pico is the hid bridge itself, not a routable source */
         if (strstr(name, "pico-keyboard")) continue;
 
         char id[PKM_ID_LEN];
@@ -154,7 +154,7 @@ static void usb_scan(struct pkmodel *m)
     closedir(d);
 }
 
-/* ---------- fonctions capturées ---------- */
+/* ---------- captured functions ---------- */
 
 static void attach_captured(struct pkmodel *m,
                             const struct pkg_input *inputs, int n)
@@ -167,14 +167,14 @@ static void attach_captured(struct pkmodel *m,
     for (int i = 0; i < n; i++) {
         const struct pkg_input *in = &inputs[i];
         if (!in->busid[0]) continue;
-        /* retrouve le device par busid (volatile mais résolu maintenant) */
+        /* find the device by busid (volatile but resolved now) */
         struct pkdevice *d = NULL;
         for (int k = 0; k < m->dev_count; k++)
             if (m->dev[k].active && !strcmp(m->dev[k].busid, in->busid)) {
                 d = &m->dev[k]; break;
             }
         if (!d) {
-            /* périphérique capturé hors inventaire usb (virtuel, bt…) */
+            /* captured device outside the usb inventory (virtual, bt…) */
             char id[PKM_ID_LEN];
             snprintf(id, sizeof(id), "ev:%s", in->busid);
             d = pkm_dev_add(m, id, in->busid, PKDEV_HID, 0, 0, in->name);
@@ -190,7 +190,7 @@ static void attach_captured(struct pkmodel *m,
             }
         } else if (!strcmp(d->name, d->busid) &&
                    strncmp(d->name, in->name, sizeof(d->name))) {
-            /* pas de chaîne product en sysfs : prendre le nom evdev */
+            /* no product string in sysfs: take the evdev name */
             snprintf(d->name, sizeof(d->name), "%s", in->name);
         }
         d->captured = 1;
@@ -198,11 +198,11 @@ static void attach_captured(struct pkmodel *m,
         for (int kind = 0; kind < PKFN_COUNT; kind++) {
             if (!(in->fns & (1u << kind))) continue;
             char fid[PKM_ID_LEN];
-            /* L'identité visible dans le graphe est celle du périphérique,
-             * pas eventX. Le busid ne sert qu'à rattacher l'evdev courant. */
+            /* The visible identity in the graph is the device's,
+             * not eventX. The busid only links the current evdev. */
             snprintf(fid, sizeof(fid), "%s:%s", d->id, pkfn_name(kind));
-            /* déduplique : plusieurs noeuds evdev, même fonction ;
-             * primary est un OU sur les noeuds qui portent la fonction */
+            /* deduplicate: several evdev nodes, same function;
+             * primary is an OR over the nodes carrying the function */
             int k;
             for (k = 0; k < m->fn_count; k++)
                 if (m->fn[k].active && !strcmp(m->fn[k].id, fid)) break;
@@ -212,9 +212,9 @@ static void attach_captured(struct pkmodel *m,
             if (f && (in->fns_primary & (1u << kind))) f->primary = 1;
         }
     }
-    /* périphérique spécialiste : aucun noeud ne revendique une fonction
-     * primaire → tout exposer (sinon un périphérique réel n'aurait aucun
-     * port affiché) */
+    /* specialist device: no node claims a primary
+     * function → expose everything (otherwise a real device
+     * would show no port) */
     for (int di = 0; di < m->dev_count; di++) {
         if (!m->dev[di].active || !m->dev[di].captured) continue;
         int has_primary = 0, first = -1, last = -1;
@@ -244,19 +244,19 @@ static void attach_router(struct pkmodel *m, const struct pkrouter *r)
                                   rp->name[0] ? rp->name : rp->id, "");
         if (!p) continue;
         p->online = 1;
-        /* usb-pico n'est pas une capacité du pc : le pont physique peut
-         * être rebranché vers n'importe quel destinataire (usb_owner) */
+        /* usb-pico is not a pc capability: the physical bridge can
+         * be replugged to any receiver (usb_owner) */
         p->transports_mask = (1u << PKT_USB_PICO);
-        /* capacité = endpoint configuré, même désactivé (enabled reflète
-         * le référencement par une liaison, pas l'existence du transport) */
+        /* capability = configured endpoint, even disabled (enabled reflects
+         * being referenced by a link, not transport existence) */
         for (int e = 0; e < rp->ep_count; e++) {
             int t = rp->ep[e].type;
             if (t >= 0 && t < PKRT_TYPE_COUNT)
                 p->transports_mask |= (1u << rt_to_pkt[t]);
         }
     }
-    /* plus de projection du routeur historique : le graphe déclaré est la
-     * source de vérité, pkm_project marque ensuite ce qui est exécuté. */
+    /* no more projection of the historical router: the declared graph
+     * is the source of truth, pkm_project then marks what executes. */
 }
 
 static int transport_from_name(const char *name)
@@ -327,8 +327,8 @@ void pkg_build(struct pkmodel *m,
     attach_captured(m, inputs, n_inputs);
     attach_router(m, router);
     attach_configured_aggregators(m, cfg);
-    /* projection graphe → routes effectives : chaque liaison reçoit un
-     * pstatus (active/fallback/standby/unavailable) selon l'état réel */
+    /* graph → effective routes projection: each link gets a
+     * pstatus (active/fallback/standby/unavailable) from real state */
     struct pkm_env env = {
         .usb_owner_pc = -1,
         .usb_healthy = (uint8_t)st->uart_ok,
@@ -448,8 +448,8 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                       i ? "," : "", p->id, esc, addr, os, p->transports_mask, p->online);
         if (n >= cap) return -1;
     }
-    /* détails routeur (endpoints, états) pour l'inspecteur — le champ
-     * mode reste émis pour compat, il vaut désormais toujours "graph" */
+    /* router details (endpoints, states) for the inspector — the mode
+     * field is still emitted for compat, it is now always "graph" */
     n += snprintf(buf + n, cap - n, "],\"router\":{\"mode\":\"graph\","
                   "\"active_pc\":\"%s\",\"usb_healthy\":%d,\"pcs\":[",
                   r->active_pc, st->uart_ok);
@@ -492,7 +492,7 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             if (n >= cap) return -1;
         }
     }
-    /* matrices de compatibilité — source de vérité côté frontend aussi */
+    /* compatibility matrices — frontend source of truth too */
     n += snprintf(buf + n, cap - n, "],\"caps\":{\"fn\":[");
     for (int f = 0; f < PKFN_COUNT; f++) {
         n += snprintf(buf + n, cap - n, "%s[", f ? "," : "");

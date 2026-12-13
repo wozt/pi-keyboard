@@ -13,4 +13,4 @@ gcc -std=c11 -Wall -Wextra -Werror -O2 \
   "$ROOT/tests/test_pk_protocol.c" "$ROOT/common/protocol/src/pk_protocol.c" \
   -o "$ROOT/build/host/test_pk_protocol"
 "$ROOT/build/host/test_pk_protocol"
-echo "Composants Zero validés: pkflash, pkweb, tests protocole C"
+echo "Zero components validated: pkflash, pkweb, C protocol tests"

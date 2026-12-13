@@ -13,16 +13,16 @@ static uint32_t rd32le(const uint8_t *p) {
     return (uint32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24));
 }
 
-/* séquence monotique avec wraparound 16 bits : vrai si s est strictement
- * plus récent que ref (dans la fenêtre des 32768 derniers paquets) */
+/* monotonic sequence with 16-bit wraparound: true if s is strictly
+ * newer than ref (within the last 32768 packets window) */
 static int seq_newer(uint16_t s, uint16_t ref) {
     return (int16_t)(s - ref) > 0;
 }
 
-/* applique le suivi par type. retourne vrai si le paquet doit être
- * traité (séquence strictement plus récente pour ce type) et met à
- * jour la dernière séquence du type. release-all est une commande
- * idempotente : toujours traitée, non numérotée dans ce suivi. */
+/* applies per-type tracking. returns true if the packet should be
+ * processed (sequence strictly newer for this type) and updates
+ * the type's last sequence. release-all is an idempotent
+ * command: always processed, not numbered in this tracking. */
 static int accept_by_type(struct pkrecv_core *c, uint16_t *last_seq,
                           uint8_t type, uint16_t seq) {
     if (type == PKR_TYPE_RELEASE_ALL) return 1;
@@ -56,13 +56,13 @@ int pkrecv_process(struct pkrecv_core *c, const uint8_t *buf, size_t len,
     uint16_t *tracking;
 
     if (hdr == 7) {
-        /* v1 best-effort: pas d'identité, suivi partagé. les vieux
-         * récepteurs/émetteurs restent compatibles. */
+        /* v1 best-effort: no identity, shared tracking. old
+         * receivers/emitters stay compatible. */
         tracking = c->v1_last_seq;
     } else {
         emitter = rd32le(buf + 7);
         generation = rd32le(buf + 11);
-        /* retrouver ou créer la session de cet émetteur */
+        /* find or create this emitter's session */
         struct pkrecv_emitter *es = NULL;
         for (int i = 0; i < c->em_count; i++)
             if (c->em[i].valid && c->em[i].emitter == emitter) { es = &c->em[i]; break; }
@@ -76,10 +76,10 @@ int pkrecv_process(struct pkrecv_core *c, const uint8_t *buf, size_t len,
             c->sessions++;
             verdict = PKRECV_NEW_SESSION;
         } else if (generation != es->generation) {
-            /* la génération du daemon est strictement croissante (compteur
-             * persisté côté émetteur) : une génération inférieure est
-             * révolue, même si elle arrive après — paquets retardés ou
-             * redémarrage rapproché. supérieure = nouvelle session. */
+            /* the daemon generation is strictly increasing (counter
+             * persisted on the emitter): a lower generation is
+             * stale, even if it arrives later — delayed packets or
+             * close restart. higher = new session. */
             if ((int32_t)(generation - es->generation) < 0) {
                 c->stale++;
                 return PKRECV_DROP_STALE;

@@ -30,12 +30,12 @@
 #define HID_INSTANCE_KEYBOARD 0u
 #define HID_INSTANCE_CONSUMER 1u
 #define HID_INSTANCE_MOUSE 2u
-/* pas de timeout de maintien : l'absence de trafic uart n'est jamais une
- * instruction de relâchement — un état hid valide reste stable
- * indéfiniment. la resynchronisation d'état est explicite :
- * le daemon sonde le statut toutes les ~5 s ; si aucune trame valide
- * n'arrive pendant PK_LINK_GAP_US le lien est considéré perdu et le
- * premier octet reçu ensuite déclenche une demande d'état complet. */
+/* no hold timeout: the absence of uart traffic is never a
+ * release instruction — a valid hid state stays stable
+ * indefinitely. state resync is explicit:
+ * the daemon polls status every ~5 s; if no valid frame
+ * arrives for PK_LINK_GAP_US the link is considered lost and the
+ * first byte received afterwards triggers a full-state request. */
 #define PK_LINK_GAP_US 10000000u
 #define PK_SYNC_RETRY_US 1000000u
 #define PK_BOOT_VALIDATE_MS 5000u
@@ -62,7 +62,7 @@ static bool mouse_dirty;
 static bool mouse_active;
 static bool consumer_dirty;
 static uint32_t last_hid_rx_us;
-static uint32_t last_link_rx_us;    /* toute trame uart valide reçue */
+static uint32_t last_link_rx_us;    /* any valid uart frame received */
 static bool peer_seen;
 static bool sync_request_due;
 static uint32_t last_sync_req_us;
@@ -73,9 +73,9 @@ static uint32_t hid_rx_timestamp_us;
 static bool boot_validated;
 static bool reboot_to_update;
 static bool reboot_normal_pending;
-/* diagnostic boot: étape courante en scratch[1] — survit au reset
- * watchdog; le boot suivant la relit pour rapporter où
- * le boot précédent a mouru. */
+/* boot diagnostic: current step in scratch[1] — survives a
+ * watchdog reset; the next boot reads it to report where
+ * the previous boot died. */
 static uint32_t prev_boot_stage;
 static uint32_t prev_panic_stage;
 static int8_t active_partition = -1;
@@ -91,7 +91,7 @@ static __attribute__((aligned(4))) uint8_t rom_workarea[4096];
  */
 static volatile uint32_t led_mode_shared;
 static bool led_core1_available;
-static volatile int cyw_init_rc = -1;   /* rc de cyw43_arch_init — exposé dans GET_STATUS */
+static volatile int cyw_init_rc = -1;   /* cyw43_arch_init rc — exposed in GET_STATUS */
 static void boot_stage(uint32_t stage);
 #define PK_STAGE_VALIDATED   0x10u
 #define PK_STAGE_CYW43_PRE   0x12u
@@ -102,10 +102,10 @@ static void boot_stage(uint32_t stage);
 #define LED_PWM_PERIOD_MS 10u
 
 static void led_core1_main(void) {
-    /* init cyw43 sur core1, pour la led uniquement — le chemin radio
-     * (0004-D) a été retiré: aucune association, aucun trafic réseau.
-     * le spi cyw43 bloque jusqu'à ~1ms par transaction — incompatible
-     * avec le chemin critique usb de core0. */
+    /* cyw43 init on core1, for the led only — the radio path
+     * (0004-D) was removed: no association, no network traffic.
+     * cyw43 spi blocks up to ~1ms per transaction — incompatible
+     * with core0's usb critical path. */
     boot_stage(PK_STAGE_CYW43_PRE);
     cyw_init_rc = cyw43_arch_init();
     boot_stage(PK_STAGE_CYW43_POST);
@@ -114,7 +114,7 @@ static void led_core1_main(void) {
     for (;;) {
         uint32_t mode = led_mode_shared;
         uint32_t on_ms = 0;
-        if (mode == 1u) on_ms = LED_PWM_PERIOD_MS; /* solid: immunise au blocage du poll */
+        if (mode == 1u) on_ms = LED_PWM_PERIOD_MS; /* solid: immune to poll blocking */
         else if (mode == 2u) on_ms = 5u;    /* fast blink: 50% */
         else if (mode == 3u) on_ms = LED_PWM_PERIOD_MS; /* full */
         if (!led_core1_available) {
@@ -137,8 +137,8 @@ static void led_core1_main(void) {
             cyw43_arch_lwip_end();
             value = true;
         }
-        /* mode led solide: pas de cadence pwm necessaire — le cyw43
-         * n'a plus rien à poller, on dort le strict minimum */
+        /* solid led mode: no pwm cadence needed — the cyw43
+         * has nothing left to poll, we sleep the bare minimum */
         sleep_ms(mode == 1u ? LED_PWM_PERIOD_MS : on_ms);
         if (on_ms < LED_PWM_PERIOD_MS) {
             if (value) {
@@ -169,9 +169,9 @@ static void neutral_keyboard(void) {
     consumer_active = false;
 }
 
-/* libération générale de tous les contrôles — uniquement sur ordre
- * explicite (PK_MSG_HID_RELEASE_ALL) ou remontée usb, jamais sur un
- * simple délai sans trafic */
+/* release all controls — only on explicit command
+ * (PK_MSG_HID_RELEASE_ALL) or usb remount, never on a
+ * mere traffic-less delay */
 static void release_all_controls(void) {
     neutral_keyboard();
     memset(mouse_report, 0, sizeof(mouse_report));
@@ -180,9 +180,9 @@ static void release_all_controls(void) {
     hid_timeouts++;
 }
 
-/* demande au zero l'état hid complet (touche réellement maintenue) —
- * émis au boot jusqu'à la première trame reçue, à la remontée usb et à
- * la reprise du lien uart après un silence */
+/* ask the zero for the full hid state (actually-held keys) —
+ * sent at boot until the first received frame, on usb remount and
+ * on uart link recovery after a silence */
 static void request_hid_sync(void) {
     pk_uart_send(PK_MSG_HID_SYNC_REQUEST, 0, NULL, 0);
     tx_frames++;
@@ -305,25 +305,26 @@ static void bootctl_write_update_trampoline(void *param) {
     bootctl_write_result = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_UPDATE, 1, slot, 0);
 }
 
-/* entrée en mise à jour sans aucune écriture flash à chaud: un drapeau
- * est posé dans un registre scratch du watchdog (préservé au reboot,
- * scratch 0-3 réservés à l'application), puis on redémarre. au boot,
- * AVANT le lancement de core1, l'application consomme le drapeau et
- * écrit la demande par l'écriture directe de la validation boot — seul
- * chemin flash éprouvé sur matériel. historique: le lockout multicore
- * échouait (NACK 6) dès que core1 fait vivre le cyw43, et réinitialiser
- * core1 en plein trafic spi laissait un verrou tenu: core0 figé. */
+/* update entry with no hot flash write: a flag
+ * is set in a watchdog scratch register (preserved across reboot,
+ * scratch 0-3 reserved to the application), then we reboot. at boot,
+ * BEFORE core1 launches, the application consumes the flag and
+ * writes the request via direct boot-validation write — the only
+ * flash path proven on hardware. history: the multicore lockout
+ * failed (NACK 6) as soon as core1 runs the cyw43, and resetting
+ * core1 mid-spi-traffic left a held lock: core0 frozen. */
 #define PK_UPDATE_SCRATCH_MAGIC 0x504b5550u /* 'PKUP' */
 
 static void boot_stage(uint32_t stage) {
     watchdog_hw->scratch[1] = stage;
 }
 
-/* PICO_PANIC_FUNCTION: tout panic/assert du sdk (y compris les stubs
- * weak « no ethernet » du driver cyw43, le hardfault handler, etc.) doit
- * redémarrer la puce au lieu de figer un cœur en boucle — un panic sur
- * core1 laissait core0 vivant mais sans led ni wi-fi; un panic sur core0
- * figeait tout sans que le watchdog (nourri nulle part) ne réagisse. */
+/* PICO_PANIC_FUNCTION: any sdk panic/assert (including the
+ * weak "no ethernet" stubs of the cyw43 driver, the hardfault
+ * handler, etc.) must reboot the chip instead of freezing a core
+ * in a loop — a panic on core1 left core0 alive but with no led
+ * or wi-fi; a panic on core0 froze everything with the watchdog
+ * (fed nowhere) never reacting. */
 void __attribute__((noreturn)) pk_panic(const char *fmt, ...) {
     (void)fmt;
     watchdog_hw->scratch[2] = watchdog_hw->scratch[1] | 0x80000000u;
@@ -337,7 +338,7 @@ static void enter_update_mode(uint16_t sequence) {
     reboot_to_update = true;
 }
 
-/* appelé au boot, core1 non lancé: aucun accès flash concurrent */
+/* called at boot, core1 not started: no concurrent flash access */
 static void consume_update_request(void) {
     if (watchdog_hw->scratch[0] != PK_UPDATE_SCRATCH_MAGIC) return;
     watchdog_hw->scratch[0] = 0;
@@ -395,10 +396,10 @@ static uint8_t keyboard_leds;
 static void handle_frame(void *context, const pk_frame_t *frame) {
     (void)context;
     rx_frames++;
-    /* reprise du lien après un silence prolongé : l'état hid peut avoir
-     * divergé (relâchements perdus pendant la coupure) → resync complet.
-     * une trame corrompue n'atteint jamais ce point, donc ne peut pas
-     * prolonger artificiellement la fenêtre de silence. */
+    /* link recovery after a long silence: the hid state may have
+     * diverged (releases lost during the cut) → full resync.
+     * a corrupted frame never reaches this point, so it cannot
+     * artificially extend the silence window. */
     uint32_t rx_now = time_us_32();
     if (peer_seen && (uint32_t)(rx_now - last_link_rx_us) > PK_LINK_GAP_US)
         sync_request_due = true;
@@ -505,8 +506,8 @@ static void handle_error(void *context, uint8_t error) {
 
 void tud_mount_cb(void) {
     release_all_controls();
-    /* l'hôte repart sur un état vierge : redemander l'état physique
-     * courant au zero (une touche encore maintenue se repose proprement) */
+    /* the host restarts on a clean state: ask the zero for the current
+     * physical state again (a still-held key re-presses cleanly) */
     sync_request_due = true;
 }
 
@@ -562,8 +563,8 @@ uint8_t tud_hid_get_protocol_cb(uint8_t instance) {
 }
 
 int main(void) {
-    /* diagnostic: relit l'étape atteinte par le boot précédent avant de
-     * poser la nôtre — survit au reset watchdog */
+    /* diagnostic: reads the step reached by the previous boot before
+     * writing ours — survives a watchdog reset */
     prev_boot_stage = watchdog_hw->scratch[1];
     prev_panic_stage = watchdog_hw->scratch[2];
     watchdog_hw->scratch[1] = 0;
@@ -625,9 +626,9 @@ int main(void) {
         uint32_t iter_cost = time_us_32() - t0;
         if (iter_cost > loop_led_max_us) loop_led_max_us = iter_cost;
 
-        /* resynchronisation explicite : au boot jusqu'à la première trame
-         * valide reçue, puis uniquement sur événement (reprise du lien
-         * uart après silence, remontée usb). aucun timeout de maintien. */
+        /* explicit resync: at boot until the first valid
+         * frame received, then only on events (uart link recovery
+         * after silence, usb remount). no hold timeout. */
         if (sync_request_due ||
             (!peer_seen && (uint32_t)(time_us_32() - last_sync_req_us) > PK_SYNC_RETRY_US)) {
             request_hid_sync();

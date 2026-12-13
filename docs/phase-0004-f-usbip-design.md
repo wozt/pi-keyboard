@@ -1,207 +1,208 @@
-# 0004-F — USB/IP hybride sur le Zero : étude et architecture
+# 0004-F — Hybrid USB/IP on the Zero: study and architecture
 
-**Date** : 13 déc. 2026 — sous-phase 0004-F1 (inventaire + faisabilité).
-**Règle** : le Pico reste un pont USB HID filaire pur ; tout USB/IP vit sur
-le Zero 2 W.
+**Date**: Dec 13, 2026 — sub-phase 0004-F1 (inventory + feasibility).
+**Rule**: the Pico remains a pure wired USB HID bridge; all USB/IP lives on
+the Zero 2 W.
 
 ---
 
-## 1. État du noyau (mesuré, pas supposé)
+## 1. Kernel state (measured, not assumed)
 
-Noyau : `6.18.65+rpt-rpi-v8` (Raspberry Pi OS / Debian 13 trixie, aarch64).
+Kernel: `6.18.65+rpt-rpi-v8` (Raspberry Pi OS / Debian 13 trixie, aarch64).
 
-| Fonction | Config | État sur le Zero |
+| Feature | Config | State on the Zero |
 |---|---|---|
-| `CONFIG_USBIP_CORE` | `=m` | `usbip-core.ko.xz` présent, **chargé** |
-| `CONFIG_USBIP_HOST` | `=m` | `usbip-host.ko.xz` présent, **chargé** |
-| `CONFIG_USBIP_VHCI_HCD` | `=m` | `usbip-vhci-hcd` — côté PC seulement |
-| `CONFIG_USBIP_VUDC` | `=m` | `usbip-vudc.ko.xz` présent, **chargé** → `usbip-vudc.0` actif |
-| `CONFIG_USB_LIBCOMPOSITE` | `=m` | chargé → `/sys/kernel/config/usb_gadget/` |
-| `CONFIG_USB_F_HID` | `=m` | chargé |
-| `CONFIG_USB_CONFIGFS` | `=m` | chargé |
-| `CONFIG_USB_GADGETFS` | `=m` | présent (non requis) |
-| `CONFIG_USB_DUMMY_HCD` | **non compilé** | absent — **non requis** (VUDC le remplace) |
-| `CONFIG_INPUT_UINPUT` | `=m` | chargé (injection pkrecv/pkbt) |
-| dwc2 / dwc_otg | `=y` host | l'unique port USB du Zero sert d'hôte — gadget physique impossible |
+| `CONFIG_USBIP_CORE` | `=m` | `usbip-core.ko.xz` present, **loaded** |
+| `CONFIG_USBIP_HOST` | `=m` | `usbip-host.ko.xz` present, **loaded** |
+| `CONFIG_USBIP_VHCI_HCD` | `=m` | `usbip-vhci-hcd` — PC side only |
+| `CONFIG_USBIP_VUDC` | `=m` | `usbip-vudc.ko.xz` present, **loaded** → `usbip-vudc.0` active |
+| `CONFIG_USB_LIBCOMPOSITE` | `=m` | loaded → `/sys/kernel/config/usb_gadget/` |
+| `CONFIG_USB_F_HID` | `=m` | loaded |
+| `CONFIG_USB_CONFIGFS` | `=m` | loaded |
+| `CONFIG_USB_GADGETFS` | `=m` | present (not required) |
+| `CONFIG_USB_DUMMY_HCD` | **not compiled** | absent — **not required** (VUDC replaces it) |
+| `CONFIG_INPUT_UINPUT` | `=m` | loaded (pkrecv/pkbt injection) |
+| dwc2 / dwc_otg | `=y` host | the Zero's only USB port acts as host — physical gadget impossible |
 
-**Conclusion majeure** : aucune compilation de module noyau nécessaire.
-Le noyau rpi stock fournit le chemin complet. Seul le paquet userspace
-`usbip` (usbipd + cli, `1:2.0+6.18.65-1+rpt1` dans les dépôts rpi) manque.
+**Major conclusion**: no kernel module compilation needed.
+The stock rpi kernel provides the full path. Only the userspace
+`usbip` package (usbipd + cli, `1:2.0+6.18.65-1+rpt1` in the rpi repos)
+is missing.
 
-## 2. Architecture A — export réel (usbip-host)
+## 2. Architecture A — real export (usbip-host)
 
 ```
-périph. physique ──unbind usbhid──> usbip-host ──> usbipd:3240 ──> réseau
-PC linux : usbip attach -r zero -b 1-1.2  →  vhci_hcd → vrai périph. USB local
+physical device ──unbind usbhid──> usbip-host ──> usbipd:3240 ──> network
+linux PC: usbip attach -r zero -b 1-1.2  →  vhci_hcd → real local USB device
 ```
 
-- `usbip bind -b <busid>` détache le pilote local et passe le périphérique
-  sous `usbip-host` ; le PC distant énumère le **vrai périphérique**
-  (descripteurs, interfaces, rapports natifs — vibration, LED… tout ce que
-  les pilotes Linux du PC gèrent).
-- Exclusivité obligatoire : un périphérique bindé n'a plus de pilote local,
-  le daemon ne doit plus le lire. Machine à états
+- `usbip bind -b <busid>` detaches the local driver and puts the device
+  under `usbip-host`; the remote PC enumerates the **real device**
+  (descriptors, interfaces, native reports — vibration, LED… everything
+  the PC's Linux drivers handle).
+- Mandatory exclusivity: a bound device has no local driver left,
+  the daemon must no longer read it. State machine
   `AVAILABLE → PREPARING → EXPORTED → ATTACHED → RELEASING → AVAILABLE`.
-- `usbip unbind` restaure le périphérique local.
-- Attachement possible depuis tout PC Linux avec `vhci_hcd` + `usbip`.
+- `usbip unbind` restores the local device.
+- Attach possible from any Linux PC with `vhci_hcd` + `usbip`.
 
-## 3. Architecture B — export virtuel (configfs gadget → VUDC → usbip)
+## 3. Architecture B — virtual export (configfs gadget → VUDC → usbip)
 
 ```
-événements evdev ──> daemon pk ──> /dev/hidgN ──> gadget usb_f_hid
-      bindé à usbip-vudc.0 ──> usbipd:3240 ──> réseau
-PC linux : usbip attach -r zero -d usbip-vudc.0
-      → vhci_hcd → périphérique USB HID réel côté PC
+evdev events ──> pk daemon ──> /dev/hidgN ──> usb_f_hid gadget
+      bound to usbip-vudc.0 ──> usbipd:3240 ──> network
+linux PC: usbip attach -r zero -d usbip-vudc.0
+      → vhci_hcd → real USB HID device on the PC side
 ```
 
-**C'est un vrai USB/IP** : le PC voit un périphérique USB standard
-énuméré par son propre noyau — pas un flux UDP propriétaire ni un uinput
-distant. La part « virtuelle » est côté Zero (configfs + `usb_f_hid`).
+**This is real USB/IP**: the PC sees a standard USB device
+enumerated by its own kernel — not a proprietary UDP stream or a remote
+uinput. The "virtual" part is on the Zero side (configfs + `usb_f_hid`).
 
-Prototype F1 exécuté sur le Zero (résultat : succès) :
+F1 prototype run on the Zero (result: success):
 
 ```
 modprobe usbip-core usbip-host usbip-vudc libcomposite usb_f_hid
 # → /sys/class/udc/usbip-vudc.0 + /sys/kernel/config/usb_gadget/
-# gadget hid.usb0 (descripteur clavier 6KRO de test) bindé à usbip-vudc.0
-# → /dev/hidg0 créé — le gadget est prêt à être exporté par usbipd
+# hid.usb0 gadget (test 6KRO keyboard descriptor) bound to usbip-vudc.0
+# → /dev/hidg0 created — the gadget is ready to be exported by usbipd
 ```
 
-Points techniques mesurés :
+Measured technical points:
 
-- `usbip-vudc` crée un UDC virtuel par instance (`usbip-vudc.N`) ;
-  chaque gadget bindé devient un périphérique exportable distinct —
-  c'est ce qui permet les modes composite / séparé / individuel
-  (un gadget par présentation, des UDC créés à la demande via
-  `usbip vudc -c` ou module param).
-- Le gadget n'apparaît **pas** dans `/sys/bus/usb/devices` local : il
-  n'existe que pour l'export — conforme au design (le PC distant énumère).
-- `/dev/hidgN` est le canal de rapports : écriture = input report vers
-  l'hôte, lecture = output report (LED clavier, rumble manette).
-- `report_length` = taille du descripteur de rapport d'entrée ;
-  plusieurs fonctions `hid.usbN` dans un gadget = interfaces HID
-  composites (clavier + souris + consumer dans un seul périphérique).
+- `usbip-vudc` creates one virtual UDC per instance (`usbip-vudc.N`);
+  each bound gadget becomes a distinct exportable device —
+  this is what enables composite / split / individual modes
+  (one gadget per presentation, UDCs created on demand via
+  `usbip vudc -c` or module param).
+- The gadget does **not** appear in local `/sys/bus/usb/devices`: it
+  only exists for export — by design (the remote PC enumerates).
+- `/dev/hidgN` is the report channel: write = input report to
+  the host, read = output report (keyboard LED, gamepad rumble).
+- `report_length` = input report descriptor size;
+  several `hid.usbN` functions in one gadget = composite HID
+  interfaces (keyboard + mouse + consumer in a single device).
 
-## 4. Ce que permet chaque mode (section 5 du ticket)
+## 4. What each mode enables (ticket section 5)
 
-| Présentation | Implémentation |
+| Presentation | Implementation |
 |---|---|
-| A — composite | 1 gadget, 3 fonctions `hid.usb0/1/2` (kbd NKRO + souris + consumer) |
-| B — séparé | 2 gadgets sur 2 UDC vudc (kbd[+-consumer] / souris) |
-| C — individuel | 3 gadgets sur 3 UDC vudc |
-| réel | `usbip bind` du périphérique physique entier (composite inclus — les interfaces d'un même boîtier ne se séparent pas) |
+| A — composite | 1 gadget, 3 `hid.usb0/1/2` functions (NKRO kbd + mouse + consumer) |
+| B — split | 2 gadgets on 2 vudc UDCs (kbd[+consumer] / mouse) |
+| C — individual | 3 gadgets on 3 vudc UDCs |
+| real | `usbip bind` of the whole physical device (composite included — a box's interfaces cannot be split) |
 
-Les descripteurs HID du firmware Pico (NKRO bitmap, souris, consumer)
-sont réutilisables tels quels dans `report_desc` — maturité éprouvée.
+The Pico firmware's HID descriptors (NKRO bitmap, mouse, consumer)
+are reusable as-is in `report_desc` — proven maturity.
 
-## 5. Inventaire — identifiants stables
+## 5. Inventory — stable identifiers
 
-Source : `/sys/bus/usb/devices/<bus>-<port>/` — le `busid` (`1-1.2`) est
-l'identifiant stable (topologique, survit aux renumérations `eventX`).
-Champs sysfs : `idVendor/idProduct/product/manufacturer`,
-`bDeviceClass`, `*:1.0` interfaces + `bInterfaceClass`, `driver` lié,
-`authorized`, `devnum` (éphémère — jamais persisté).
+Source: `/sys/bus/usb/devices/<bus>-<port>/` — the `busid` (`1-1.2`) is
+the stable identifier (topological, survives `eventX` renumbering).
+sysfs fields: `idVendor/idProduct/product/manufacturer`,
+`bDeviceClass`, `*:1.0` interfaces + `bInterfaceClass`, bound `driver`,
+`authorized`, `devnum` (ephemeral — never persisted).
 
-Exclure : `usb1` (root hub dwc_otg), `1-1` (hub externe Terminus —
-non exportable en réel car ses enfants deviennent orphelins ; listé
-« non éligible » avec raison), tout périphérique sans pilote détachable.
+Exclude: `usb1` (dwc_otg root hub), `1-1` (Terminus external hub —
+not exportable as real since its children become orphans; listed
+"not eligible" with reason), any device without a detachable driver.
 
-État actuel du banc :
+Current bench state:
 
-| busid | VID:PID | rôle | mode candidat |
+| busid | VID:PID | role | candidate mode |
 |---|---|---|---|
-| 1-1.1 | 320f:505b | Evision RGB Keyboard (2 if HID) | virtuel |
-| 1-1.2 | 045e:0b12 | Xbox Controller (xpad, if1/2 non bindées) | **réel** (natif complet) ou virtuel |
-| 1-1.4 | 046d:c534 | Logitech Nano Receiver (kbd+souris, 2 if) | virtuel ; réel = export du récepteur entier |
+| 1-1.1 | 320f:505b | Evision RGB Keyboard (2 HID ifs) | virtual |
+| 1-1.2 | 045e:0b12 | Xbox Controller (xpad, if1/2 unbound) | **real** (full native) or virtual |
+| 1-1.4 | 046d:c534 | Logitech Nano Receiver (kbd+mouse, 2 ifs) | virtual; real = export of the whole receiver |
 
-## 6. Limites connues d'USB/IP standard
+## 6. Known limits of standard USB/IP
 
-- **Pas de chiffrement ni d'authentification** : port TCP 3240 en clair.
-  Restriction nécessaire par hôte (`usbip` n'en a pas nativement →
-  règle nftables par IP source, ou écoute loopback + tunnel SSH).
-- `usbip attach` côté PC exige root/vhci — compagnon GTK via
-  `pkexec`/polkit règle limitée (jamais de shell arbitraire).
-- Latence : TCP + schedule USB → attendu > UDP léger. Mesure en F3.
-- Reconnexion : `ATTACHED` perdu ≠ périphérique détruit — le gadget vudc
-  survit ; côté réel, `bind` persiste tant que `usbipd` vit.
+- **No encryption or authentication**: TCP port 3240 in clear text.
+  Per-host restriction required (`usbip` has none natively →
+  nftables rule by source IP, or loopback listen + SSH tunnel).
+- `usbip attach` on the PC requires root/vhci — GTK companion via
+  `pkexec`/limited polkit rule (never an arbitrary shell).
+- Latency: TCP + USB schedule → expected > light UDP. Measure in F3.
+- Reconnection: lost `ATTACHED` ≠ destroyed device — the vudc gadget
+  survives; on the real side, `bind` persists while `usbipd` lives.
 
-## 7. Séquence d'activation prévue (une fois `usbip` installé)
+## 7. Planned activation sequence (once `usbip` is installed)
 
 ```
 apt install usbip                       # userspace: usbipd + cli
 modprobe usbip-core usbip-host usbip-vudc libcomposite usb_f_hid
-# virtuel : configfs gadget → UDC usbip-vudc.N → usbipd -D exporte auto
-# réel    : usbip bind -b 1-1.2 → usbipd -D
-# PC      : modprobe vhci-hcd && usbip attach -r <zero> -d <busid|vudc>
+# virtual: configfs gadget → UDC usbip-vudc.N → usbipd -D exports automatically
+# real   : usbip bind -b 1-1.2 → usbipd -D
+# PC     : modprobe vhci-hcd && usbip attach -r <zero> -d <busid|vudc>
 ```
 
-Le daemon gérera configfs + bind via whitelist interne (jamais de shell
-depuis le web). Retour arrière : `usbip unbind` / suppression du gadget
-configfs + `rmmod` — aucun changement persistant noyau.
+The daemon will manage configfs + bind via an internal whitelist (never
+a shell from the web). Rollback: `usbip unbind` / configfs gadget
+removal + `rmmod` — no persistent kernel change.
 
-## 8. Validation F2 — export réel de bout en bout (13 déc.)
+## 8. F2 validation — end-to-end real export (Dec 13)
 
-Test réel exécuté sur la manette Xbox (`045e:0b12`, périphérique de
-test non critique) :
+Real test run on the Xbox controller (`045e:0b12`, non-critical test
+device):
 
 ```
 zero : apt install usbip && usbipd -D
-zero : usbip bind -b 1-1.2          # xpad libéré, usbip-host claim
+zero : usbip bind -b 1-1.2          # xpad released, usbip-host claims
 pc   : usbip attach -r <zero> -b 1-1.2
 ```
 
-Résultat mesuré côté PC : `Bus 007 Dev 013: ID 045e:0b12`, pilote
-**xpad natif**, `js1` + `event258`, `Phys=usb-vhci_hcd.0-1` — vrai
-périphérique USB avec toutes les interfaces originales.
+Measured result on the PC: `Bus 007 Dev 013: ID 045e:0b12`, native
+**xpad driver**, `js1` + `event258`, `Phys=usb-vhci_hcd.0-1` — real
+USB device with all original interfaces.
 
-Cycle inverse : `usbip detach -p 00` + `usbip unbind -b 1-1.2` →
-reset → xpad reclaim → périphérique local restauré. **Rollback natif.**
+Reverse cycle: `usbip detach -p 00` + `usbip unbind -b 1-1.2` →
+reset → xpad reclaims → local device restored. **Native rollback.**
 
-**Piège identifié — fenêtre post-bind** : après `usbip bind`,
-usbip-host effectue un reset ~1,3 s plus tard ; sans attach tenant
-le périphérique, la re-énumération retombe sur les pilotes locaux.
-Conséquences pour la machine à états :
-- `bind` et l'invitation d'attach doivent être coordonnés — l'état
-  `EXPORTED` sans `ATTACHED` rapide retombe implicitement en local
-  (comportement sûr : jamais de périphérique orphelin exporté).
-- Le daemon devra surveiller `driver==usbip-host` + `stub up` dans
-  dmesg/udev plutôt que de se fier à `usbip bind` seul.
-- `usbip list -r` ne liste un périphérique que pendant qu'il est
-  effectivement claimé par usbip-host.
+**Identified trap — post-bind window**: after `usbip bind`,
+usbip-host performs a reset ~1.3 s later; with no attach holding
+the device, re-enumeration falls back to local drivers.
+Consequences for the state machine:
+- `bind` and the attach invitation must be coordinated — the
+  `EXPORTED` state without a fast `ATTACHED` implicitly falls back
+  to local (safe behavior: never an orphaned exported device).
+- The daemon will have to watch `driver==usbip-host` + `stub up` in
+  dmesg/udev rather than trusting `usbip bind` alone.
+- `usbip list -r` only lists a device while it is actually
+  claimed by usbip-host.
 
-Versionnés : usbip-utils 2.0 des deux côtés (zero rpi 6.18, pc 6.12) —
-interopérable sans friction.
+Versions: usbip-utils 2.0 on both sides (zero rpi 6.18, pc 6.12) —
+frictionless interop.
 
-## 9. Validation F3 — export virtuel de bout en bout (13 déc.)
+## 9. F3 validation — end-to-end virtual export (Dec 13)
 
-**Point d'architecture découvert** : `usbipd` a deux modes —
-`-D` (host : périphériques physiques bindés, port 3240) et
-`-e` (device : gadgets vudc, **port dédié** ex. `-t 3250`).
-Deux instances requises pour un service hybride.
+**Discovered architecture point**: `usbipd` has two modes —
+`-D` (host: bound physical devices, port 3240) and
+`-e` (device: vudc gadgets, **dedicated port** e.g. `-t 3250`).
+Two instances required for a hybrid service.
 
-Gadget de test `pkkbd` (1 fonction `hid.usb0`, descripteur NKRO 17 o
-byte-pour-byte identique au firmware Pico, `protocol=0`/`subclass=0`,
-`report_length=17`, VID:PID `1209:0005`) bindé à `usbip-vudc.0` :
+Test `pkkbd` gadget (1 `hid.usb0` function, 17-byte NKRO descriptor
+byte-for-byte identical to the Pico firmware, `protocol=0`/`subclass=0`,
+`report_length=17`, VID:PID `1209:0005`) bound to `usbip-vudc.0`:
 
 ```
 pc : usbip --tcp-port 3250 attach -r <zero> -d usbip-vudc.0
-   → Bus 007 Dev 017: ID 1209:0005, interfaces usbhid réelles
-zero: cat report17.bin > /dev/hidg0   # bitmap bit4 = usage 4 = 'a'
+   → Bus 007 Dev 017: ID 1209:0005, real usbhid interfaces
+zero: cat report17.bin > /dev/hidg0   # bit4 bitmap = usage 4 = 'a'
 pc : evdev → MSC_SCAN 0x70004 + EV_KEY KEY_A(0x1e) press, autorepeat,
-   release — décodage conforme, OS gère la répétition nativement
+   release — correct decoding, OS handles repeat natively
 ```
 
-**Le mode virtuel B est prouvé : un vrai périphérique USB HID côté PC,
-transporté par USB/IP standard — pas un protocole propriétaire.**
+**Virtual mode B is proven: a real USB HID device on the PC,
+carried by standard USB/IP — not a proprietary protocol.**
 
-Pièges mesurés (à intégrer dans le daemon) :
-- `sh` (dash) n'interprète pas `\xNN` — toujours écrire les rapports en
-  binaire via `write()` C, jamais `printf` shell.
-- Un `write()` de taille ≠ `report_length` désynchronise la file
-  f_hid — toujours émettre exactement `report_length` octets.
-- Gadget impossible à débinder (`UDC`) pendant un attach actif —
-  ordre obligatoire : `detach` pc → `""` > UDC → modification → rebind.
-- `usbip detach` côté pc libère le port ; `usbip unbind` côté zero
-  restaure les pilotes locaux (retour arrière propre).
-- `usbip-vudc` crée `usbip-vudc.0` par défaut ; des instances
-  supplémentaires permettent les modes séparé/individuel.
+Measured traps (to integrate into the daemon):
+- `sh` (dash) does not interpret `\xNN` — always write reports in
+  binary via C `write()`, never shell `printf`.
+- A `write()` sized ≠ `report_length` desynchronizes the f_hid
+  queue — always emit exactly `report_length` bytes.
+- Gadget cannot be unbound (`UDC`) during an active attach —
+  mandatory order: `detach` pc → `""` > UDC → modify → rebind.
+- PC-side `usbip detach` frees the port; zero-side `usbip unbind`
+  restores local drivers (clean rollback).
+- `usbip-vudc` creates `usbip-vudc.0` by default; additional
+  instances enable the split/individual modes.

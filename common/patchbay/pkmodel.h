@@ -1,9 +1,9 @@
-/* pkmodel — graphe de routage patchbay : périphériques, fonctions hid,
- * transports, pc et liaisons.
+/* pkmodel — patchbay routing graph: devices, hid functions,
+ * transports, pcs and links.
  *
- * logique pure (comme pkrouter) : pas d'I/O, pas d'allocation — le daemon
- * alimente l'état observé, le moteur valide les liaisons demandées.
- * sérialisable pour l'API web et la persistance de configuration. */
+ * pure logic (like pkrouter): no I/O, no allocation — the daemon
+ * feeds observed state, the engine validates requested links.
+ * serializable for the web API and config persistence. */
 #ifndef PKMODEL_H
 #define PKMODEL_H
 
@@ -22,26 +22,26 @@
 #define PKM_ADDR_LEN   96
 #define PKM_REASON_LEN 96
 
-/* une fonction hid décodable — identifiée de façon stable
- * (<busid>:<kind> ex "1-1.4:mouse"), jamais par eventX */
+/* a decodable hid function — stably identified
+ * (<busid>:<kind> e.g. "1-1.4:mouse"), never by eventX */
 struct pkfn {
     char    id[PKM_ID_LEN];
     uint8_t kind;                 /* enum pkfn_kind */
-    uint8_t active;               /* slot utilisé */
-    uint8_t primary;              /* fonction réellement portée par le noeud */
-    int     dev;                  /* index du périphérique parent */
+    uint8_t active;               /* slot used */
+    uint8_t primary;              /* function actually carried by the node */
+    int     dev;                  /* parent device index */
     char    name[PKM_NAME_LEN];
 };
 
-/* Un agrégateur n'est pas un périphérique USB.  Il représente la
- * composition logique des rapports HID avant qu'un transport les expose.
- * Le moteur de production ne consomme pour l'instant que l'agrégateur de
- * compatibilité créé depuis la configuration historique. */
+/* An aggregator is not a USB device. It represents the
+ * logical composition of HID reports before a transport exposes them.
+ * The production engine currently only consumes the compatibility
+ * aggregator created from the historical configuration. */
 enum pkagg_profile {
-    PKAGG_HID_COMPOSITE = 0,  /* clavier + souris + consumer */
+    PKAGG_HID_COMPOSITE = 0,  /* keyboard + mouse + consumer */
     PKAGG_KEYBOARD,
     PKAGG_MOUSE,
-    PKAGG_GAMEPAD,            /* prévu, pas encore routable */
+    PKAGG_GAMEPAD,            /* planned, not routable yet */
     PKAGG_PROFILE_COUNT
 };
 
@@ -51,11 +51,11 @@ struct pkagg {
     uint8_t active;
     uint8_t enabled;
     uint8_t profile;           /* enum pkagg_profile */
-    uint8_t runtime;           /* 1 = appliqué par le routeur actuel */
+    uint8_t runtime;           /* 1 = applied by the current router */
 };
 
-/* fn == PKM_FN_WILDCARD : toutes les fonctions dont le type est accepté
- * par le profil de l'agrégateur (expansion au moment de la projection). */
+/* fn == PKM_FN_WILDCARD: all functions whose type is accepted
+ * by the aggregator's profile (expanded at projection time). */
 #define PKM_FN_WILDCARD (-2)
 
 struct pkagg_input {
@@ -65,7 +65,7 @@ struct pkagg_input {
 };
 
 struct pkdevice {
-    char    id[PKM_ID_LEN];       /* identité stable (serial ou vid:pid+chemin) */
+    char    id[PKM_ID_LEN];       /* stable identity (serial or vid:pid+path) */
     char    busid[PKM_ID_LEN];    /* chemin usb courant (ex "1-1.2") — volatile */
     uint8_t active;
     uint8_t cls;                  /* enum pkdev_class */
@@ -73,13 +73,13 @@ struct pkdevice {
     uint16_t vid, pid;
     uint8_t connected;
 
-    /* runtime observé par le daemon */
-    uint8_t captured;             /* capture evdev locale en cours */
+    /* runtime observed by the daemon */
+    uint8_t captured;             /* local evdev capture in progress */
     uint8_t usbip_state;          /* enum pkusbip_state */
-    uint8_t mounted;              /* volumes montés localement (storage) */
+    uint8_t mounted;              /* locally mounted volumes (storage) */
 };
 
-/* machine à états de l'export usb/ip réel */
+/* real usb/ip export state machine */
 enum pkusbip_state {
     PKU_NONE = 0,
     PKU_AVAILABLE,
@@ -96,35 +96,36 @@ struct pkpc {
     char    id[PKM_ID_LEN];
     char    name[PKM_NAME_LEN];
     char    addr[PKM_ADDR_LEN];   /* dns/ip */
-    char    os[24];               /* métadonnée déclarative */
+    char    os[24];               /* declarative metadata */
     uint8_t active;
     uint8_t online;
-    uint32_t transports_mask;     /* bit PKT_* : transports utilisables par ce pc */
+    uint32_t transports_mask;     /* PKT_* bits: transports usable by this pc */
 };
 
 #define PKM_LINK_ID_LEN 160         /* "<src>.<transport>><pc>" */
 
-/* une liaison du graphe : fonction → transport logique → pc,
- * ou périphérique entier → USBIP_REAL → pc */
+/* a graph link: function → logical transport → pc,
+ * or whole device → USBIP_REAL → pc */
 struct pklink {
     char    id[PKM_LINK_ID_LEN];
     uint8_t active;
     uint8_t transport;            /* enum pkt_transport */
-    uint8_t backup;               /* 1 = repli (pas d'injection simultanée) */
+    uint8_t backup;               /* 1 = fallback (no simultaneous injection) */
     int     fn;                   /* >=0 : source = fonction (logique) */
-    int     dev;                  /* >=0 : source = périphérique (brut) ;
-                                       toujours renseigné (dev de la fn) */
-    int     agg;                  /* >=0 : source = agrégateur HID */
-    int     pc;                   /* pc destinataire */
+    int     dev;                  /* >=0: source = device (raw);
+                                       always set (dev of the fn) */
+    int     agg;                  /* >=0: source = HID aggregator */
+    int     pc;                   /* destination pc */
     char    target[PKM_ADDR_LEN]; /* udp host:port, bt addr, usbip vudc… */
-    uint8_t proven;               /* retour de santé observé */
-    uint8_t runtime;              /* 1 = appliqué par le routeur actuel */
-    uint8_t pstatus;              /* enum pklink_status — décision projetée */
+    uint8_t proven;               /* observed health feedback */
+    uint8_t runtime;              /* 1 = applied by the current router */
+    uint8_t pstatus;              /* enum pklink_status — projected decision */
 };
 
-/* état projeté d'une liaison : la projection graphe→moteur distingue le
- * chemin effectivement emprunté (active/fallback) du chemin configuré en
- * attente (standby) ou inexécutable faute de backend (unavailable). */
+/* projected state of a link: the graph→engine projection distinguishes
+ * the actually-used path (active/fallback) from the configured
+ * waiting path (standby) or the unusable one for lack of a backend
+ * (unavailable). */
 enum pklink_status {
     PKLS_STANDBY = 0,
     PKLS_ACTIVE,
@@ -142,19 +143,19 @@ struct pkmodel {
     int dev_count, fn_count, agg_count, agg_input_count, pc_count, link_count;
 };
 
-/* codes de retour de la validation — chacun a un message expliqué */
+/* validation return codes — each has an explanatory message */
 enum pkl_rc {
     PKL_OK = 0,
-    PKL_OK_EXPERIMENTAL,        /* autorisé, transport expérimental */
+    PKL_OK_EXPERIMENTAL,        /* allowed, experimental transport */
     PKL_ERR_UNSUPPORTED,        /* matrice : combinaison impossible */
-    PKL_ERR_PLANNED,            /* prévu mais non implémenté */
-    PKL_ERR_EXCLUSIVE,          /* export réel déjà attaché ailleurs */
-    PKL_ERR_CAPTURE_CONFLICT,   /* export réel pendant capture locale */
-    PKL_ERR_DUP,                /* même (fonction,transport,pc) existe */
-    PKL_ERR_DUP_INJECT,         /* deux liaisons primaires fn→même pc */
-    PKL_ERR_STORAGE_BUSY,       /* volumes montés — démontage requis */
-    PKL_ERR_HUB,                /* hub non exportable */
-    PKL_ERR_PROFILE,            /* port incompatible avec le profil HID */
+    PKL_ERR_PLANNED,            /* planned but not implemented */
+    PKL_ERR_EXCLUSIVE,          /* real export already attached elsewhere */
+    PKL_ERR_CAPTURE_CONFLICT,   /* real export during local capture */
+    PKL_ERR_DUP,                /* same (function,transport,pc) exists */
+    PKL_ERR_DUP_INJECT,         /* two primary links fn→same pc */
+    PKL_ERR_STORAGE_BUSY,       /* volumes mounted — unmount required */
+    PKL_ERR_HUB,                /* non-exportable hub */
+    PKL_ERR_PROFILE,            /* port incompatible with the HID profile */
     PKL_ERR_FULL,
     PKL_ERR_BADARG
 };
@@ -179,20 +180,21 @@ int pkm_agg_input_add(struct pkmodel *m, int agg_idx, int fn_idx,
 struct pkpc     *pkm_pc_add(struct pkmodel *m, const char *id,
                           const char *name, const char *addr);
 
-/* validation d'une liaison avant création. dev_idx>=0 pour un export
- * réel, fn_idx>=0 pour une liaison logique (dev résolu via la fonction).
- * remplit reason (verbeux, pour l'inspecteur web) si non NULL. */
+/* validates a link before creation. dev_idx>=0 for a real
+ * export, fn_idx>=0 for a logical link (dev resolved via the
+ * function). fills reason (verbose, for the web inspector)
+ * if non-NULL. */
 int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
                       int transport, int pc_idx, int backup,
                       char *reason, int reason_len);
 
-/* crée la liaison si validée (PKL_OK / PKL_OK_EXPERIMENTAL). */
+/* creates the link if validated (PKL_OK / PKL_OK_EXPERIMENTAL). */
 int pkm_link_add(struct pkmodel *m, int dev_idx, int fn_idx,
                  int transport, int pc_idx, int backup,
                  const char *target, char *reason, int reason_len);
 int pkm_link_del(struct pkmodel *m, const char *link_id);
 
-/* Liaison agrégateur → transport HID logique → PC. */
+/* Aggregator → logical HID transport → PC link. */
 int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
                           int pc_idx, int backup, char *reason, int reason_len);
 int pkm_agg_link_add(struct pkmodel *m, int agg_idx, int transport, int pc_idx,
@@ -204,30 +206,31 @@ const char *pku_state_name(int state);
 const char *pkagg_profile_name(int profile);
 const char *pkls_name(int status);
 
-/* 1 si la fonction fn_idx entre dans l'agrégateur (entrée explicite ou
- * wildcard compatible avec le profil). */
+/* 1 if function fn_idx feeds the aggregator (explicit input or
+ * wildcard compatible with the profile). */
 int pkm_agg_has_fn(const struct pkmodel *m, int agg_idx, int fn_idx);
 
-/* masque des types de fonctions que l'agrégateur reçoit réellement
- * (bit 1<<kind ; le wildcard est résolu sur le profil ET l'inventaire). */
+/* mask of function types the aggregator actually receives
+ * (bit 1<<kind; the wildcard resolves over the profile AND
+ * the inventory). */
 uint32_t pkm_agg_kinds(const struct pkmodel *m, int agg_idx);
 
-/* projection graphe → routes effectives. env décrit la réalité physique
- * observée par le daemon ; chaque liaison agrégateur reçoit un pstatus :
- * - ACTIVE   : chemin primaire utilisable, les rapports passent
- * - FALLBACK : primaire indisponible, ce lien de repli émet à sa place
- * - STANDBY  : configuré, en attente (primaire sain ou pas de repli)
- * - UNAVAILABLE : transport inexécutable (backend absent, cible vide,
- *   usb branché ailleurs) — aucun repli ne le remplace
- * Les liaisons périphérique→usbip réel suivent la même règle (usbip_real
- * disponible ou non). */
+/* graph → effective routes projection. env describes the physical
+ * reality observed by the daemon; each aggregator link gets a pstatus:
+ * - ACTIVE   : usable primary path, reports flow
+ * - FALLBACK : primary unavailable, this fallback link emits instead
+ * - STANDBY  : configured, waiting (healthy primary or no fallback)
+ * - UNAVAILABLE : transport not executable (missing backend, empty
+ *   target, usb plugged elsewhere) — no fallback replaces it
+ * device→real usbip links follow the same rule (usbip_real
+ * available or not). */
 struct pkm_env {
-    int  usb_owner_pc;       /* index pc propriétaire du lien usb, -1 aucun */
-    uint8_t usb_healthy;     /* le pico répond / uart sain */
-    uint8_t udp_enabled;     /* sortie udp autorisée administrativement */
-    uint8_t bt_connected;    /* hôte bluetooth effectivement connecté */
-    uint8_t usbip_virt_ready;/* backend hidg/usbip-vudc opérationnel */
-    uint8_t usbip_real_ready;/* usbipd -D + module host chargés */
+    int  usb_owner_pc;       /* index of the pc owning the usb link, -1 none */
+    uint8_t usb_healthy;     /* the pico answers / uart healthy */
+    uint8_t udp_enabled;     /* udp output administratively enabled */
+    uint8_t bt_connected;    /* bluetooth host actually connected */
+    uint8_t usbip_virt_ready;/* hidg/usbip-vudc backend operational */
+    uint8_t usbip_real_ready;/* usbipd -D + host module loaded */
 };
 
 void pkm_project(struct pkmodel *m, const struct pkm_env *env);

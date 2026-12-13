@@ -1,82 +1,82 @@
-# Incident 0001 — analyse post-mortem : perte totale du clavier (12 déc. 2026)
+# Incident 0001 — post-mortem: total keyboard loss (Dec 12, 2026)
 
-## Résumé
+## Summary
 
-Pendant une session de durcissement UART, le clavier a été totalement perdu
-(filaire + sans-fil) pendant environ une heure. Trois causes distinctes se
-sont combinées. Deux étaient des régressions introduites ce jour-là, une est
-une faiblesse structurelle du système. Toutes sont corrigées ou documentées.
+During a UART hardening session, the keyboard was completely lost
+(wired + wireless) for about an hour. Three distinct causes combined.
+Two were regressions introduced that day, one is a structural weakness
+of the system. All are fixed or documented.
 
-## Cause 1 — pkrecv : rejet des paquets réordonnés (sans-fil mort)
+## Cause 1 — pkrecv: rejection of reordered packets (wireless dead)
 
-Le durcissement de pkrecv (commit a9348f3) rejetait tout paquet UDP dont le
-numéro de séquence n'était pas strictement croissant. En production, les
-séquences se désynchronisent (redémarrages du daemon, logique de renvoi) et
-le rejet atteignait 100 % des paquets : 1720 paquets rejetés sur 1721 mesurés.
-Le clavier sans-fil était mort alors que le daemon émettait correctement.
+The pkrecv hardening (commit a9348f3) rejected any UDP packet whose
+sequence number was not strictly increasing. In production, sequences
+desynchronize (daemon restarts, resend logic) and rejection reached
+100% of packets: 1720 packets rejected out of 1721 measured. The
+wireless keyboard was dead while the daemon emitted correctly.
 
-**Correctif (a7e4cce)** : les rapports clavier/souris sont des états complets
-(NKRO bitmap), appliquer un paquet dupliqué ou légèrement en retard est
-idempotent et auto-correcteur. Les paquets sont maintenant toujours appliqués,
-les compteurs de réordonnancement restent pour le diagnostic.
+**Fix (a7e4cce)**: keyboard/mouse reports are complete states
+(NKRO bitmap); applying a duplicated or slightly late packet is
+idempotent and self-correcting. Packets are now always applied,
+reordering counters remain for diagnostics.
 
-**Leçon** : un contrôle de cohérence transport ne doit jamais être destructeur
-quand la sémantique applicative est idempotente.
+**Lesson**: transport coherence checks must never be destructive
+when application semantics are idempotent.
 
-## Cause 2 — envoi dupliqué USB+UDP en mode `both` (leds et frappes)
+## Cause 2 — duplicated USB+UDP sending in `both` mode (leds and keystrokes)
 
-`emit_keyboard_report` envoyait chaque rapport à la fois sur UART (USB) et en
-UDP en mode `both`. L'hôte recevait chaque frappe en double. Invisible pour
-les lettres (auto-répétition/absorption), mais catastrophe pour les touches
-de verrouillage : numlock basculait deux fois par pression — la LED
-s'allumait, s'éteignait, revenait de façon incohérente.
+`emit_keyboard_report` sent each report both over UART (USB) and UDP
+in `both` mode. The host received every keystroke twice. Invisible for
+letters (auto-repeat/absorption), but catastrophic for lock keys:
+numlock toggled twice per press — the LED lit, went out, came back
+incoherently.
 
-**Correctif** : routage USB-prioritaire. Un seul envoi par frappe : filaire
-si le lien est sain, sans-fil uniquement en repli (erreur d'écriture UART).
-Le filaire reprend la main dès qu'une trame valide arrive. Pas de sondage
-périodique : la détection de panne est événementielle.
+**Fix**: USB-priority routing. One send per keystroke: wired
+when the link is healthy, wireless only as fallback (UART write error).
+Wired takes back over as soon as a valid frame arrives. No periodic
+polling: failure detection is event-driven.
 
-## Cause 3 — faiblesse structurelle : désynchronisation de baud
+## Cause 3 — structural weakness: baud desynchronization
 
-Le daemon négocie 2 Mbaud au démarrage, sans vérifier l'acquittement, puis ne
-renégocie jamais. Si le Pico redémarre pour quelque raison que ce soit
-(watchdog, reset, coupure), il revient à 115200 bauds pendant que le daemon
-reste à 2 Mbaud : désynchronisation permanente jusqu'au redémarrage du
-daemon. C'est la cause du « ça marche, ça ne marche plus ».
+The daemon negotiates 2 Mbaud at startup, without verifying the ack,
+then never renegotiates. If the Pico reboots for any reason
+(watchdog, reset, power cut), it returns to 115200 baud while the
+daemon stays at 2 Mbaud: permanent desynchronization until a daemon
+restart. This is the cause of "it works, it no longer works".
 
-**Non corrigé** — correctif conçu mais non déployé : la renégociation
-automatique par le daemon quand le Pico ne répond plus. À implémenter avec
-précaution (voir ci-dessous).
+**Not fixed** — fix designed but not deployed: automatic
+renegotiation by the daemon when the Pico stops answering. To be
+implemented carefully (see below).
 
-## Cause aggravante — méthodologie de test défaillante
+## Aggravating cause — flawed test methodology
 
-Le test de reproduction du wedge UART utilisait `sudo /tmp/uart_spam &` suivi
-de `kill -9 $!`. Le PID capturé était celui du wrapper `sudo`, pas du
-spammer : le processus enfant root a survécu et floodé l'UART à 2 Mbaud
-pendant 20 minutes. Toutes les mesures de « wedge persistant » étaient
-contaminées par ce zombie, conduisant à des conclusions fausses (firmware
-auto-recovery développé contre un problème peut-être inexistant, lui-même
-source d'instabilité).
+The UART wedge reproduction test used `sudo /tmp/uart_spam &` followed
+by `kill -9 $!`. The captured PID was the `sudo` wrapper's, not the
+spammer's: the root child process survived and flooded the UART at
+2 Mbaud for 20 minutes. All "persistent wedge" measurements were
+contaminated by this zombie, leading to false conclusions (firmware
+auto-recovery developed against a possibly nonexistent problem, itself
+a source of instability).
 
-**Leçons** :
-- vérifier la mort des processus par PID réel (`pgrep -x`), jamais par supposition
-- ne jamais tester sur le système en production — le clavier de l'utilisateur
-  dépend de cette machine
-- le firmware auto-recovery et le heartbeat daemon ont été retirés ; le
-  système est revenu à l'état stable validé
+**Lessons**:
+- verify process death by real PID (`pgrep -x`), never by assumption
+- never test on the production system — the user's keyboard
+  depends on this machine
+- the firmware auto-recovery and daemon heartbeat were removed; the
+  system returned to the validated stable state
 
-## État actuel (validé empiriquement par l'utilisateur)
+## Current state (empirically validated by the user)
 
-- mode `both` : USB prioritaire, un seul envoi, fallback sans-fil sur panne
-- LEDs caps/num/scroll : une requête au démarrage du daemon
-  (PK_MSG_HID_LED_QUERY — le Pico répond avec le dernier état poussé par
-  l'hôte USB), puis synchronisation événementielle à chaque changement
-- pkrecv tolérant aux duplications de séquence
-- aucun heartbeat, aucune auto-récupération firmware
+- `both` mode: USB priority, single send, wireless fallback on failure
+- caps/num/scroll LEDs: one query at daemon startup
+  (PK_MSG_HID_LED_QUERY — the Pico answers with the last state pushed
+  by the USB host), then event-driven sync on every change
+- pkrecv tolerant to sequence duplications
+- no heartbeat, no firmware auto-recovery
 
-## Reste à faire (avec précaution, hors production)
+## Remaining work (carefully, out of production)
 
-1. Renégociation de baud par le daemon sur perte de réponses du Pico
-   (cause 3) — à tester sur banc, pas en production
-2. Le « wedge UART » original n'a jamais été reproduit proprement ; son
-   existence même est incertaine après la découverte du spammer zombie
+1. Baud renegotiation by the daemon on loss of Pico responses
+   (cause 3) — to be tested on a bench, not in production
+2. The original "UART wedge" was never cleanly reproduced; its very
+   existence is uncertain after the zombie spammer discovery

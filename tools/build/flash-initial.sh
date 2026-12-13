@@ -11,13 +11,13 @@ if [[ ! -x "$PICOTOOL" ]]; then
 fi
 
 # Le bootloader et sa table de partitions doivent rester dans l'espace absolu
-# en tête de flash. Sans --ignore-partitions, picotool peut router le UF2 vers
-# une partition applicative lorsqu'une table de partitions existe déjà.
+# at flash start. Without --ignore-partitions, picotool may route the UF2 to
+# an application partition when a partition table already exists.
 sudo "$PICOTOOL" load --ignore-partitions -v "$BUILD_DIR/pk_bootloader_full.uf2"
 sudo "$PICOTOOL" reboot -u
 sleep 2
 
-# Le firmware CYW43 et l'application utilisent, eux, les partitions déclarées.
+# The CYW43 firmware and the application do use their declared partitions.
 sudo "$PICOTOOL" load -v "$BUILD_DIR/pk_bootloader_wifi_firmware.uf2"
 sudo "$PICOTOOL" load -v -p 0 "$BUILD_DIR/pk_firmware_0001a.uf2"
 sudo "$PICOTOOL" reboot -a

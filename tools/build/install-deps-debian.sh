@@ -15,14 +15,14 @@ for cmd in git cmake ninja arm-none-eabi-gcc gcc python3 curl sha256sum; do
 done
 
 if ((${#missing[@]})); then
-  echo "Installation des paquets Debian nécessaires (commandes manquantes: ${missing[*]})"
+  echo "Installing required Debian packages (missing commands: ${missing[*]})"
   sudo apt-get update
   sudo apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build git curl ca-certificates python3 python3-serial \
     gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib \
     libusb-1.0-0 pkg-config
 else
-  echo "Paquets/outils Debian de base déjà présents"
+  echo "Base Debian packages/tools already present"
 fi
 
 mkdir -p "$EXTERNAL_ROOT"
@@ -44,7 +44,7 @@ case "$arch" in
     asset_arch=aarch64
     expected_sha=8cce5579c92e77c0439f34d4f49d37b1dc7d1e7c455233398f2e7b49599f67aa
     ;;
-  *) echo "Architecture non supportée par les binaires officiels picotool: $arch" >&2; exit 1 ;;
+  *) echo "Architecture unsupported by official picotool binaries: $arch" >&2; exit 1 ;;
 esac
 asset="picotool-${PICOTOOL_VERSION}-${asset_arch}-lin.tar.gz"
 url="https://github.com/raspberrypi/pico-sdk-tools/releases/download/${PICOTOOL_RELEASE_TAG}/${asset}"

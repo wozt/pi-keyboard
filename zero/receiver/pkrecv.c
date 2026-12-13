@@ -170,8 +170,8 @@ static void release_all_local(int ufd) {
     }
 }
 
-/* 'PKA2' + emitter + generation + last applied seq — 1/s max, seulement
- * quand du trafic circule réellement. pas de probe en arrière-plan. */
+/* 'PKA2' + emitter + generation + last applied seq — 1/s max, only
+ * while traffic actually flows. no background probe. */
 #define PKR_ACK_RATE_US 1000000ull
 static uint64_t last_ack_us;
 
@@ -230,8 +230,8 @@ int main(int argc, char **argv) {
                 release_all_local(ufd);
                 stat_releases++;
             }
-            /* fichier de statut pour l'application compagnon — compteurs
-             * uniquement, jamais de données de frappe */
+            /* status file for the companion app — counters
+             * only, never keystroke data */
             if (now - last_stats_us > 1000000ull) {
                 const char *dir = "/run/pi-keyboard-recv";
                 mkdir(dir, 0755);
@@ -276,9 +276,9 @@ int main(int argc, char **argv) {
             continue;
         last_packet_us = now;
         if (verdict == PKRECV_NEW_SESSION) {
-            /* redémarrage reconnu: l'état HID précédent n'est plus digne
-             * de confiance — tout relâcher avant d'appliquer la nouvelle
-             * session, sinon les touches restent collées */
+            /* recognized restart: the previous HID state is no longer
+             * trustworthy — release everything before applying the new
+             * session, or keys stay stuck */
             release_all_local(ufd);
         }
         if (emitter) send_ack(sfd, &src, emitter, generation, seq);

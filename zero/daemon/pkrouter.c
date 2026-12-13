@@ -42,14 +42,14 @@ int pkrt_pc_del(struct pkrouter *r, const char *id) {
     memset(&r->pc[r->pc_count], 0, sizeof(r->pc[0]));
     r->pc[r->pc_count].cur = -1;
     if (!strcmp(r->active_pc, id)) {
-        /* le pc actif disparaît : repli sur le premier restant */
+        /* the active pc disappears: fall back to the first remaining */
         if (r->pc_count > 0) snprintf(r->active_pc, sizeof(r->active_pc), "%s", r->pc[0].id);
         else r->active_pc[0] = 0;
     }
     return idx;
 }
 
-/* type -> catégorie de priorité globale */
+/* type -> global priority category */
 int pkrt_ep_category(int type) {
     switch (type) {
         case PKRT_USB: return PKRT_CAT_USB;
@@ -60,8 +60,8 @@ int pkrt_ep_category(int type) {
     return 99;
 }
 
-/* ordre par défaut dans la catégorie — échangeable en configurant
- * sub_prio sur les endpoints */
+/* default order within the category — swappable by configuring
+ * sub_prio on the endpoints */
 int pkrt_ep_default_subprio(int type) {
     (void)type;
     return 0;
@@ -78,7 +78,7 @@ int pkrt_ep_add(struct pkrt_pc *pc, int type, const char *target) {
     ep->enabled = 1;
     ep->sub_prio = (uint8_t)pkrt_ep_default_subprio(type);
     snprintf(ep->target, sizeof(ep->target), "%s", target);
-    /* udp est best-effort sans retour: sain par défaut tant que configuré */
+    /* udp is best-effort with no feedback: healthy by default while configured */
     pc->ep_healthy[i] = 1;
     return i;
 }
@@ -103,28 +103,28 @@ void pkrt_set_ep_health(struct pkrt_pc *pc, int ep, bool healthy, uint64_t now_m
     }
 }
 
-/* priorité d'un transport : catégorie d'abord, sous-priorité ensuite.
- * retourne un score croissant, plus petit = meilleur. -1 si inéligible. */
+/* transport priority: category first, sub-priority next.
+ * returns an increasing score, smaller = better. -1 if ineligible. */
 static int transport_prio(const struct pkrouter *r, const struct pkrt_pc *pc,
                           int transport, uint64_t now_ms, bool require_settled) {
     if (transport == -2) {
         if (!pc->usb_owner || !r->usb_enabled || !r->usb_healthy) return -1;
         if (require_settled && now_ms - r->usb_healthy_since < r->settle_ms) return -1;
-        return PKRT_CAT_USB * 64; /* catégorie 0, toujours la meilleure */
+        return PKRT_CAT_USB * 64; /* category 0, always the best */
     }
     if (transport < 0 || transport >= pc->ep_count) return -1;
     const struct pkrt_endpoint *ep = &pc->ep[transport];
     if (!ep->enabled || !pc->ep_healthy[transport]) return -1;
     if (ep->type == PKRT_UDP_ZERO && !r->udp_enabled) return -1;
     if (require_settled && now_ms - pc->ep_healthy_since[transport] < r->settle_ms) return -1;
-    /* score = catégorie (ordre global figé) puis sous-priorité configurable */
+    /* score = category (fixed global order) then configurable sub-priority */
     return pkrt_ep_category(ep->type) * 64 + ep->sub_prio;
 }
 
-/* meilleur transport immédiatement éligible pour un PC (-1 si aucun) */
+/* best immediately-eligible transport for a PC (-1 if none) */
 static int best_transport(const struct pkrouter *r, const struct pkrt_pc *pc, uint64_t now_ms) {
-    /* bestp < 0 = aucun candidat (attention: -2 est la valeur usb, pas
-     * un sentinel d'absence) */
+    /* bestp < 0 = no candidate (careful: -2 is the usb value, not
+     * an absence sentinel) */
     int best = -1, bestp = -1;
     int p = transport_prio(r, pc, -2, now_ms, false);
     if (p >= 0) { best = -2; bestp = p; }
@@ -136,7 +136,7 @@ static int best_transport(const struct pkrouter *r, const struct pkrt_pc *pc, ui
 }
 
 static int decide_one(struct pkrouter *r, struct pkrt_pc *pc, uint64_t now_ms) {
-    /* pas de transport courant: prendre le meilleur disponible */
+    /* no current transport: take the best available */
     if (pc->cur == -1) {
         int b = best_transport(r, pc, now_ms);
         if (b != -1) { pc->cur = b; pc->cur_since = now_ms; }
@@ -144,14 +144,14 @@ static int decide_one(struct pkrouter *r, struct pkrt_pc *pc, uint64_t now_ms) {
     }
     int curp = transport_prio(r, pc, pc->cur, now_ms, false);
     if (curp < 0) {
-        /* transport courant en panne: bascule immédiate sur le meilleur sain */
+        /* current transport down: immediate switch to the best healthy */
         int b = best_transport(r, pc, now_ms);
         pc->cur = b;
         pc->cur_since = now_ms;
         return pc->cur;
     }
-    /* un meilleur transport existe-t-il, stabilisé depuis settle_ms ?
-     * candidats: -2 (usb) puis les endpoints 0..ep_count-1 */
+    /* is there a better transport, stable for settle_ms?
+     * candidates: -2 (usb) then endpoints 0..ep_count-1 */
     int best = -1, bestp = -1;
     for (int t = -2; t < pc->ep_count; t++) {
         int p = transport_prio(r, pc, t, now_ms, true);
@@ -199,11 +199,11 @@ int pkrt_transport_state(const struct pkrouter *r, const struct pkrt_pc *pc,
     const struct pkrt_endpoint *ep = &pc->ep[transport];
     if (!ep->enabled) return PKRTS_DISABLED;
     if (!pc->ep_healthy[transport]) {
-        /* preuves reçues puis interrompues = dégradé, jamais prouvé = erreur */
+        /* proofs received then lost = degraded, never proven = error */
         return pc->ep_proof[transport] == PKRT_PROOF_LOST ? PKRTS_DEGRADED : PKRTS_ERROR;
     }
     if (pc->cur == transport) {
-        /* repli si un meilleur transport est simplement indisponible */
+        /* fallback if a better transport is simply unavailable */
         int best = best_transport(r, pc, 0);
         return best == transport ? PKRTS_ACTIVE : PKRTS_FALLBACK;
     }

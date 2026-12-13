@@ -1,18 +1,18 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0010">
+<link rel="stylesheet" href="/style.css?v=0011">
 </head>
 <body>
 <div id="screen-login" class="screen">
   <div class="login-box">
     <h1>pi-keyboard</h1>
-    <p class="login-sub">connexion administrateur</p>
-    <input id="login-pass" type="password" placeholder="mot de passe" autofocus>
-    <button id="login-btn" class="action">Connexion</button>
+    <p class="login-sub">administrator sign-in</p>
+    <input id="login-pass" type="password" placeholder="password" autofocus>
+    <button id="login-btn" class="action">Sign in</button>
     <p id="login-error" class="login-error"></p>
   </div>
 </div>
@@ -20,11 +20,11 @@
 <div id="screen-chpass" class="screen" style="display:none">
   <div class="login-box">
     <h1>pi-keyboard</h1>
-    <p class="login-sub">mot de passe par défaut détecté — changement obligatoire</p>
-    <input id="chp-current" type="password" placeholder="mot de passe actuel">
-    <input id="chp-new" type="password" placeholder="nouveau mot de passe">
-    <input id="chp-confirm" type="password" placeholder="confirmation du nouveau mot de passe">
-    <button id="chp-btn" class="action">Valider</button>
+    <p class="login-sub">default password detected — change required</p>
+    <input id="chp-current" type="password" placeholder="current password">
+    <input id="chp-new" type="password" placeholder="new password">
+    <input id="chp-confirm" type="password" placeholder="confirm new password">
+    <button id="chp-btn" class="action">Apply</button>
     <p id="chp-error" class="login-error"></p>
   </div>
 </div>
@@ -32,10 +32,10 @@
 <div id="screen-app" style="display:none">
 <header>
   <h1>pi-keyboard</h1>
-  <span id="conn" class="pill pill-bad">connexion…</span>
+  <span id="conn" class="pill pill-bad">connecting…</span>
 </header>
 <nav>
-  <button class="tab active" data-tab="patchbay">Routage</button>
+  <button class="tab active" data-tab="patchbay">Routing</button>
   <button class="tab" data-tab="machines">Machines</button>
   <button class="tab" data-tab="diag">Diagnostics</button>
   <button class="tab" data-tab="admin">Administration</button>
@@ -43,16 +43,16 @@
 <main>
   <section id="tab-patchbay" class="cadre patchbay tab-pane active">
     <div class="pb-head">
-      <button id="pb-add-pc" class="action">+ Ajouter un PC</button>
-      <button id="pb-add-agg" class="action">+ Ajouter un agrégateur</button>
-      <button id="pb-fit" class="mini">ajuster la vue</button>
-      <button id="pb-reset" class="mini">organiser automatiquement</button>
+      <button id="pb-add-pc" class="action">+ Add PC</button>
+      <button id="pb-add-agg" class="action">+ Add aggregator</button>
+      <button id="pb-fit" class="mini">fit view</button>
+      <button id="pb-reset" class="mini">auto-arrange</button>
       <span class="pb-legend">
         <i style="background:#4ecb8d"></i>usb pico
         <i style="background:#6ea8fe"></i>udp
         <i style="background:#b48efe"></i>bluetooth
-        <i style="background:#e0a64e"></i>usb/ip virtuel
-        <i style="background:#e06c6c"></i>usb/ip réel
+        <i style="background:#e0a64e"></i>usb/ip virtual
+        <i style="background:#e06c6c"></i>usb/ip real
       </span>
     </div>
     <div id="pb-wrap">
@@ -65,108 +65,108 @@
       </div>
       <aside id="pb-inspector">
         <h3>patchbay</h3>
-        <p class="hint">chargement du graphe…</p>
+        <p class="hint">loading graph…</p>
       </aside>
     </div>
   </section>
 
   <section id="tab-machines" class="cadre tab-pane"><h2 class="cadre-titre">Machines</h2>
-    <h2>PC destinataires</h2>
-    <p class="hint">Les destinations et transports se câblent dans le graphe (onglet Routage). Les états ci-dessous sont en lecture seule.</p>
+    <h2>Target PCs</h2>
+    <p class="hint">Destinations and transports are wired in the graph (Routing tab). The states below are read-only.</p>
     <div id="pcs-list"></div>
 
-    <h2>Ajouter un PC</h2>
+    <h2>Add a PC</h2>
     <div class="pc-foot">
-      <input id="pcs-new-id" placeholder="identifiant">
-      <input id="pcs-new-name" placeholder="nom affiché">
-      <button id="pcs-add" class="action">Ajouter</button>
+      <input id="pcs-new-id" placeholder="identifier">
+      <input id="pcs-new-name" placeholder="display name">
+      <button id="pcs-add" class="action">Add</button>
       <span id="pcs-result" class="hint"></span>
     </div>
 
     <h2>Bluetooth HID (Zero)</h2>
     <div class="panel">
-      <div class="status-line"><span class="lbl">Service pkbt</span><span id="bt-service" class="pill pill-dim">?</span></div>
-      <div class="status-line"><span class="lbl">Hôte connecté</span><span id="bt-host">non</span></div>
-      <div class="status-line"><span class="lbl">Endpoint configuré</span><span id="bt-endpoint" class="hint">aucun</span></div>
+      <div class="status-line"><span class="lbl">pkbt service</span><span id="bt-service" class="pill pill-dim">?</span></div>
+      <div class="status-line"><span class="lbl">Host connected</span><span id="bt-host">no</span></div>
+      <div class="status-line"><span class="lbl">Configured endpoint</span><span id="bt-endpoint" class="hint">none</span></div>
       <div class="status-line">
-        <button id="bt-pair" class="action">Lancer l'association</button>
+        <button id="bt-pair" class="action">Start pairing</button>
         <span id="bt-window" class="hint"></span>
       </div>
-      <p class="hint">Raccourci clavier : <b>Pause/Attn + B</b> ouvre la même fenêtre d'association (60&nbsp;s). Appareil à chercher côté hôte : <b>pi-keyboard</b>.</p>
+      <p class="hint">Keyboard shortcut: <b>Pause + B</b> opens the same pairing window (60&nbsp;s). Device to look for on the host: <b>pi-keyboard</b>.</p>
     </div>
 
-    <h2>Transport UDP — cible par défaut</h2>
+    <h2>UDP transport — default target</h2>
     <table class="sc-table"><tbody>
-      <tr><td>UDP activé</td><td><select id="net-udp"><option value="1">oui</option><option value="0">non</option></select></td></tr>
-      <tr><td>Cible (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.2.100:7210"></td></tr>
+      <tr><td>UDP enabled</td><td><select id="net-udp"><option value="1">yes</option><option value="0">no</option></select></td></tr>
+      <tr><td>Target (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.2.100:7210"></td></tr>
     </tbody></table>
-    <button id="net-save" class="action">Enregistrer</button>
+    <button id="net-save" class="action">Save</button>
     <span id="net-result"></span>
   </section>
 
   <section id="tab-diag" class="cadre tab-pane"><h2 class="cadre-titre">Diagnostics</h2>
     <div class="grid" id="dash-cards"></div>
-    <h2>Périphériques capturés par le daemon</h2>
-    <table id="dev-table"><thead><tr><th>Slot</th><th>Nom</th><th>Type</th><th>Événements</th><th>REL</th></tr></thead><tbody></tbody></table>
-    <h2>Filtre de capture</h2>
-    <p class="hint">Le filtre "match" limite la capture aux périphériques dont le nom contient la chaîne. Vide = tous les claviers/souris détectés.</p>
-    <input id="dev-match" size="24" placeholder="(vide = auto)">
-    <button id="dev-save" class="action">Enregistrer</button>
+    <h2>Devices captured by the daemon</h2>
+    <table id="dev-table"><thead><tr><th>Slot</th><th>Name</th><th>Type</th><th>Events</th><th>REL</th></tr></thead><tbody></tbody></table>
+    <h2>Capture filter</h2>
+    <p class="hint">The "match" filter limits capture to devices whose name contains the string. Empty = all detected keyboards/mice.</p>
+    <input id="dev-match" size="24" placeholder="(empty = auto)">
+    <button id="dev-save" class="action">Save</button>
     <span id="dev-result"></span>
-    <h2>Latences capturées (capture Zero)</h2>
+    <h2>Captured latencies (Zero capture)</h2>
     <table id="dash-lat"><tbody></tbody></table>
-    <h2>Statistiques UDP</h2>
+    <h2>UDP statistics</h2>
     <table id="net-stats"><tbody></tbody></table>
-    <h2>Pico 2 W — pont USB HID filaire</h2>
-    <div id="pico-body" class="kv-block"><p class="info-box">état en cours de lecture…</p></div>
-    <p class="info-box">Le Pico fait office de pont USB physique : il reçoit les rapports HID
-    par UART et les émet vers le PC en USB. Tous les transports réseau sont assurés par le Zero.</p>
-    <h2>Journaux</h2>
-    <pre id="adm-logs" class="logs">(chargement…)</pre>
+    <h2>Pico 2 W — wired USB HID bridge</h2>
+    <div id="pico-body" class="kv-block"><p class="info-box">reading state…</p></div>
+    <p class="info-box">The Pico acts as a physical USB bridge: it receives HID reports
+    over UART and emits them to the PC over USB. All network transports run on the Zero.</p>
+    <h2>Logs</h2>
+    <pre id="adm-logs" class="logs">(loading…)</pre>
   </section>
 
   <section id="tab-admin" class="cadre tab-pane"><h2 class="cadre-titre">Administration</h2>
-    <h2>Raccourcis clavier</h2>
-    <div class="info-box">La touche <b>Pause/Attn</b> est notre touche Fn virtuelle : elle n'est jamais transmise aux destinataires, elle sert exclusivement de modificateur système.</div>
+    <h2>Keyboard shortcuts</h2>
+    <div class="info-box">The <b>Pause</b> key is our virtual Fn key: it is never forwarded to targets, it acts exclusively as a system modifier.</div>
     <table class="sc-table">
-      <thead><tr><th>Action</th><th>Combinaison</th></tr></thead>
+      <thead><tr><th>Action</th><th>Combination</th></tr></thead>
       <tbody>
-        <tr><td>Sélection PC 1</td><td><input id="sc-pc1" size="18"></td></tr>
-        <tr><td>Sélection PC 2</td><td><input id="sc-pc2" size="18"></td></tr>
-        <tr><td>Sélection PC 3</td><td><input id="sc-pc3" size="18"></td></tr>
-        <tr><td>Cycle des PC</td><td><input id="sc-cycle" size="18"></td></tr>
-        <tr><td>Association bluetooth</td><td><input id="sc-btpair" size="18"></td></tr>
-        <tr><td>Raccourcis activés</td><td><select id="sc-enabled"><option value="1">oui</option><option value="0">non</option></select></td></tr>
+        <tr><td>Select PC 1</td><td><input id="sc-pc1" size="18"></td></tr>
+        <tr><td>Select PC 2</td><td><input id="sc-pc2" size="18"></td></tr>
+        <tr><td>Select PC 3</td><td><input id="sc-pc3" size="18"></td></tr>
+        <tr><td>Cycle PCs</td><td><input id="sc-cycle" size="18"></td></tr>
+        <tr><td>Bluetooth pairing</td><td><input id="sc-btpair" size="18"></td></tr>
+        <tr><td>Shortcuts enabled</td><td><select id="sc-enabled"><option value="1">yes</option><option value="0">no</option></select></td></tr>
       </tbody>
     </table>
-    <p class="hint">Syntaxe : <code>pause+1</code>, <code>pause+a</code>, modificateurs ctrl/shift/alt/meta combinables (<code>pause+shift+f1</code>). Les chiffres acceptent rangée du haut et pavé numérique.</p>
-    <button id="sc-save" class="action">Enregistrer</button>
-    <button id="sc-defaults">Valeurs par défaut</button>
+    <p class="hint">Syntax: <code>pause+1</code>, <code>pause+a</code>, combinable modifiers ctrl/shift/alt/meta (<code>pause+shift+f1</code>). Digits accept both the top row and the numpad.</p>
+    <button id="sc-save" class="action">Save</button>
+    <button id="sc-defaults">Defaults</button>
     <span id="sc-result"></span>
 
     <h2>Session</h2>
-    <p><button id="adm-logout" class="action danger">Déconnexion</button></p>
-    <h2>Changer le mot de passe</h2>
+    <p><button id="adm-logout" class="action danger">Sign out</button></p>
+    <h2>Change password</h2>
     <table class="sc-table"><tbody>
-      <tr><td>Mot de passe actuel</td><td><input id="adm-curpass" type="password" size="24"></td></tr>
-      <tr><td>Nouveau mot de passe</td><td><input id="adm-newpass" type="password" size="24"></td></tr>
+      <tr><td>Current password</td><td><input id="adm-curpass" type="password" size="24"></td></tr>
+      <tr><td>New password</td><td><input id="adm-newpass" type="password" size="24"></td></tr>
       <tr><td>Confirmation</td><td><input id="adm-confpass" type="password" size="24"></td></tr>
     </tbody></table>
-    <button id="adm-chpass" class="action">Valider</button> <span id="adm-chpass-result"></span>
-    <p class="hint">Après un changement, vous serez déconnecté et devrez vous reconnecter.</p>
+    <button id="adm-chpass" class="action">Apply</button> <span id="adm-chpass-result"></span>
+    <p class="hint">After a change you will be signed out and will need to sign in again.</p>
     <h2>Daemon</h2>
-    <p><button id="adm-restart" class="action danger">Redémarrer le daemon</button> <span id="adm-restart-result"></span></p>
-    <p><button id="adm-release-all" class="action">Relâcher toutes les touches</button>
-       <button id="adm-resync" class="action">Resynchroniser l'état HID</button> <span id="adm-release-result"></span></p>
-    <p class="hint">Récupération : à utiliser si une touche reste bloquée ou si l'état du clavier semble désynchronisé.</p>
-    <h2>Mise à jour firmware Pico</h2>
-    <p><input type="file" id="fw-file"> <button id="fw-upload" class="action">Flasher</button></p>
+    <p><button id="adm-restart" class="action danger">Restart daemon</button> <span id="adm-restart-result"></span></p>
+    <p><button id="adm-release-all" class="action">Release all keys</button>
+       <button id="adm-resync" class="action">Resynchronize HID state</button> <span id="adm-release-result"></span></p>
+    <p class="hint">Recovery: use if a key stays stuck or the keyboard state looks out of sync.</p>
+    <h2>Pico firmware update</h2>
+    <p><input type="file" id="fw-file"> <button id="fw-upload" class="action">Flash</button></p>
     <pre id="fw-progress"></pre>
   </section>
 </main>
 </div>
-<script src="/app.js?v=0010"></script>
-<script src="/patchbay.js?v=0010"></script>
+<script src="/app.js?v=0011"></script>
+<script src="/patchbay.js?v=0011"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

@@ -50,13 +50,13 @@ button.mini { font-size:11px; padding:1px 6px; margin:1px 2px; }
 button.mini.danger { color:#c66; }
 .mini-label { font-size:11px; }
 
-/* ---------- système d'états unifié (0004-C) ----------
- * actif     : vert   — transport qui route actuellement
- * proven    : cyan   — connecté avec preuve de réception
- * available : bleu   — configuré, disponible
- * degraded  : orange — joignabilité douteuse
- * error/off : rouge  — en échec
- * dim       : gris   — désactivé / non implémenté */
+/* ---------- unified state system (0004-C) ----------
+ * active    : green  — transport currently routing
+ * proven    : cyan   — connected with reception proof
+ * available : blue   — configured, available
+ * degraded  : orange — doubtful reachability
+ * error/off : red    — failing
+ * dim       : gray   — disabled / not implemented */
 .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: .2px; vertical-align: middle; }
 .pill-ok, .pill-active { background: #173a28; color: #4ecb8d; }
 .pill-proven { background: #11383c; color: #4ecbc4; }
@@ -65,7 +65,7 @@ button.mini.danger { color:#c66; }
 .pill-bad, .pill-error { background: #3a1d1d; color: #e06c6c; }
 .pill-dim { background: #232938; color: #7d8aa0; }
 
-/* cartes pc et panneaux de transport */
+/* pc cards and transport panels */
 .pc-card { background: #1a1f2b; border: 1px solid #262c3a; border-radius: 10px; padding: 14px 16px; margin: 12px 0; }
 .pc-card.current { border-color: #2e5a3f; }
 .pc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -88,7 +88,7 @@ button.mini { font-size: 11px; padding: 2px 8px; margin: 0; }
 button.mini.danger { color: #e06c6c; border-color: #5a2a2a; }
 
 
-/* ---------- vrais onglets ---------- */
+/* ---------- real tabs ---------- */
 nav { position: sticky; top: 0; z-index: 10; }
 .cadre { display: none; background: #161a24; border: 1px solid #262c3a; border-radius: 12px; padding: 16px 18px; margin: 14px auto; max-width: none; }
 .cadre.tab-pane.active { display: block; }
@@ -97,7 +97,7 @@ nav { position: sticky; top: 0; z-index: 10; }
 main { padding: 0 14px 20px; max-width: none; }
 .tab.active { background: #2b3950; color: #6ea8fe; }
 
-/* transports de la section modes */
+/* transports from the modes section */
 .tp-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin: 12px 0; }
 .tp-card { background: #1a1f2b; border: 1px solid #262c3a; border-radius: 10px; padding: 12px 14px; }
 .tp-card.active-tp { border-color: #2e5a3f; }
@@ -111,7 +111,7 @@ main { padding: 0 14px 20px; max-width: none; }
   main { padding: 0 8px 16px; }
 }
 
-/* blocs clé/valeur (wi-fi pico, états détaillés) */
+/* key/value blocks (pico wi-fi, detailed states) */
 .kv-block { margin: 6px 0; }
 .kv { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 13px; }
 .kv .k { color: #7d8aa0; }
@@ -143,7 +143,7 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; position: relative; min-height: 20px; }
 .pb-row.right { justify-content: flex-end; }
 .pb-fn { font-size: 12px; color: #aebdd4; }
-/* ports sur les bords du nœud, à moitié à l'extérieur */
+/* ports on node edges, half outside */
 .pb-port { position: absolute; top: 50%; transform: translateY(-50%);
   width: 12px; height: 12px; border-radius: 50%; border: 2px solid #97a3b6;
   background: #0d1017; cursor: crosshair; z-index: 3; touch-action: none; }
@@ -153,8 +153,8 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-port.raw { border-color: #e0a64e; }
 .pb-port.add { border-style: dashed; opacity: .7; }
 .pb-dim { color: #66738c; font-style: italic; }
-/* câbles sobres : couleur par transport, aucun glow permanent —
- * la surbrillance est réservée au survol et à la sélection */
+/* sober cables: one color per transport, no permanent glow —
+ * highlighting is reserved for hover and selection */
 .pb-cable { fill: none; stroke-width: 3; opacity: .8; cursor: pointer; }
 .pb-cable:hover { stroke-width: 5; opacity: 1; }
 .pb-cable.sel { stroke-width: 5; opacity: 1;
@@ -162,9 +162,9 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-cable.input { opacity: .55; stroke-width: 2.5; }
 .pb-cable.input:hover, .pb-cable.input.sel { opacity: 1; }
 .pb-cable.wild { stroke-dasharray: 2 4; }
-.pb-cable.live { opacity: .95; }         /* route effective, sobre */
-.pb-cable.idle { opacity: .35; }         /* configurée, non empruntée */
-.pb-cable.down { opacity: .3; stroke-dasharray: 6 4; } /* inexécutable */
+.pb-cable.live { opacity: .95; }         /* effective route, sober */
+.pb-cable.idle { opacity: .35; }         /* configured, not in use */
+.pb-cable.down { opacity: .3; stroke-dasharray: 6 4; } /* not usable */
 .pb-cable.backup { stroke-dasharray: 8 5; }
 .pb-cable.pending { stroke-dasharray: 4 4; opacity: .7; }
 .pb-cable.dragging { stroke-dasharray: 6 4; pointer-events: none; }

@@ -9,8 +9,8 @@ PICOTOOL=${PICOTOOL:-"$EXTERNAL_ROOT/picotool-2.3.1/picotool/picotool"}
 EXPECTED_SDK=2.3.1
 
 fail() { echo "error: $*" >&2; exit 1; }
-[[ -f "$PICO_SDK_PATH/external/pico_sdk_import.cmake" ]] || fail "Pico SDK introuvable: $PICO_SDK_PATH (exécuter tools/build/install-deps-debian.sh)"
-[[ -x "$PICOTOOL" ]] || fail "picotool 2.3.1 introuvable: $PICOTOOL (exécuter tools/build/install-deps-debian.sh)"
+[[ -f "$PICO_SDK_PATH/external/pico_sdk_import.cmake" ]] || fail "Pico SDK not found: $PICO_SDK_PATH (run tools/build/install-deps-debian.sh)"
+[[ -x "$PICOTOOL" ]] || fail "picotool 2.3.1 not found: $PICOTOOL (run tools/build/install-deps-debian.sh)"
 command -v arm-none-eabi-gcc >/dev/null || fail "toolchain ARM absente"
 command -v cmake >/dev/null || fail "cmake absent"
 command -v ninja >/dev/null || fail "ninja absent"
@@ -22,7 +22,7 @@ sdk_version=$(git -C "$PICO_SDK_PATH" describe --tags --exact-match 2>/dev/null 
 picotool_version=$("$PICOTOOL" version 2>&1 | sed -n 's/.*v\([0-9][0-9.]*\).*/\1/p' | head -1)
 [[ "$picotool_version" == "2.3.1" ]] || fail "picotool $picotool_version != 2.3.1"
 
-# Les releases du SDK recommandent de recréer le dossier CMake après mise à jour.
+# SDK releases recommend recreating the CMake directory after an update.
 if [[ -f "$BUILD_DIR/CMakeCache.txt" ]] && ! grep -q "$PICO_SDK_PATH" "$BUILD_DIR/CMakeCache.txt"; then
   rm -rf "$BUILD_DIR"
 fi
@@ -49,7 +49,7 @@ for artifact in "${artifacts[@]}"; do
   [[ -s "$artifact" ]] || fail "artefact manquant: $artifact"
 done
 
-printf 'Environnement validé:\n'
+printf 'Environment validated:\n'
 printf '  SDK %s\n' "$sdk_version"
 printf '  TinyUSB %s\n' "$(git -C "$PICO_SDK_PATH/lib/tinyusb" rev-parse --short HEAD)"
 printf '  cyw43-driver %s\n' "$(git -C "$PICO_SDK_PATH/lib/cyw43-driver" rev-parse --short HEAD)"

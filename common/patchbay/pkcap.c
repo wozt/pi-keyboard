@@ -1,12 +1,12 @@
 #include "pkcap.h"
 
-/* matrice fonction → transport.
- * ordre des colonnes : USB_PICO, UDP_ZERO, USBIP_VIRT, BT_ZERO, USBIP_REAL.
+/* function → transport matrix.
+ * column order: USB_PICO, UDP_ZERO, USBIP_VIRT, BT_ZERO, USBIP_REAL.
  *
- * clavier/souris/consumer : validés matériellement (usb/ip réel = le
- * périphérique natif passe par définition).
- * gamepad et hid spécialisés : logique = prévu (profils extensibles non
- * implémentés), réel = oui (natif conservé, compatibilité à vérifier). */
+ * keyboard/mouse/consumer: validated on hardware (real usb/ip = the
+ * native device passes by definition).
+ * gamepad and specialized hid: logical = planned (extensible profiles
+ * not implemented), real = yes (native kept, compat to verify). */
 static const uint8_t fn_matrix[PKFN_COUNT][PKT_COUNT] = {
     /*                 PICO  UDP   VIRT  BT    REAL */
     [PKFN_KEYBOARD] = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
@@ -18,10 +18,10 @@ static const uint8_t fn_matrix[PKFN_COUNT][PKT_COUNT] = {
     [PKFN_TABLET]   = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED },
 };
 
-/* matrice classe de périphérique → transport.
- * seul usb/ip réel exporte un périphérique brut ; les classes hid ont
- * leurs fonctions routables séparément en logique (vérifiée par fonction).
- * les hubs ne s'exportent jamais (orphelins des enfants). */
+/* device class → transport matrix.
+ * only real usb/ip exports a raw device; hid classes have
+ * their functions routable separately in logical (checked per function).
+ * hubs are never exported (their children orphaned). */
 static const uint8_t dev_matrix[][PKT_COUNT] = {
     /*                 PICO  UDP   VIRT  BT    REAL */
     [PKDEV_HID]        = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },

@@ -1,19 +1,19 @@
-/* pi-keyboard-companion — application compagnon GTK3 pour PC destinataire.
+/* pi-keyboard-companion — GTK3 companion app for the target PC.
  *
- * - lecture du statut du récepteur pkrecv (/run/pi-keyboard-recv/status)
- * - contrôle du service systemd local
- * - découverte des Zero du lan (broadcast udp/7213)
- * - contrôle du routage multi-PC via l'api http du Zero (même api que le
- *   site web — un seul chemin de contrôle, pas de protocole parallèle)
- * - identifiant persistant de ce pc (machine-id), proposé comme id de pc
+ * - reads the pkrecv receiver status (/run/pi-keyboard-recv/status)
+ * - controls the local systemd service
+ * - discovers Zeros on the lan (udp/7213 broadcast)
+ * - controls multi-PC routing via the Zero's http api (same api as the
+ *   web site — a single control path, no parallel protocol)
+ * - persistent id of this pc (machine-id), proposed as pc id
  *
- * l'application tourne sans privilège; les actions systemctl dépendent des
- * permissions de l'utilisateur et affichent l'erreur réelle sinon — jamais
- * de faux succès. la fermeture de la fenêtre n'arrête pas la réception:
- * pkrecv est un service systemd indépendant.
+ * the app runs unprivileged; systemctl actions depend on the user's
+ * permissions and show the real error otherwise — never
+ * fake success. closing the window does not stop reception:
+ * pkrecv is an independent systemd service.
  *
- * confidentialité: aucune frappe n'est ni visible ni journalisée ici —
- * le fichier de statut ne contient que des compteurs.
+ * privacy: no keystroke is visible or logged here —
+ * the status file only holds counters.
  */
 #include <gtk/gtk.h>
 #include <gio/gio.h>
@@ -92,9 +92,9 @@ static void conf_load(ui_t *ui) {
         gtk_entry_set_text(GTK_ENTRY(ui->entry_host), val);
 }
 
-/* ---------- client http minimal vers l'api du zero ----------
- * http/1.0, connexion courte, json simple. suffisant pour l'api locale —
- * pas de tls sur le lan, conforme à la spec. */
+/* ---------- minimal http client to the zero's api ----------
+ * http/1.0, short connection, simple json. enough for the local api —
+ * no tls on the lan, per spec. */
 static int http_req(const char *host, const char *method, const char *path,
                     const char *token, const char *body, char *out, size_t cap) {
     struct addrinfo hints = {0}, *res = NULL;
@@ -121,7 +121,7 @@ static int http_req(const char *host, const char *method, const char *path,
                      blen ? "Content-Type: application/json\r\n" : "",
                      blen, body ? body : "");
     if (write(fd, req, (size_t)n) < 0) { close(fd); return -1; }
-    /* réponse: sauter les en-têtes, garder le corps */
+    /* response: skip headers, keep the body */
     size_t total = 0;
     static char buf[32768];
     for (;;) {
@@ -138,7 +138,7 @@ static int http_req(const char *host, const char *method, const char *path,
     return 0;
 }
 
-/* extraction naive d'un champ json string — suffisant pour l'api pkweb */
+/* naive extraction of a json string field — enough for the pkweb api */
 static int json_str(const char *json, const char *key, char *out, size_t cap) {
     char pat[64];
     snprintf(pat, sizeof(pat), "\"%s\":\"", key);
@@ -177,7 +177,7 @@ static gboolean refresh(gpointer data) {
     set_state_markup(ui->lb_state, !strcmp(state, "active"), buf);
 
     if (!read_key(STATUS_PATH, "packets", val, sizeof(val))) {
-        set_state_markup(ui->lb_packets, FALSE, "pas de statut — récepteur arrêté");
+        set_state_markup(ui->lb_packets, FALSE, "no status — receiver stopped");
         gtk_label_set_text(GTK_LABEL(ui->lb_quality), "—");
         gtk_label_set_text(GTK_LABEL(ui->lb_emitter), "—");
         gtk_label_set_text(GTK_LABEL(ui->lb_age), "—");
@@ -190,31 +190,31 @@ static gboolean refresh(gpointer data) {
     read_key(STATUS_PATH, "duplicates", dup, sizeof(dup));
     read_key(STATUS_PATH, "sessions", sessions, sizeof(sessions));
     read_key(STATUS_PATH, "emitters", emitters, sizeof(emitters));
-    snprintf(buf, sizeof(buf), "<b>%s</b> paquets · %s sessions · %s émetteurs", val, sessions, emitters);
+    snprintf(buf, sizeof(buf), "<b>%s</b> packets · %s sessions · %s emitters", val, sessions, emitters);
     gtk_label_set_markup(GTK_LABEL(ui->lb_packets), buf);
     {
         long g = atol(gaps);
         const char *col = g == 0 ? "#4ecb8d" : "#e0a64e";
         snprintf(buf, sizeof(buf),
-                 "<span foreground='%s'>%s trous</span> · %s réordonnés · %s duplicatas ignorés · %s obsolètes",
+                 "<span foreground='%s'>%s gaps</span> · %s reordered · %s duplicates dropped · %s stale",
                  col, gaps, reordered, dup, stale);
         gtk_label_set_markup(GTK_LABEL(ui->lb_quality), buf);
     }
     char em[64], gen[64];
     read_key(STATUS_PATH, "emitter", em, sizeof(em));
     read_key(STATUS_PATH, "generation", gen, sizeof(gen));
-    snprintf(buf, sizeof(buf), "%s · génération %s", em, gen);
+    snprintf(buf, sizeof(buf), "%s · generation %s", em, gen);
     gtk_label_set_text(GTK_LABEL(ui->lb_emitter), buf);
     char age[64];
     read_key(STATUS_PATH, "last_packet_age_ms", age, sizeof(age));
     {
         long ms = atol(age);
         if (ms > 60000)
-            snprintf(buf, sizeof(buf), "il y a %ld min — normal si vous êtes en filaire", ms / 60000);
+            snprintf(buf, sizeof(buf), "%ld min ago — normal if you're wired", ms / 60000);
         else if (ms > 1000)
-            snprintf(buf, sizeof(buf), "il y a %ld s", ms / 1000);
+            snprintf(buf, sizeof(buf), "%ld s ago", ms / 1000);
         else
-            snprintf(buf, sizeof(buf), "<span foreground='#4ecb8d'>en direct</span> (%s ms)", age);
+            snprintf(buf, sizeof(buf), "<span foreground='#4ecb8d'>live</span> (%s ms)", age);
         gtk_label_set_markup(GTK_LABEL(ui->lb_age), buf);
     }
     return G_SOURCE_CONTINUE;
@@ -240,10 +240,10 @@ static void run_ctl(GtkWidget *w, gpointer data) {
     refresh(ui);
 }
 
-/* ---------- découverte des zero sur le lan ---------- */
+/* ---------- zero discovery on the lan ---------- */
 
-/* version simple et sûre: découverte synchrone rapide dans le handler —
- * le broadcast udp local répond en quelques ms, timeout 300ms */
+/* simple and safe version: quick synchronous discovery in the handler —
+ * the local udp broadcast answers in a few ms, 300ms timeout */
 static void do_discover(GtkWidget *w, gpointer data) {
     ui_t *ui = data;
     (void)w;
@@ -278,10 +278,10 @@ static void do_discover(GtkWidget *w, gpointer data) {
         }
     }
     close(fd);
-    gtk_label_set_text(GTK_LABEL(ui->lb_disc), cnt ? found : "aucun zero trouvé");
+    gtk_label_set_text(GTK_LABEL(ui->lb_disc), cnt ? found : "no zero found");
 }
 
-/* ---------- contrôle du routage via l'api http ---------- */
+/* ---------- routing control via the http api ---------- */
 
 static char g_token[128];
 
@@ -294,10 +294,10 @@ static void set_status(ui_t *ui, const char *msg) {
     gtk_label_set_text(GTK_LABEL(ui->statusbar), msg);
 }
 
-/* parse le format lignes du daemon (dans le champ "raw" de /api/pcs) et
- * reconstruit la liste des pc dans l'ui */
+/* parses the daemon's line format (in the "raw" field of /api/pcs) and
+ * rebuilds the pc list in the ui */
 static void refresh_pcs(ui_t *ui) {
-    /* vider la liste */
+    /* clear the list */
     GList *children = gtk_container_get_children(GTK_CONTAINER(ui->pcs_box));
     for (GList *c = children; c; c = c->next) gtk_widget_destroy(GTK_WIDGET(c->data));
     g_list_free(children);
@@ -309,7 +309,7 @@ static void refresh_pcs(ui_t *ui) {
         return;
     }
     if (!json_str(out, "raw", raw, sizeof(raw))) {
-        set_status(ui, "daemon hors ligne ou non authentifié");
+        set_status(ui, "daemon offline or not authenticated");
         return;
     }
     /* lignes: routemode=, activepc=, pc=..., ep… */
@@ -343,7 +343,7 @@ static void refresh_pcs(ui_t *ui) {
                 else if (!strncmp(t, "broadcast=", 10)) bcast = t[10] == '1';
                 else if (!strncmp(t, "cur=", 4)) cur = atoi(t + 4);
             }
-            /* premier token = id lui-même (pc=xxx|...) */
+            /* first token = the id itself (pc=xxx|...) */
             snprintf(id, sizeof(id), "%s", lines[i] + 3);
             char *pipe = strchr(id, '|');
             if (pipe) *pipe = 0;
@@ -380,7 +380,7 @@ static void on_connect(GtkWidget *w, gpointer data) {
     (void)w;
     const char *pass = gtk_entry_get_text(GTK_ENTRY(ui->entry_pass));
     if (!pass[0])
-        set_status(ui, "entrez le mot de passe web du zero (défaut : changeme)");
+        set_status(ui, "enter the zero's web password (default: changeme)");
     snprintf(g_token, sizeof(g_token), "%s", pass);
     conf_save(ui);
     refresh_pcs(ui);
@@ -416,8 +416,8 @@ static void open_web(GtkWidget *w, gpointer data) {
 
 /* ---------- interface ---------- */
 
-/* ligne étiquette + valeur : l'étiquette explique, la valeur est colorée
- * selon l'état — présentation homogène dans toute l'application */
+/* label + value line: the label explains, the value is colored
+ * by state — consistent presentation across the app */
 static GtkWidget *row_pair(GtkWidget *grid, int row, const char *label,
                            GtkWidget **store, const char *tooltip) {
     GtkWidget *l = gtk_label_new(NULL);
@@ -434,7 +434,7 @@ static GtkWidget *row_pair(GtkWidget *grid, int row, const char *label,
     return *store;
 }
 
-/* point d'état coloré + texte en markup pango */
+/* colored status dot + text in pango markup */
 static void set_state_markup(GtkWidget *w, gboolean ok, const char *text) {
     char m[512];
     snprintf(m, sizeof(m), "<span foreground='%s'>●</span> %s",
@@ -455,8 +455,8 @@ static void activate(GtkApplication *app, gpointer data) {
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_container_add(GTK_CONTAINER(win), vbox);
 
-    /* --- récepteur local --- */
-    GtkWidget *fr_rx = gtk_frame_new("Réception sans fil sur ce PC");
+    /* --- local receiver --- */
+    GtkWidget *fr_rx = gtk_frame_new("Wireless reception on this PC");
     gtk_box_pack_start(GTK_BOX(vbox), fr_rx, FALSE, FALSE, 0);
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
@@ -466,22 +466,22 @@ static void activate(GtkApplication *app, gpointer data) {
 
     int row = 0;
     row_pair(grid, row++, "Service pkrecv", &ui->lb_state,
-             "état du service de réception des événements sans fil sur ce pc");
-    row_pair(grid, row++, "Réception", &ui->lb_packets,
-             "paquets hid reçus, sessions udp v2 suivies, émetteurs connus");
-    row_pair(grid, row++, "Qualité de transmission", &ui->lb_quality,
-             "trous = paquets perdus · réordonnés = arrivés dans le désordre ·\n"
-             "duplicatas ignorés = protection souris/clavier · obsolètes = trop vieux");
+             "status of the wireless event reception service on this pc");
+    row_pair(grid, row++, "Reception", &ui->lb_packets,
+             "hid packets received, tracked udp v2 sessions, known emitters");
+    row_pair(grid, row++, "Transmission quality", &ui->lb_quality,
+             "gaps = lost packets · reordered = out of order arrivals ·\n"
+             "duplicates dropped = mouse/keyboard protection · stale = too old");
     row_pair(grid, row++, "Session courante", &ui->lb_emitter,
-             "identifiant de l'émetteur et génération de session —\n"
-             "la génération change à chaque redémarrage du zero");
-    row_pair(grid, row++, "Dernière activité", &ui->lb_age,
-             "l'usb filaire étant prioritaire, le sans fil peut rester\n"
-             "silencieux longtemps en fonctionnement normal");
+             "emitter id and session generation —\n"
+             "the generation changes on every zero restart");
+    row_pair(grid, row++, "Last activity", &ui->lb_age,
+             "wired usb being preferred, wireless may stay\n"
+             "silent for a long time in normal operation");
 
-    ui->bt_start = gtk_button_new_with_label("Démarrer");
-    ui->bt_stop = gtk_button_new_with_label("Arrêter");
-    ui->bt_restart = gtk_button_new_with_label("Redémarrer");
+    ui->bt_start = gtk_button_new_with_label("Start");
+    ui->bt_stop = gtk_button_new_with_label("Stop");
+    ui->bt_restart = gtk_button_new_with_label("Restart");
     g_signal_connect(ui->bt_start, "clicked", G_CALLBACK(run_ctl), ui);
     g_signal_connect(ui->bt_stop, "clicked", G_CALLBACK(run_ctl), ui);
     g_signal_connect(ui->bt_restart, "clicked", G_CALLBACK(run_ctl), ui);
@@ -490,7 +490,7 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_grid_attach(GTK_GRID(grid), ui->bt_restart, 2, row++, 1, 1);
 
     /* --- zero / routage --- */
-    GtkWidget *fr_zero = gtk_frame_new("Contrôle du Zero — routage multi-PC");
+    GtkWidget *fr_zero = gtk_frame_new("Zero control — multi-PC routing");
     gtk_box_pack_start(GTK_BOX(vbox), fr_zero, FALSE, FALSE, 0);
     GtkWidget *zgrid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(zgrid), 3);
@@ -499,19 +499,19 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_container_add(GTK_CONTAINER(fr_zero), zgrid);
 
     int zr = 0;
-    gtk_grid_attach(GTK_GRID(zgrid), gtk_label_new("hôte :"), 0, zr, 1, 1);
+    gtk_grid_attach(GTK_GRID(zgrid), gtk_label_new("host:"), 0, zr, 1, 1);
     ui->entry_host = gtk_entry_new();
     gtk_entry_set_text(GTK_ENTRY(ui->entry_host), "192.168.2.62");
     gtk_grid_attach(GTK_GRID(zgrid), ui->entry_host, 1, zr, 2, 1);
     zr++;
-    GtkWidget *lpass = gtk_label_new("mot de passe web :");
+    GtkWidget *lpass = gtk_label_new("web password:");
     gtk_grid_attach(GTK_GRID(zgrid), lpass, 0, zr, 1, 1);
     ui->entry_pass = gtk_entry_new();
     gtk_entry_set_visibility(GTK_ENTRY(ui->entry_pass), FALSE);
     gtk_widget_set_tooltip_text(ui->entry_pass,
-        "mot de passe de l'interface web du zero — PAS votre mot de passe linux.\n"
-        "à la première installation c'est « changeme » ; l'interface web exige\n"
-        "de le changer à la première connexion.");
+        "the zero web ui password — NOT your linux password.\n"
+        "on first install it is 'changeme'; the web ui requires\n"
+        "changing it at first login.");
     gtk_grid_attach(GTK_GRID(zgrid), ui->entry_pass, 1, zr, 1, 1);
     GtkWidget *btconn = gtk_button_new_with_label("Connexion");
     g_signal_connect(btconn, "clicked", G_CALLBACK(on_connect), ui);
@@ -519,17 +519,17 @@ static void activate(GtkApplication *app, gpointer data) {
 
     GtkWidget *hint = gtk_label_new("");
     gtk_label_set_markup(GTK_LABEL(hint),
-        "<span foreground='#7d8aa0' size='small'>ce mot de passe est celui de l'interface web du zero "
-        "(défaut usine : changeme) —\npas votre mot de passe de session linux</span>");
+        "<span foreground='#7d8aa0' size='small'>this is the zero web ui password "
+        "(factory default: changeme) —\nnot your linux session password</span>");
     gtk_label_set_xalign(GTK_LABEL(hint), 0);
     gtk_grid_attach(GTK_GRID(zgrid), hint, 0, zr++, 3, 1);
 
-    GtkWidget *cbauto = gtk_check_button_new_with_label("lancer le compagnon automatiquement à la connexion");
+    GtkWidget *cbauto = gtk_check_button_new_with_label("launch the companion automatically at login");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cbauto), autostart_enabled());
     g_signal_connect(cbauto, "toggled", G_CALLBACK(on_autostart_toggled), NULL);
     gtk_grid_attach(GTK_GRID(zgrid), cbauto, 0, zr++, 3, 1);
 
-    GtkWidget *btdisc = gtk_button_new_with_label("Découvrir les zero");
+    GtkWidget *btdisc = gtk_button_new_with_label("Discover zeros");
     g_signal_connect(btdisc, "clicked", G_CALLBACK(do_discover), ui);
     gtk_grid_attach(GTK_GRID(zgrid), btdisc, 0, zr, 1, 1);
     ui->lb_disc = gtk_label_new("");
@@ -550,12 +550,12 @@ static void activate(GtkApplication *app, gpointer data) {
     ui->pcs_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_grid_attach(GTK_GRID(zgrid), ui->pcs_box, 0, zr++, 3, 1);
 
-    GtkWidget *btweb = gtk_button_new_with_label("Interface web complète");
+    GtkWidget *btweb = gtk_button_new_with_label("Full web interface");
     g_signal_connect(btweb, "clicked", G_CALLBACK(open_web), ui);
     gtk_grid_attach(GTK_GRID(zgrid), btweb, 0, zr++, 3, 1);
 
-    /* --- identité de ce pc --- */
-    GtkWidget *fr_id = gtk_frame_new("Identité de ce PC");
+    /* --- identity of this pc --- */
+    GtkWidget *fr_id = gtk_frame_new("Identity of this PC");
     gtk_box_pack_start(GTK_BOX(vbox), fr_id, FALSE, FALSE, 0);
     ui->lb_identity = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(ui->lb_identity), 0);
@@ -573,8 +573,8 @@ static void activate(GtkApplication *app, gpointer data) {
         gethostname(hostn, sizeof(hostn) - 1);
         char buf[512];
         snprintf(buf, sizeof(buf),
-                 "nom proposé : %s\nmachine-id : %.12s…\n"
-                 "associez ce pc dans l'onglet « PC & Routage » de l'interface web",
+                 "suggested name: %s\nmachine-id: %.12s…\n"
+                 "associate this pc in the 'PC & Routing' tab of the web ui",
                  hostn, mid);
         gtk_label_set_text(GTK_LABEL(ui->lb_identity), buf);
     }
@@ -594,7 +594,7 @@ static void activate(GtkApplication *app, gpointer data) {
 }
 
 
-/* ---------- démarrage automatique ---------- */
+/* ---------- autostart ---------- */
 #define AUTOSTART_NAME "pi-keyboard-companion.desktop"
 static char *autostart_path(void) {
     return g_build_filename(g_get_user_config_dir(), "autostart", AUTOSTART_NAME, NULL);
@@ -627,7 +627,7 @@ static void on_autostart_toggled(GtkToggleButton *tb, gpointer ud) {
     autostart_set(gtk_toggle_button_get_active(tb));
 }
 
-/* ---------- zone de notification ---------- */
+/* ---------- notification area ---------- */
 #ifdef HAVE_APPINDICATOR
 static AppIndicator *g_indicator = NULL;
 static GtkWidget *g_mainwin = NULL;
@@ -652,7 +652,7 @@ static void tray_setup(GtkWidget *win) {
     app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_ACTIVE);
     app_indicator_set_title(g_indicator, "pi-keyboard");
     GtkWidget *menu = gtk_menu_new();
-    GtkWidget *mshow = gtk_menu_item_new_with_label("Afficher le compagnon");
+    GtkWidget *mshow = gtk_menu_item_new_with_label("Show the companion");
     g_signal_connect(mshow, "activate", G_CALLBACK(tray_show), NULL);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), mshow);
     GtkWidget *mquit = gtk_menu_item_new_with_label("Quitter");

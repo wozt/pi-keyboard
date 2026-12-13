@@ -72,25 +72,25 @@
 #define PKR_TYPE_MOUSE 4
 #define PKR_TYPE_PROBE 5
 
-/* le mode legacy (wired/wireless/both) n'est conservé que pour la lecture
- * de l'ancienne configuration et sa migration en liaisons — il ne pilote
- * plus aucune décision de routage : le graphe pkmodel est la seule source. */
+/* the legacy mode (wired/wireless/both) is kept only to read the old
+ * configuration and migrate it into links — it no longer drives any
+ * routing decision: the pkmodel graph is the only source. */
 enum pk_mode { MODE_WIRED = 0, MODE_WIRELESS = 1, MODE_BOTH = 2 };
 
 struct input_dev {
     int fd;
     char name[256];
     bool is_mouse;
-    char busid[64];          /* "1-1.4" — résolu via sysfs à la capture */
-    uint8_t fns;             /* masque de bits enum pkfn_kind (pkcap) */
-    uint8_t fns_primary;     /* fonctions réellement portées par ce noeud */
-    /* état tenu par ce périphérique — permet de retirer uniquement sa
-     * contribution à la déconnexion, et de resemer après EVIOCGKEY */
-    uint8_t held[16];        /* bitmap usages hid <0x80 pressés */
-    uint8_t held_mod;        /* modificateurs pressés */
-    uint16_t held_consumer;  /* usage consumer pressé (0 = aucun) */
-    uint8_t held_buttons;    /* boutons souris pressés */
-    bool    held_pending;    /* état EVIOCGKEY en attente de routage */
+    char busid[64];          /* "1-1.4" — resolved via sysfs at capture time */
+    uint8_t fns;             /* bitmask of enum pkfn_kind (pkcap) */
+    uint8_t fns_primary;     /* functions actually carried by this node */
+    /* state held by this device — allows removing only its
+     * contribution on disconnect, and reseeding after EVIOCGKEY */
+    uint8_t held[16];        /* bitmap of hid usages <0x80 pressed */
+    uint8_t held_mod;        /* modifiers pressed */
+    uint16_t held_consumer;  /* consumer usage pressed (0 = none) */
+    uint8_t held_buttons;    /* mouse buttons pressed */
+    bool    held_pending;    /* EVIOCGKEY state awaiting routing */
     unsigned long ev_count;
     unsigned long rel_count;
 };
@@ -103,14 +103,14 @@ struct udp_target {
     uint64_t tx_packets;
     uint64_t tx_errors;
     char hostport[128];
-    /* preuves de reception: accusés PKA2 du destinataire (pkrecv v3+).
-     * aucun trafic de probe permanent — on ne sonde qu'un endpoint
-     * dégradé, à rythme lent, pour lui laisser une voie de retour. */
+    /* reception proofs: PKA2 acknowledgements from the receiver (pkrecv v3+).
+     * no permanent probe traffic — we only probe a degraded endpoint,
+     * at a slow rate, to leave it a way back. */
     bool ack_ever;
     uint64_t last_ack_us;
     uint64_t last_probe_us;
     uint64_t ack_count;
-    uint64_t last_tx_us;    /* emission de trafic utile — sondes exclues */
+    uint64_t last_tx_us;    /* useful traffic emission — probes excluded */
 };
 
 static struct input_dev inputs[PKD_MAX_INPUTS];
@@ -127,17 +127,17 @@ static char uart_path_cfg[64] = "/dev/serial0";
 static char match_cfg[128] = "";
 static uint32_t baud_cfg = 2000000;
 static bool shortcut_enabled = true;
-/* pause+N (1..9) : sélection du pc destinataire — le raccourci agit sur la
- * propriété usb_owner (le point où le câble usb du pico aboutit), jamais
- * sur le contenu du graphe. */
+/* pause+N (1..9): target pc selection — the shortcut acts on the
+ * usb_owner property (where the pico's usb cable lands), never
+ * on the graph contents. */
 static char sc_pc[9][64] = {
     "pause+1", "pause+2", "pause+3", "pause+4", "pause+5",
     "pause+6", "pause+7", "pause+8", "pause+9",
 };
 static char sc_cycle[64] = "pause+0";
 static char sc_btpair[64] = "pause+b";
-/* Le graphe persisté (agrégateurs, entrées, sorties) est la source de
- * vérité du routage : le moteur en compile une table à chaque mutation. */
+/* The persisted graph (aggregators, inputs, outputs) is the routing
+ * source of truth: the engine compiles a table on every mutation. */
 static struct pkg_graph_config graph_cfg;
 
 /* UART TX ring buffer, static memory only */
@@ -148,21 +148,21 @@ static uint32_t tx_overruns;
 /* wireless */
 static struct udp_target udp_targets[PKD_MAX_UDP_TARGETS];
 static struct pkrouter router;
-/* execution layer: endpoint (pc, ep) -> slot dans udp_targets, -1 si none */
+/* execution layer: endpoint (pc, ep) -> slot in udp_targets, -1 if none */
 static int ep_udp_slot[PKRT_MAX_PCS][PKRT_MAX_EPS];
 static int udp_target_count;
 
-/* ---------- moteur graphe ----------
- * état HID composé par agrégateur (chaque agrégateur fabrique ses propres
- * rapports NKRO/souris/consumer à partir des fonctions qu'on lui a reliées) */
+/* ---------- graph engine ----------
+ * per-aggregator composed HID state (each aggregator builds its own
+ * NKRO/mouse/consumer reports from the functions wired to it) */
 struct agg_rt {
     uint8_t  mod;
     uint8_t  bitmap[16];
     uint16_t consumer;
     uint8_t  mouse_buttons;
-    /* compteurs de pression par usage : deux claviers maintenant la même
-     * touche doivent la garder enfoncée tant que l'un la tient — le bit
-     * est posé quand le compteur passe à 1, retiré à 0 */
+    /* per-use press counters: two keyboards holding the same
+     * key must keep it pressed while either one holds it — the bit
+     * is set when the counter reaches 1, cleared at 0 */
     uint8_t  key_counts[128];
     uint8_t  mod_counts[8];
     uint8_t  btn_counts[8];
@@ -171,19 +171,19 @@ struct agg_rt {
 };
 static struct agg_rt agg_st[PKM_MAX_AGGS];
 
-/* endpoint effectif dédupliqué : (pc, transport matérialisé) alimenté par
- * un ou plusieurs agrégateurs ; les rapports y sont fusionnés avant envoi */
+/* deduplicated effective endpoint: (pc, materialized transport) fed by
+ * one or more aggregators; reports are merged before sending */
 struct eng_out {
     int      pc;          /* index router.pc */
     int      ep;          /* -2 = usb pico, sinon index endpoint */
-    uint8_t  aggs;        /* masque des indices d'agrégateurs qui l'alimentent */
-    uint32_t kinds;       /* masque 1<<pkfn_kind réellement transportés */
+    uint8_t  aggs;        /* mask of aggregator indices feeding it */
+    uint32_t kinds;       /* mask 1<<pkfn_kind actually carried */
 };
 #define ENG_MAX_OUT (PKRT_MAX_PCS * (PKRT_MAX_EPS + 1))
 static struct eng_out eng_out[ENG_MAX_OUT];
 static int    eng_out_count;
 static uint8_t eng_in_agg[PKD_MAX_INPUTS][PKFN_COUNT]; /* input → aggs par kind */
-static uint8_t eng_emitted[PKRT_MAX_PCS][PKRT_MAX_EPS + 1]; /* kinds émis (ep -2 → idx 0) */
+static uint8_t eng_emitted[PKRT_MAX_PCS][PKRT_MAX_EPS + 1]; /* emitted kinds (ep -2 → idx 0) */
 static struct pkmodel eng_model;
 static bool   eng_valid;
 
@@ -192,10 +192,10 @@ static void engine_sync(void);
 static void engine_flush_kind(int kind);
 static void engine_neutral(void);
 
-/* client du service bluetooth hid (pkbt) — le backend bt-zero lui
- * transmet les rapports; pkbt gère bluez/l2cap dans son propre processus
- * pour l'isolation des pannes (le daemon clavier ne doit jamais dépendre
- * de la pile bluetooth) */
+/* client of the bluetooth hid service (pkbt) — the bt-zero backend
+ * forwards reports to it; pkbt handles bluez/l2cap in its own process
+ * for failure isolation (the keyboard daemon must never depend
+ * on the bluetooth stack) */
 static int bt_fd = -1;
 static bool bt_host_connected;
 static uint64_t bt_last_connect_try_us;
@@ -305,12 +305,12 @@ static int uart_set_baud(int fd, uint32_t baud) {
 static void send_frame(uint8_t type, const uint8_t *payload, uint16_t len);
 static bool txbuf_drain(void);
 
-/* ---------- négociation de débit robuste ----------
+/* ---------- robust baud negotiation ----------
  *
- * le pico démarre toujours à 115200 et le daemon négocie ensuite un débit
- * rapide; un redémarrage de l'un sans l'autre laisse les deux extrémités
- * désynchronisées (cause 3 de l'incident-0001). on sonde donc les débits
- * jusqu'à réponse, puis on aligne — jamais de SET_BAUD à l'aveugle. */
+ * the pico always boots at 115200 and the daemon then negotiates a
+ * fast baud; restarting one without the other leaves both ends
+ * desynchronized (incident-0001 cause 3). so we probe bauds
+ * until we get a response, then align — never a blind SET_BAUD. */
 
 static volatile int probe_got_frame;
 static void probe_on_frame(void *ctx, const pk_frame_t *f) {
@@ -319,9 +319,9 @@ static void probe_on_frame(void *ctx, const pk_frame_t *f) {
 }
 static void probe_on_err(void *ctx, uint8_t err) { (void)ctx; (void)err; }
 
-/* retourne 1 si une trame valide revient à `baud` dans wait_ms. le 0x00
- * envoyé en premier resynchronise le parseur cobs du pico: une trame
- * partielle en cours est abandonnée au délimiteur. */
+/* returns 1 if a valid frame comes back at `baud` within wait_ms. the
+ * 0x00 sent first resynchronizes the pico's cobs parser: a partial
+ * frame in progress is dropped at the delimiter. */
 static int pico_probe_baud(int fd, uint32_t baud, int wait_ms) {
     if (uart_set_baud(fd, baud) < 0) return 0;
     tcflush(fd, TCIOFLUSH);
@@ -349,8 +349,8 @@ static int pico_probe_baud(int fd, uint32_t baud, int wait_ms) {
     return probe_got_frame;
 }
 
-/* balaie les débits, aligne sur baud_cfg, vérifie; retourne le débit actif
- * ou 0 si rien ne répond (liaison maintenue à baud_cfg en dégradé). */
+/* sweeps bauds, aligns to baud_cfg, verifies; returns the active baud
+ * or 0 if nothing answers (link kept at baud_cfg, degraded). */
 static uint32_t pico_baud_handshake(void) {
     static const uint32_t bauds[] = {115200, 460800, 921600, 1000000, 2000000};
     for (size_t i = 0; i < sizeof(bauds) / sizeof(bauds[0]); i++) {
@@ -420,10 +420,10 @@ static void send_frame(uint8_t type, const uint8_t *payload, uint16_t len) {
     if (n) txbuf_queue(encoded, n);
 }
 
-/* identité de session udp v2: emetteur persistant (hash machine-id) +
- * génération (heure de démarrage du daemon) — les redémarrages sont
- * reconnus explicitement côté récepteur, les paquets d'une génération
- * révolue sont ignorés. */
+/* udp v2 session identity: persistent emitter (machine-id hash) +
+ * generation (daemon start time) — restarts are explicitly
+ * recognized receiver-side; packets from a stale generation
+ * are ignored. */
 static uint32_t udp_emitter_id;
 static uint32_t udp_generation;
 
@@ -438,11 +438,11 @@ static void udp_session_init(void) {
         }
         fclose(f);
     }
-    /* génération strictement croissante, persistée : time(NULL) seul
-     * produit la même valeur lors de redémarrages rapprochés, et le
-     * récepteur ne pourrait pas distinguer la nouvelle session de
-     * l'ancienne. un compteur incrémenté à chaque démarrage garantit
-     * la monotonie quel que soit l'horloge. */
+    /* strictly increasing, persisted generation: time(NULL) alone
+     * produces the same value on quick restarts, and the
+     * receiver couldn't tell the new session from
+     * the old one. a counter incremented on every start guarantees
+     * monotonicity regardless of the clock. */
     const char *genpath = "/var/lib/pi-keyboard/generation";
     uint32_t gen = 0;
     f = fopen(genpath, "r");
@@ -461,7 +461,7 @@ static void udp_session_init(void) {
     udp_generation = gen;
 }
 
-/* envoi udp vers un slot unique — couche d'execution, sans decision */
+/* udp send to a single slot — execution layer, no decision */
 static void udp_send_one(int slot, uint8_t type, const uint8_t *payload, size_t len) {
     if (slot < 0 || slot >= udp_target_count) return;
     struct udp_target *t = &udp_targets[slot];
@@ -492,9 +492,9 @@ static void udp_send_one(int slot, uint8_t type, const uint8_t *payload, size_t 
 
 static uint64_t route_now_ms(void);
 
-/* réception des accusés PKA2 sur le socket d'émission du slot —
- * le récepteur répond à l'adresse source des paquets, donc les accusés
- * arrivent sur le même socket non connecté. */
+/* receive PKA2 acknowledgements on the slot's emission socket —
+ * the receiver replies to the packets' source address, so acks
+ * arrive on the same unconnected socket. */
 static void udp_recv_ack(int slot) {
     if (slot < 0 || slot >= udp_target_count) return;
     struct udp_target *t = &udp_targets[slot];
@@ -507,8 +507,8 @@ static void udp_recv_ack(int slot) {
         if (buf[0] != 'P' || buf[1] != 'K' || buf[2] != 'A' || buf[3] != '2') continue;
         uint32_t em = (uint32_t)(buf[4] | (buf[5] << 8) | (buf[6] << 16) | ((uint32_t)buf[7] << 24));
         uint32_t gen = (uint32_t)(buf[8] | (buf[9] << 8) | (buf[10] << 16) | ((uint32_t)buf[11] << 24));
-        /* ignorer les accusés d'une ancienne génération ou d'un autre
-         * émetteur — ils ne prouvent rien sur la session courante */
+        /* ignore acks from an old generation or another
+         * emitter — they prove nothing about the current session */
         if (em != udp_emitter_id || gen != udp_generation) continue;
         t->ack_ever = true;
         t->last_ack_us = now_us();
@@ -516,18 +516,18 @@ static void udp_recv_ack(int slot) {
     }
 }
 
-/* évaluation événementielle de la santé des endpoints udp, appelée à
- * chaque itération de la boucle principale (pas de thread, pas de
- * timer dédié). alimente la preuve et la santé du routeur.
+/* event-driven udp endpoint health evaluation, called on
+ * every main loop iteration (no thread, no dedicated
+ * timer). feeds router proof and health.
  *
- * sémantique :
- * - jamais d'accusé -> best-effort sain (compatibilité récepteurs v1/v2
- *   qui n'émettent pas d'accusés)
- * - accusés récents -> PROOF_ACKED, sain
- * - accusés interrompus depuis 4s -> PROOF_LOST, malsain : failover.
- *   une sonde PKR_TYPE_PROBE part alors toutes les 3s — paquet idempotent
- *   sans effet sur l'état HID — pour offrir une voie de retour quand le
- *   destinataire redevient joignable. aucune sonde sur un endpoint sain. */
+ * semantics:
+ * - never acked -> healthy best-effort (v1/v2 receiver compat
+ *   that emit no acks)
+ * - recent acks -> PROOF_ACKED, healthy
+ * - acks interrupted for 4s -> PROOF_LOST, unhealthy: failover.
+ *   a PKR_TYPE_PROBE is then sent every 3s — an idempotent packet
+ *   with no HID-state effect — to offer a way back when the
+ *   receiver becomes reachable again. no probes on a healthy endpoint. */
 static void udp_health_evaluate(void) {
     uint64_t now = now_us();
     for (int pi = 0; pi < router.pc_count; pi++) {
@@ -538,23 +538,23 @@ static void udp_health_evaluate(void) {
             if (slot < 0 || slot >= udp_target_count || !udp_targets[slot].valid) continue;
             struct udp_target *t = &udp_targets[slot];
             if (!t->ack_ever) {
-                /* jamais d'accusé: best-effort sain (compat v1/v2) */
+                /* never acked: healthy best-effort (v1/v2 compat) */
                 pkrt_set_ep_proof(pc, e, PKRT_PROOF_NONE);
                 pkrt_set_ep_health(pc, e, true, route_now_ms());
             } else if (now - t->last_ack_us < 4000000ull) {
                 pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
                 pkrt_set_ep_health(pc, e, true, route_now_ms());
             } else if (t->last_tx_us && now - t->last_tx_us < 4000000ull) {
-                /* trafic réellement émis récemment ET accusés interrompus:
-                 * vraie panne — failover. sans émission récente l'absence
-                 * d'accusés signifie juste que l'endpoint est inactif. */
+                /* real traffic recently emitted AND acks interrupted:
+                 * real failure — failover. without recent emission the
+                 * missing acks just mean the endpoint is idle. */
                 pkrt_set_ep_proof(pc, e, PKRT_PROOF_LOST);
                 pkrt_set_ep_health(pc, e, false, route_now_ms());
             } else if (pc->ep_proof[e] == PKRT_PROOF_LOST) {
-                /* endpoint dégradé: sonde idempotente lente pour offrir
-                 * une voie de retour. les endpoints sains ne sont jamais
-                 * sondés — pas de trafic de diagnostic permanent. la sonde
-                 * émet, donc elle ré-évalue la panne au prochain passage. */
+                /* degraded endpoint: slow idempotent probe to offer
+                 * a way back. healthy endpoints are never
+                 * probed — no permanent diagnostic traffic. the probe
+                 * emits, so it re-evaluates the failure next pass. */
                 pkrt_set_ep_health(pc, e, false, route_now_ms());
                 if (now - t->last_probe_us > 3000000ull) {
                     t->last_probe_us = now;
@@ -592,7 +592,7 @@ static void bt_client_connect(void) {
         struct epoll_event ev = { .events = EPOLLIN, .data.u32 = 0x800 };
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, bt_fd, &ev);
     }
-    /* demander l'état de connexion de l'hôte */
+    /* request the host connection state */
     uint8_t q[2] = { 12, 0 };
     send(bt_fd, q, 2, MSG_DONTWAIT);
 }
@@ -618,8 +618,8 @@ static void bt_client_io(void) {
         uint8_t type = buf[off], len = buf[off + 1];
         if (off + 2 + len > (size_t)n) break;
         if (type == 20 && len == 1) {
-            /* led poussée par l'hôte bluetooth: même traitement que la
-             * led venant de l'hôte usb — source de vérité commune */
+            /* led pushed by the bluetooth host: same handling as
+             * a led from the usb host — common source of truth */
             host_led_state = buf[off + 2];
             host_led_known = true;
             apply_leds_to_keyboards(host_led_state);
@@ -650,19 +650,19 @@ static void bt_pairing_start(void) {
     }
 }
 
-/* ---------- abstraction des backends de transport ----------
+/* ---------- transport backend abstraction ----------
  *
- * chaque type de transport a un backend enregistré ici. le routeur
- * décide QUEL endpoint utiliser, le backend sait COMMENT émettre.
- * les types sans implémentation (bluetooth, usbip tant que le backend
- * n'existe pas) sont explicitement indisponibles : jamais marqués sains,
- * jamais routés — on ne les fait pas passer pour de l'udp. */
+ * each transport type has a backend registered here. the router
+ * decides WHICH endpoint to use, the backend knows HOW to emit.
+ * types without an implementation (bluetooth, usbip until the backend
+ * exists) are explicitly unavailable: never marked healthy,
+ * never routed — we don't pass them off as udp. */
 struct pk_backend {
-    int type;             /* enum pkrt_type, -2 pour l'usb physique */
+    int type;             /* enum pkrt_type, -2 for physical usb */
     const char *name;
     bool implemented;
-    /* émission d'un rapport. pour l'usb: trame uart uart_msg. pour udp:
-     * datagramme udp_type vers le slot de l'endpoint. retourne 0 ok. */
+    /* emit a report. for usb: uart uart_msg frame. for udp:
+     * udp_type datagram to the endpoint's slot. returns 0 ok. */
     int (*emit)(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
                 const uint8_t *payload, size_t len);
 };
@@ -697,7 +697,7 @@ static int backend_bt_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_t
 static const struct pk_backend pk_backends[] = {
     { -2,             "usb",      true,  backend_usb_emit },
     { PKRT_UDP_ZERO,  "udp-zero", true,  backend_udp_emit },
-    { PKRT_USBIP,     "usbip",    false, NULL },  /* 0004-F — à développer côté zero */
+    { PKRT_USBIP,     "usbip",    false, NULL },  /* 0004-F — to be developed on the zero side */
     { PKRT_BT_ZERO,   "bt-zero",  true,  backend_bt_emit },
 };
 
@@ -707,10 +707,10 @@ static const struct pk_backend *backend_for(int transport_type) {
     return NULL;
 }
 
-/* émission sur un endpoint précis via son backend. transport: -2 usb,
- * sinon index endpoint dans le pc. les types non implémentés sont
- * silencieusement ignorés — ils ne doivent de toute façon jamais être
- * sélectionnés par le routeur puisque jamais sains. */
+/* emit on a specific endpoint via its backend. transport: -2 usb,
+ * else endpoint index in the pc. unimplemented types are
+ * silently ignored — they can never be selected by the
+ * router anyway since they're never healthy. */
 static int backend_emit(int pc_index, int transport, uint8_t uart_msg, uint8_t udp_type,
                         const uint8_t *payload, size_t len) {
     int type = -2;
@@ -724,8 +724,8 @@ static int backend_emit(int pc_index, int transport, uint8_t uart_msg, uint8_t u
     return be->emit(pc_index, transport, uart_msg, udp_type, payload, len);
 }
 
-/* les types sans backend implémenté ne peuvent pas être sains —
- * alimente le routeur en conséquence à chaque évaluation */
+/* types without an implemented backend can never be healthy —
+ * feed the router accordingly at each evaluation */
 static void backend_health_enforce(void) {
     for (int pi = 0; pi < router.pc_count; pi++) {
         struct pkrt_pc *pc = &router.pc[pi];
@@ -735,9 +735,9 @@ static void backend_health_enforce(void) {
                 pkrt_set_ep_health(pc, e, false, route_now_ms());
                 continue;
             }
-            /* bluetooth: le transport n'existe que si l'hôte est réellement
-             * connecté au service pkbt — jamais « connecté » sur la seule
-             * base de la configuration */
+            /* bluetooth: the transport only exists when the host is actually
+             * connected to the pkbt service — never "connected" on
+             * configuration alone */
             if (pc->ep[e].type == PKRT_BT_ZERO) {
                 bool healthy = bt_fd >= 0 && bt_host_connected;
                 pkrt_set_ep_health(pc, e, healthy, route_now_ms());
@@ -747,7 +747,7 @@ static void backend_health_enforce(void) {
     }
 }
 
-/* etat neutre pour les transitions de transport/PC (toujours zero) */
+/* neutral state for transport/PC transitions (always zero) */
 static void emit_neutral_kind(int pc_index, int transport, int kind) {
     static const uint8_t kbd_zero[PKD_KBD_REPORT_LEN] = {0};
     static const uint8_t mouse_zero[4] = {0};
@@ -788,8 +788,8 @@ static void release_key(uint8_t hid) {
 }
 
 /* ---------- outputs ----------
- * le graphe compilé (eng_out) décide seul des émissions : tout rapport
- * suit les liaisons agrégateur→transport→pc projetées par pkm_project. */
+ * the compiled graph (eng_out) alone decides emissions: every report
+ * follows the aggregator→transport→pc links projected by pkm_project. */
 
 static void flush_reports(void) {
     if (!eng_valid) return;
@@ -814,11 +814,11 @@ static void release_all(void) {
         inputs[i].held_consumer = 0;
         inputs[i].held_buttons = 0;
     }
-    /* neutralise chaque endpoint effectivement alimenté — aucune touche ne
-     * peut rester collée sur un chemin que le graphe vient de fermer */
+    /* neutralize every effectively-fed endpoint — no key can
+     * stay stuck on a path the graph just closed */
     engine_neutral();
-    /* libération générale explicite pour le pico : ordre volatile qui
-     * survit même si une trame de rapport neutre a été perdue en vol */
+    /* explicit release-all for the pico: a volatile command that
+     * survives even if a neutral report frame was lost in flight */
     send_frame(PK_MSG_HID_RELEASE_ALL, NULL, 0);
     kbd_dirty = false;
     consumer_dirty = false;
@@ -939,9 +939,9 @@ static bool combo_matches(const struct combo *c, uint8_t hid_key) {
     return true;
 }
 
-/* sélection de la destination physique usb : le lien pico ne peut servir
- * qu'un pc à la fois — le raccourci déplace usb_owner, le graphe décide
- * ensuite quelles liaisons deviennent actives ou passent en repli. */
+/* physical usb destination selection: the pico link can only
+ * serve one pc at a time — the shortcut moves usb_owner, the graph
+ * then decides which links go active or fall back. */
 static void select_usb_owner(int pc_index, const char *reason) {
     if (pc_index < 0 || pc_index >= router.pc_count) return;
     for (int i = 0; i < router.pc_count; i++) router.pc[i].usb_owner = 0;
@@ -1011,10 +1011,10 @@ static bool shortcut_filter(uint16_t code, int32_t value, uint8_t hid, uint8_t m
     return true;
 }
 
-/* applique une mutation d'état à tous les agrégateurs qui reçoivent la
- * fonction (input idx, kind) — l'état global continue d'exister pour les
- * raccourcis et les LED, la séparation par agrégateur permet le routage
- * différencié par destination. */
+/* applies a state mutation to every aggregator receiving the
+ * function (input idx, kind) — the global state still exists for
+ * shortcuts and LEDs; per-aggregator separation enables
+ * per-destination routing. */
 static void agg_feed_mouse_move(int idx, int dx, int dy, int wheel) {
     if (!eng_valid) return;
     uint8_t am = eng_in_agg[idx][PKFN_MOUSE];
@@ -1087,8 +1087,9 @@ static int8_t clamp8(int v) {
     return (int8_t)v;
 }
 
-/* même dispatch pour les événements clavier : met à jour l'état composé
- * de chaque agrégateur recevant la fonction clavier ou consumer. */
+/* same dispatch for keyboard events: updates the composed
+ * state of each aggregator receiving the keyboard or consumer
+ * function. */
 static void agg_feed_key(int idx, uint8_t hid, uint8_t modbit, uint16_t consumer,
                          bool pressed, int32_t value) {
     if (!eng_valid) return;
@@ -1100,8 +1101,8 @@ static void agg_feed_key(int idx, uint8_t hid, uint8_t modbit, uint16_t consumer
             if (modbit) {
                 int m = __builtin_ctz(modbit);
                 if (pressed) {
-                    /* value=2 sur un compteur nul : la répétition prouve
-                     * que la touche est tenue — resynchronise l'état */
+                    /* value=2 with a null counter: the repeat proves
+                     * the key is held — resynchronize the state */
                     if (value == 2) {
                         if (s->mod_counts[m] == 0) {
                             s->mod_counts[m] = 1;
@@ -1274,7 +1275,7 @@ static int try_grab_device(const char *path, const char *match_substring) {
     inputs[slot].fd = fd;
     inputs[slot].is_mouse = is_mouse;
     strncpy(inputs[slot].name, name, sizeof(inputs[slot].name) - 1);
-    /* capacités hid → masque pkfn_kind (patchbay) */
+    /* hid capabilities → pkfn_kind mask (patchbay) */
     #define PKD_HAS_KEY(k) (keybits[(k) / (8 * sizeof(long))] & (1ul << ((k) % (8 * sizeof(long)))))
     uint8_t fns = 0;
     const bool has_letters  = PKD_HAS_KEY(KEY_A) && PKD_HAS_KEY(KEY_Z);
@@ -1290,14 +1291,14 @@ static int try_grab_device(const char *path, const char *match_substring) {
             PKD_HAS_KEY(BTN_GAMEPAD) || PKD_HAS_KEY(BTN_JOYSTICK))
             fns |= (1u << PKFN_GAMEPAD);
     }
-    /* fonction primaire = celle que le noeud remplit vraiment ; les
-     * interfaces auxiliaires (contrôle RGB, récepteur unifying…) se
-     * déclarent souvent en plus et ne doivent pas apparaître en ports :
-     * - clavier : des lettres réelles
-     * - souris : axes relatifs ET bouton gauche
-     * - multimedia : touches consumer portées par un vrai clavier
-     * - manette : boutons gamepad
-     * les fonctions non primaires restent routables via le wildcard */
+    /* primary function = what the node actually delivers; auxiliary
+     * interfaces (RGB control, unifying receiver…) often
+     * declare extra functions and must not appear as ports:
+     * - keyboard: real letters
+     * - mouse: relative axes AND left button
+     * - multimedia: consumer keys on a real keyboard
+     * - gamepad: gamepad buttons
+     * non-primary functions stay routable via the wildcard */
     uint8_t fns_primary = 0;
     if (has_letters) {
         fns_primary |= (1u << PKFN_KEYBOARD);
@@ -1308,18 +1309,18 @@ static int try_grab_device(const char *path, const char *match_substring) {
     #undef PKD_HAS_KEY
     inputs[slot].fns = fns;
     inputs[slot].fns_primary = fns_primary;
-    /* identité stable : chemin usb physique via sysfs (jamais eventN) */
+    /* stable identity: physical usb path via sysfs (never eventN) */
     {
         const char *ev = strrchr(path, '/');
         char sdir[128], target[512];
         if (ev) {
             snprintf(sdir, sizeof(sdir), "/sys/class/input/%s/device", ev + 1);
-            /* chemin canonique : le lien relatif ".../input0" ne suffit
-             * pas — realpath remonte jusqu'au composant "busid:iface" */
+            /* canonical path: the relative link ".../input0" is not
+             * enough — realpath walks up to the "busid:iface" component */
             if (realpath(sdir, target)) {
                 /* .../usb1/1-1/1-1.1/1-1.1:1.0/0003:046D:C534.0006/input/…
-                 * le busid usb est le composant "<n>-<n…>:<iface>" —
-                 * le noeud hid "0003:vid:pid.x" ne doit pas gagner */
+                 * the usb busid is the "<n>-<n…>:<iface>" component —
+                 * the "0003:vid:pid.x" hid node must not win */
                 char *comp = NULL;
                 for (char *p = target; *p; p++) {
                     if (*p != '/') continue;
@@ -1327,8 +1328,8 @@ static int try_grab_device(const char *path, const char *match_substring) {
                     char *end = strchr(s, '/');
                     char *colon = strchr(s, ':');
                     if (!colon || (end && colon > end)) continue;
-                    /* préfixe type "1-1.4" : commence par un chiffre,
-                     * contient '-' */
+                    /* "1-1.4"-style prefix: starts with a digit,
+                     * contains '-' */
                     if (s[0] < '0' || s[0] > '9') continue;
                     int has_dash = 0;
                     for (char *q = s; q < colon; q++)
@@ -1345,9 +1346,9 @@ static int try_grab_device(const char *path, const char *match_substring) {
         if (!inputs[slot].busid[0] && ev)
             snprintf(inputs[slot].busid, sizeof(inputs[slot].busid), "%s", ev + 1);
     }
-    /* redémarrage du daemon : reconstitue les touches physiquement
-     * maintenues (EVIOCGKEY) — injection différée dans les agrégateurs
-     * une fois le moteur compilé, via held_pending */
+    /* daemon restart: reconstitutes physically-held
+     * keys (EVIOCGKEY) — deferred injection into aggregators
+     * once the engine is compiled, via held_pending */
     {
         uint8_t keys[(KEY_MAX + 8) / 8];
         if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) == 0) {
@@ -1424,7 +1425,7 @@ static void hotplug_add_device(int epfd, const char *devname) {
         stat_hotplug_adds++;
         fprintf(stderr, "pkdaemon: hotplug grabbed %s (%s)\n", path, inputs[slot].name);
         led_state_restore();
-        engine_recompile();   /* les entrées d'agrégateurs se résolvent par nom de noeud */
+        engine_recompile();   /* aggregator inputs resolve by node name */
     } else {
         ioctl(inputs[slot].fd, EVIOCGRAB, 0);
         close(inputs[slot].fd);
@@ -1439,10 +1440,10 @@ static void input_forget(int epfd, int idx) {
     close(inputs[idx].fd);
     inputs[idx].fd = -1;
     stat_hotplug_removes++;
-    /* retrait ciblé : seule la contribution de ce périphérique est
-     * retirée — une touche encore maintenue sur un autre clavier reste
-     * enfoncée (compteurs par usage dans chaque agrégateur). à faire
-     * avant engine_recompile, tant que eng_in_agg[idx] est encore mappé */
+    /* targeted removal: only this device's contribution is
+     * removed — a key still held on another keyboard stays
+     * pressed (per-use counters in each aggregator). must run
+     * before engine_recompile, while eng_in_agg[idx] is still mapped */
     for (int u = 0; u < 128; u++)
         if (inputs[idx].held[u >> 3] & (1u << (u & 7)))
             agg_feed_key(idx, (uint8_t)u, 0, 0, false, 0);
@@ -1527,16 +1528,16 @@ static void led_state_restore(void) {
     if (host_led_known) apply_leds_to_keyboards(host_led_state);
 }
 
-/* télémétrie du pont usb pico — remplie par les trames de statut
- * périodiquement interrogées (GET_VERSION au démarrage, GET_STATUS
- * toutes les 5 s). sert à la carte « pico » de l'interface web. */
+/* pico usb bridge telemetry — filled by status frames
+ * polled periodically (GET_VERSION at startup, GET_STATUS
+ * every 5 s). feeds the "pico" card of the web ui. */
 static char pico_fw_version[48];
 static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok;
 static int16_t pico_cyw_rc = -1;
 static uint8_t pico_boot_validated;
-static uint64_t pico_status_ms;   /* dernier GET_STATUS reçu */
+static uint64_t pico_status_ms;   /* last GET_STATUS received */
 
 static void on_frame(void *context, const pk_frame_t *frame) {
     wired_healthy = true;
@@ -1577,8 +1578,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         host_led_known = true;
         apply_leds_to_keyboards(leds);
     } else if (frame->type == PK_MSG_HID_SYNC_REQUEST) {
-        /* le pico demande l'état complet (boot, reprise du lien uart,
-         * remontée usb) : réémettre tous les rapports courants */
+        /* the pico requests the full state (boot, uart link
+         * recovery, usb remount): re-emit all current reports */
         engine_sync();
         txbuf_drain();
     }
@@ -1589,10 +1590,10 @@ static void on_error(void *context, uint8_t error) {
     (void)error;
 }
 
-/* resynchronisation complète : réémet l'état de chaque agrégateur sur
- * tous les endpoints actifs — réponse à PK_MSG_HID_SYNC_REQUEST, après
- * une renégociation uart et après chaque recompilation du moteur (un
- * endpoint nouvellement alimenté reçoit immédiatement l'état courant) */
+/* full resynchronization: re-emits each aggregator's state on
+ * every active endpoint — response to PK_MSG_HID_SYNC_REQUEST, after
+ * a uart renegotiation and after each engine recompile (a
+ * newly fed endpoint immediately receives the current state) */
 static void engine_sync(void) {
     for (int a = 0; a < PKM_MAX_AGGS; a++) {
         agg_st[a].d_kbd = true;
@@ -1666,8 +1667,8 @@ static int udp_target_add(const char *hostport) {
     snprintf(t->hostport, sizeof(t->hostport), "%s", hostport);
     int slot = udp_target_count;
     udp_target_count++;
-    /* les accusés du récepteur arrivent sur ce socket — le surveiller
-     * dans epoll si la boucle existe déjà (ajout à chaud via l'API) */
+    /* receiver acks arrive on this socket — watch it
+     * in epoll if the loop already exists (hot add via the API) */
     if (epoll_fd >= 0) {
         struct epoll_event ev = { .events = EPOLLIN, .data.u32 = (uint32_t)(0x600 + slot) };
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, t->fd, &ev);
@@ -1675,15 +1676,15 @@ static int udp_target_add(const char *hostport) {
     return 0;
 }
 
-/* synchronise les masques d'activation du routeur — le graphe décide des
- * liaisons ; ces flags ne restent que des capacités physiques : le pico
- * existe toujours, udp dépend du commutateur administratif udp_enabled. */
+/* synchronize the router's enable masks — the graph decides
+ * links; these flags remain mere physical capabilities: the pico
+ * always exists, udp depends on the udp_enabled admin switch. */
 static void router_sync_mode(void) {
     router.usb_enabled = 1;
     router.udp_enabled = udp_enabled ? 1 : 0;
 }
 
-/* pc par défaut de la migration legacy: usb propriétaire, actif. */
+/* default pc for legacy migration: usb owner, active. */
 static struct pkrt_pc *router_default_pc(void) {
     struct pkrt_pc *pc = pkrt_pc_find(&router, "default");
     if (!pc) {
@@ -1698,12 +1699,12 @@ static struct pkrt_pc *router_default_pc(void) {
     return pc;
 }
 
-/* attache un endpoint udp au pc et crée le slot d'execution correspondant */
+/* attach a udp endpoint to the pc and create its execution slot */
 static void router_attach_udp(struct pkrt_pc *pc, const char *hostport) {
     int pi = (int)(pc - router.pc);
     int ep = pkrt_ep_add(pc, PKRT_UDP_ZERO, hostport);
     if (ep < 0) return;
-    /* slot udp existant avec ce host:port ? */
+    /* existing udp slot with this host:port? */
     int slot = -1;
     for (int i = 0; i < udp_target_count; i++)
         if (udp_targets[i].valid && !strcmp(udp_targets[i].hostport, hostport)) slot = i;
@@ -1793,8 +1794,8 @@ static int graph_cfg_add_output(const char *agg, const char *tr, const char *pc,
 
 static void config_apply(const char *key, const char *val) {
     if (!strcmp(key, "graph_schema")) {
-        /* le fichier connaît déjà le format graphe : aucune migration
-         * legacy ne doit s'appliquer, même si le graphe est vide */
+        /* the file already uses the graph format: no legacy
+         * migration may apply, even if the graph is empty */
         graph_cfg.seen_schema = 1;
     } else if (!strcmp(key, "agg")) {
         char buf[PKM_ID_LEN + PKM_NAME_LEN + 32];
@@ -1829,15 +1830,15 @@ static void config_apply(const char *key, const char *val) {
             snprintf(m->os, sizeof(m->os), "%s", b + 1);
         }
     } else if (!strcmp(key, "mode")) {
-        /* clé héritée : lue uniquement pour la migration vers le graphe,
-         * sans effet direct sur le routage */
+        /* legacy key: read only for migration to the graph,
+         * with no direct effect on routing */
         if (!strcmp(val, "wireless")) mode = MODE_WIRELESS;
         else if (!strcmp(val, "both")) mode = MODE_BOTH;
         else mode = MODE_WIRED;
     } else if (!strcmp(key, "udp_enabled")) {
         udp_enabled = !strcmp(val, "1") || !strcmp(val, "yes");
     } else if (!strcmp(key, "udp_target")) {
-        /* legacy pre-0004: rattache au pc par défaut, usb propriétaire */
+        /* legacy pre-0004: attach to the default pc, usb owner */
         struct pkrt_pc *pc = router_default_pc();
         if (pc) router_attach_udp(pc, val);
         else udp_target_add(val);
@@ -1869,7 +1870,7 @@ static void config_apply(const char *key, const char *val) {
             }
         }
     } else if (!strcmp(key, "pcbt")) {
-        /* pcbt=<id>|<target> — target « any » = premier hôte appairé */
+        /* pcbt=<id>|<target> — "any" target = first paired host */
         char buf[128];
         snprintf(buf, sizeof(buf), "%s", val);
         char *sep = strchr(buf, '|');
@@ -1907,7 +1908,7 @@ static void config_apply(const char *key, const char *val) {
                key[11] >= '1' && key[11] <= '9' && !key[12]) {
         snprintf(sc_pc[key[11] - '1'], sizeof(sc_pc[0]), "%s", val);
     } else if (!strcmp(key, "shortcut_wired")) {
-        /* anciens raccourcis de mode → sélection des pc 1/2/3 */
+        /* old mode shortcuts → pc 1/2/3 selection */
         snprintf(sc_pc[0], sizeof(sc_pc[0]), "%s", val);
     } else if (!strcmp(key, "shortcut_wireless")) {
         snprintf(sc_pc[1], sizeof(sc_pc[1]), "%s", val);
@@ -1922,9 +1923,9 @@ static void config_apply(const char *key, const char *val) {
     }
 }
 
-/* mode legacy équivalent aux liaisons du graphe — écrit dans le fichier
- * uniquement pour qu'un éventuel ancien binaire retrouve un comportement
- * proche après un rollback. */
+/* legacy mode equivalent to the graph links — written to the file
+ * only so a possible old binary recovers similar behavior
+ * after a rollback. */
 static const char *legacy_mode_name(void) {
     bool has_usb = false, has_net = false;
     for (int i = 0; i < graph_cfg.output_count; i++) {
@@ -1972,8 +1973,8 @@ static void config_save(void) {
     fprintf(f, "match=%s\n", match_cfg);
     fprintf(f, "uart=%s\n", uart_path_cfg);
     fprintf(f, "baud=%u\n", baud_cfg);
-    /* clés historiques conservées pour un rollback éventuel — le nouveau
-     * démon les lit comme alias des sélections pc1..3 */
+    /* historical keys kept for a possible rollback — the new
+     * daemon reads them as aliases of the pc1..3 selections */
     fprintf(f, "shortcut_wired=%s\n", sc_pc[0]);
     fprintf(f, "shortcut_wireless=%s\n", sc_pc[1]);
     fprintf(f, "shortcut_both=%s\n", sc_pc[2]);
@@ -2060,7 +2061,7 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "mode_switches=%llu\n", (unsigned long long)stat_mode_switches);
     n += snprintf(out + n, cap - n, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
     n += snprintf(out + n, cap - n, "active_routes=%d\n", eng_out_count);
-    /* pont usb pico: télémétrie pour la carte web */
+    /* pico usb bridge: telemetry for the web card */
     n += snprintf(out + n, cap - n, "pico_fw=%s\n", pico_fw_version[0] ? pico_fw_version : "?");
     n += snprintf(out + n, cap - n, "pico_uptime_ms=%u\n", pico_uptime_ms);
     n += snprintf(out + n, cap - n, "pico_baud=%u\n", pico_baud_seen);
@@ -2098,8 +2099,8 @@ static void control_reply(int fd, const char *msg) {
     }
 }
 
-/* reconstruit le modèle patchbay depuis l'état courant (inputs evdev,
- * inventaire sysfs, routeur, backends) — partagé par GRAPH/LINKVAL/LINKADD */
+/* rebuilds the patchbay model from current state (evdev inputs,
+ * sysfs inventory, router, backends) — shared by GRAPH/LINKVAL/LINKADD */
 static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     struct pkg_input gin[PKD_MAX_INPUTS];
     int n_in = 0;
@@ -2126,7 +2127,7 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     pkg_build(m, gin, n_in, &router, st, &graph_cfg);
 }
 
-/* résout src → (dev_idx, fn_idx), pc_id → pc_idx, transport → tr dans m */
+/* resolves src → (dev_idx, fn_idx), pc_id → pc_idx, transport → tr in m */
 static int graph_resolve(const struct pkmodel *m, const char *src,
                          int *dev_idx, int *fn_idx,
                          const char *pc_id, int *pc_idx,
@@ -2146,13 +2147,13 @@ static int graph_resolve(const struct pkmodel *m, const char *src,
     return (*dev_idx >= 0 || *fn_idx >= 0) && *pc_idx >= 0 && *tr >= 0 ? 0 : -1;
 }
 
-/* ---------- moteur graphe ----------
- * le graphe persisté est la source de vérité : engine_recompile() projette
- * les liaisons (pkm_project) en endpoints réels, puis l'émission fusionne
- * les états des agrégateurs vers chaque endpoint actif. */
+/* ---------- graph engine ----------
+ * the persisted graph is the source of truth: engine_recompile() projects
+ * the links (pkm_project) into real endpoints, then emission merges
+ * aggregator states toward each active endpoint. */
 
-/* endpoint existant ou créé pour une liaison : retourne son index dans
- * pc->ep, -1 si impossible (table pleine, cible udp invalide) */
+/* existing endpoint or one created for a link: returns its index in
+ * pc->ep, -1 on failure (table full, invalid udp target) */
 static int ep_for_link(struct pkrt_pc *pc, int rt, const char *target) {
     int pi = (int)(pc - router.pc);
     for (int e = 0; e < pc->ep_count; e++)
@@ -2169,18 +2170,18 @@ static int ep_for_link(struct pkrt_pc *pc, int rt, const char *target) {
     }
     if (rt == PKRT_BT_ZERO)
         return pkrt_ep_add(pc, rt, target[0] ? target : "any");
-    return -1;   /* usbip logique : pas encore de backend (étape E) */
+    return -1;   /* logical usbip: no backend yet (step E) */
     (void)pi;
 }
 
-/* recompile la table de routage depuis le graphe : à appeler après toute
- * mutation (liaisons, agrégateurs, pc), changement de santé (usb, bt) ou
- * hotplug d'un périphérique capturé. */
+/* recompiles the routing table from the graph: call after any
+ * mutation (links, aggregators, pcs), health change (usb, bt) or
+ * hotplug of a captured device. */
 static void engine_recompile(void) {
     struct pkg_state st;
-    /* snapshot des sorties pour ne resynchroniser l'état hid que lorsque
-     * la topologie change réellement (sinon chaque recompilation — santé,
-     * hotplug — spammerait des rapports identiques) */
+    /* snapshot of outputs so hid state is resynced only when
+     * the topology actually changes (otherwise every recompile — health,
+     * hotplug — would spam identical reports) */
     struct eng_out prev_out[ENG_MAX_OUT];
     int prev_out_count = eng_out_count;
     memcpy(prev_out, eng_out, sizeof(prev_out));
@@ -2210,8 +2211,8 @@ static void engine_recompile(void) {
     memset(ep_used, 0, sizeof(ep_used));
     eng_out_count = 0;
 
-    /* passe 1 : résolution (pc, endpoint) de chaque liaison + dégradation
-     * si les preuves de réception de l'endpoint sont perdues */
+    /* pass 1: resolve (pc, endpoint) for each link + degrade
+     * if the endpoint's reception proofs are lost */
     int link_ep[PKM_MAX_LINKS];
     for (int li = 0; li < m->link_count; li++) {
         struct pklink *l = &m->link[li];
@@ -2231,20 +2232,20 @@ static void engine_recompile(void) {
         } else { l->pstatus = PKLS_UNAVAILABLE; continue; }
         if (ep >= 0) ep_used[pi][ep] = 1;
         link_ep[li] = (pi << 8) | (ep + 2);      /* encode pc + ep */
-        /* endpoint qui a prouvé puis perdu ses accusés : la liaison ne
-         * peut plus émettre — un éventuel repli est promu en passe 2 */
+        /* endpoint that proved then lost its acks: the link can
+         * no longer emit — a possible fallback is promoted in pass 2 */
         if (ep >= 0 && pc->ep_proof[ep] == PKRT_PROOF_LOST &&
             (l->pstatus == PKLS_ACTIVE || l->pstatus == PKLS_FALLBACK))
             l->pstatus = PKLS_UNAVAILABLE;
     }
-    /* passe 2 : promotion des replis — si aucune liaison primaire n'émet
-     * pour un couple (agrégateur, pc), un lien de repli exécutable prend
-     * le relais */
+    /* pass 2: fallback promotion — if no primary link emits
+     * for an (aggregator, pc) pair, an executable fallback link
+     * takes over */
     for (int li = 0; li < m->link_count; li++) {
         struct pklink *l = &m->link[li];
         if (!l->active || l->agg < 0 || l->pstatus != PKLS_STANDBY ||
             link_ep[li] == -3) continue;
-        /* endpoint de repli lui-même en panne → non promu */
+        /* fallback endpoint itself down → not promoted */
         int epi = (link_ep[li] & 0xff) - 2;
         if (epi >= 0 && router.pc[link_ep[li] >> 8].ep_proof[epi] == PKRT_PROOF_LOST) {
             l->pstatus = PKLS_UNAVAILABLE; continue;
@@ -2259,7 +2260,7 @@ static void engine_recompile(void) {
         }
         if (!covered) l->pstatus = PKLS_FALLBACK;
     }
-    /* passe 3 : eng_out dédupliqué par (pc, endpoint) */
+    /* pass 3: eng_out deduplicated by (pc, endpoint) */
     for (int li = 0; li < m->link_count; li++) {
         struct pklink *l = &m->link[li];
         if (!l->active || l->agg < 0) continue;
@@ -2279,14 +2280,14 @@ static void engine_recompile(void) {
         }
     }
 
-    /* endpoints non référencés par une liaison → désactivés : il ne doit
-     * exister aucune route invisible */
+    /* endpoints not referenced by a link → disabled: no
+     * invisible route may exist */
     for (int pi = 0; pi < router.pc_count; pi++)
         for (int e = 0; e < router.pc[pi].ep_count; e++)
             router.pc[pi].ep[e].enabled = ep_used[pi][e] ? 1 : 0;
 
-    /* entrées evdev → agrégateurs : un événement n'alimente que les
-     * agrégateurs dont la fonction correspondante est une entrée */
+    /* evdev inputs → aggregators: an event only feeds
+     * aggregators whose corresponding function is an input */
     memset(eng_in_agg, 0, sizeof(eng_in_agg));
     for (int i = 0; i < PKD_MAX_INPUTS; i++) {
         if (inputs[i].fd < 0 || !inputs[i].busid[0]) continue;
@@ -2309,8 +2310,8 @@ static void engine_recompile(void) {
         }
     }
 
-    /* kinds précédemment émis qui ne le sont plus → neutralisation, pour
-     * ne laisser aucune touche collée sur un chemin fermé */
+    /* previously emitted kinds that no longer are → neutralization, so
+     * no key stays stuck on a closed path */
     for (int pi = 0; pi < router.pc_count; pi++) {
         for (int e = -1; e < router.pc[pi].ep_count; e++) {
             int tr = (e < 0) ? -2 : e;
@@ -2335,8 +2336,8 @@ static void engine_recompile(void) {
     }
     eng_valid = true;
 
-    /* état tenu en attente de routage (état EVIOCGKEY semé au grab) :
-     * injection différée une fois eng_in_agg rempli */
+    /* held state awaiting routing (EVIOCGKEY state seeded at grab):
+     * deferred injection once eng_in_agg is filled */
     for (int i = 0; i < PKD_MAX_INPUTS; i++) {
         if (inputs[i].fd < 0 || !inputs[i].held_pending) continue;
         inputs[i].held_pending = false;
@@ -2353,9 +2354,9 @@ static void engine_recompile(void) {
                 agg_feed_mouse_button(i, (uint8_t)(1u << b), true);
     }
 
-    /* resynchronisation uniquement si la topologie des sorties a changé :
-     * un endpoint nouvellement alimenté reçoit l'état courant complet au
-     * prochain flush, sans spammer les recompilations sans effet */
+    /* resync only if the output topology changed:
+     * a newly fed endpoint gets the full current state on
+     * the next flush, without spamming no-op recompiles */
     bool changed = prev_out_count != eng_out_count ||
                    memcmp(prev_out, eng_out,
                           (size_t)eng_out_count * sizeof(eng_out[0])) != 0;
@@ -2368,8 +2369,8 @@ static void engine_recompile(void) {
     }
 }
 
-/* fusion des états de tous les agrégateurs alimentant un endpoint, puis
- * émission — appelée par engine_flush_kind pour chaque kind sale */
+/* merges the states of all aggregators feeding an endpoint, then
+ * emits — called by engine_flush_kind for each dirty kind */
 static void engine_flush_kind(int kind) {
     if (!eng_valid) return;
     for (int oi = 0; oi < eng_out_count; oi++) {
@@ -2421,7 +2422,7 @@ static void engine_flush_kind(int kind) {
         eng_emitted[o->pc][o->ep == -2 ? 0 : o->ep + 1] |= (uint8_t)(1u << kind);
         if (o->ep == -2) last_hid_send_us = now_us();
     }
-    /* consommation des deltas et des drapeaux sales par agrégateur */
+    /* consume per-aggregator deltas and dirty flags */
     for (int a = 0; a < PKM_MAX_AGGS; a++) {
         struct agg_rt *s = &agg_st[a];
         if (kind == PKFN_KEYBOARD) s->d_kbd = false;
@@ -2436,8 +2437,8 @@ static void engine_flush_kind(int kind) {
     }
 }
 
-/* neutralise tous les endpoints qui ont reçu des rapports — utilisée par
- * release_all() et avant les recompilations destructrices */
+/* neutralizes every endpoint that received reports — used by
+ * release_all() and before destructive recompiles */
 static void engine_neutral(void) {
     for (int pi = 0; pi < router.pc_count; pi++)
         for (int e = -1; e < router.pc[pi].ep_count; e++) {
@@ -2450,9 +2451,9 @@ static void engine_neutral(void) {
         }
 }
 
-/* migration : l'ancienne configuration (mode, activepc, routemode,
- * endpoints pc*) est convertie en agrégateur + liaisons explicites,
- * puis sauvegardée — le fichier d'origine est préservé en .bak-0005. */
+/* migration: the old configuration (mode, activepc, routemode,
+ * pc* endpoints) is converted to an aggregator + explicit links,
+ * then saved — the original file is preserved as .bak-0005. */
 static void graph_migrate_legacy(void) {
     if (graph_cfg.seen_schema) return;
     graph_cfg.seen_schema = 1;
@@ -2474,12 +2475,12 @@ static void graph_migrate_legacy(void) {
 
     static const char *const rt_names[PKRT_TYPE_COUNT] = {
         "usb-pico", "udp-zero", "usbip-virt", "bt-zero" };
-    if (graph_cfg_add_agg("compat", "Routage migré", "hid-composite") < 0) return;
+    if (graph_cfg_add_agg("compat", "Routing migrated", "hid-composite") < 0) return;
     (void)graph_cfg_add_input("compat", "*");
     for (int pi = 0; pi < router.pc_count; pi++) {
         const struct pkrt_pc *pc = &router.pc[pi];
-        /* même portée que l'ancien moteur : single = le pc actif,
-         * broadcast = les pc marqués diffusion */
+        /* same scope as the old engine: single = the active pc,
+         * broadcast = pcs flagged for broadcast */
         int targeted = (router.mode == PKRT_BROADCAST)
             ? pc->broadcast
             : (!strcmp(pc->id, router.active_pc) ||
@@ -2501,7 +2502,7 @@ static void graph_migrate_legacy(void) {
             has_primary = 1;
         }
     }
-    fprintf(stderr, "pkdaemon: configuration legacy migree vers le graphe\n");
+    fprintf(stderr, "pkdaemon: legacy configuration migrated to the graph\n");
     config_save();
 }
 
@@ -2512,7 +2513,7 @@ static void control_handle_command(int fd, char *line) {
         build_status(buf, sizeof(buf));
         control_reply(fd, buf);
     } else if (!strncmp(line, "SETMODE ", 8)) {
-        control_reply(fd, "ERR modes supprimes — le graphe pilote le routage (liaison agregateur→transport→pc)\n");
+        control_reply(fd, "ERR modes removed — the graph drives routing (aggregator→transport→pc link)\n");
     } else if (!strncmp(line, "GETMODE", 7)) {
         control_reply(fd, "mode=graph\n");
     } else if (!strncmp(line, "SET ", 4)) {
@@ -2523,8 +2524,8 @@ static void control_handle_command(int fd, char *line) {
         config_trim(eq + 1);
         config_apply(line + 4, eq + 1);
         reload_combos();
-        router_sync_mode();     /* udp_enabled peut avoir changé */
-        engine_recompile();     /* les cles agg/aggout modifient le graphe */
+        router_sync_mode();     /* udp_enabled may have changed */
+        engine_recompile();     /* the agg/aggout keys modify the graph */
         config_save();
         control_reply(fd, "OK\n");
     } else if (!strncmp(line, "PCLIST", 6)) {
@@ -2556,9 +2557,9 @@ static void control_handle_command(int fd, char *line) {
         }
         control_reply(fd, buf);
     } else if (!strncmp(line, "GRAPH", 5)) {
-        /* graphe patchbay complet en json : périphériques (inventaire
-         * sysfs + captures evdev), fonctions, transports, pc, liaisons
-         * dérivées de l'état effectif du routeur, matrices de cap. */
+        /* full patchbay graph as json: devices (sysfs inventory
+         * + evdev captures), functions, transports, pcs, links
+         * derived from the router's effective state, cap matrices. */
         static char buf[24576];
         struct pkmodel m;
         struct pkg_state st;
@@ -2603,9 +2604,9 @@ static void control_handle_command(int fd, char *line) {
             control_reply(fd, "ERR unable to save input\n");
         } else { engine_recompile(); config_save(); control_reply(fd, "OK input routed\n"); }
     } else if (!strncmp(line, "AGGINPUTDEL ", 12)) {
-        /* AGGINPUTDEL <agg>|<fn|*> — retire l'entrée; si l'entrée était le
-         * wildcard, il est d'abord matérialisé en liste explicite pour
-         * que la suppression cible bien cette seule fonction. */
+        /* AGGINPUTDEL <agg>|<fn|*> — removes the input; if the input was
+         * the wildcard, it is first materialized into an explicit list
+         * so the removal targets only that function. */
         char buf[PKM_ID_LEN * 2 + 4];
         snprintf(buf, sizeof(buf), "%s", line + 12);
         char *sep = strchr(buf, '|');
@@ -2613,7 +2614,7 @@ static void control_handle_command(int fd, char *line) {
         *sep = 0;
         int ai = graph_cfg_agg_index(buf);
         if (ai < 0) { control_reply(fd, "ERR unknown aggregator\n"); return; }
-        /* « * » désigne le wildcard lui-même : suppression directe */
+        /* "*" denotes the wildcard itself: direct removal */
         if (!strcmp(sep + 1, "*")) {
             int removed = 0;
             for (int i = graph_cfg.input_count - 1; i >= 0; i--)
@@ -2734,9 +2735,10 @@ static void control_handle_command(int fd, char *line) {
                  rc, pkl_rc_name(rc), reason);
         control_reply(fd, out);
     } else if (!strncmp(line, "LINKADD ", 8)) {
-        /* LINKADD <src>|<transport>|<pcid>|<target>|<backup> — validation
-         * obligatoire via le modèle, puis traduction dans le moteur
-         * actuel : endpoint udp/bt activé ou créé, usb-pico = usb_owner. */
+        /* LINKADD <src>|<transport>|<pcid>|<target>|<backup> — mandatory
+         * validation through the model, then translation into the
+         * current engine: udp/bt endpoint enabled or created,
+         * usb-pico = usb_owner. */
         char buf[400], reason[PKM_REASON_LEN] = {0};
         snprintf(buf, sizeof(buf), "%s", line + 8);
         char *f[5] = {0}; int nf = 0;
@@ -2753,7 +2755,7 @@ static void control_handle_command(int fd, char *line) {
             return;
         }
         if (fn_idx >= 0) {
-            control_reply(fd, "ERR les fonctions hid passent par un agregateur (AGGINPUTADD/AGGOUTADD)\n");
+            control_reply(fd, "ERR hid functions go through an aggregator (AGGINPUTADD/AGGOUTADD)\n");
             return;
         }
         int rc = pkm_link_validate(&m, dev_idx, -1, tr, pc_idx,
@@ -2764,15 +2766,15 @@ static void control_handle_command(int fd, char *line) {
             control_reply(fd, out);
             return;
         }
-        /* usbip réel : machine à états dédiée — étape E */
-        control_reply(fd, "ERR usbip-real pas encore applique (etape E)\n");
+        /* real usbip: dedicated state machine — step E */
+        control_reply(fd, "ERR usbip-real not applied yet (step E)\n");
     } else if (!strncmp(line, "LINKDEL ", 8)) {
-        /* les liaisons hid vivent dans le graphe — la suppression passe
-         * par AGGOUTDEL ; seul un export usbip réel aurait ici un sens,
-         * et son backend est l'étape E */
-        control_reply(fd, "ERR suppression via le graphe (AGGOUTDEL)\n");
+        /* hid links live in the graph — removal goes through
+         * AGGOUTDEL; only a real usbip export would make sense
+         * here, and its backend is step E */
+        control_reply(fd, "ERR removal via the graph (AGGOUTDEL)\n");
     } else if (!strncmp(line, "PCDEL ", 6)) {
-        /* neutraliser avant suppression si ce pc recevait du trafic */
+        /* neutralize before removal if this pc was receiving traffic */
         struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
         int pi = (int)(pc - router.pc);
@@ -2783,7 +2785,7 @@ static void control_handle_command(int fd, char *line) {
             for (int k = 0; k < PKFN_COUNT; k++)
                 if (m & (1u << k)) emit_neutral_kind(pi, tr, k);
         }
-        /* purge des liaisons + métadonnées du graphe pour ce pc */
+        /* purge links + graph metadata for this pc */
         for (int i = graph_cfg.output_count - 1; i >= 0; i--)
             if (!strcmp(graph_cfg.output[i].pc_id, pc->id)) {
                 memmove(&graph_cfg.output[i], &graph_cfg.output[i + 1],
@@ -2797,8 +2799,8 @@ static void control_handle_command(int fd, char *line) {
                 graph_cfg.pc_meta_count--;
             }
         int removed = pkrt_pc_del(&router, line + 6);
-        /* translater les tables indexées par pc: slots udp et états émis —
-         * mêmes décalages que dans le routeur */
+        /* shift the pc-indexed tables: udp slots and emitted states —
+         * same shifts as in the router */
         for (int i = removed; i < router.pc_count; i++) {
             memcpy(ep_udp_slot[i], ep_udp_slot[i + 1], sizeof(ep_udp_slot[0]));
             memcpy(eng_emitted[i], eng_emitted[i + 1], sizeof(eng_emitted[0]));
@@ -2826,9 +2828,9 @@ static void control_handle_command(int fd, char *line) {
                !strncmp(line, "PCUDPADD ", 9) ||
                !strncmp(line, "PCBTADD ", 8) ||
                !strncmp(line, "PCBROADCAST ", 12)) {
-        /* endpoints, priorites, modes et diffusion sont des propriétés des
-         * liaisons du graphe désormais — plus de moteur parallèle */
-        control_reply(fd, "ERR obsolete — utilisez les liaisons du patchbay (aggregation-link)\n");
+        /* endpoints, priorities, modes and broadcast are now properties
+         * of the graph links — no more parallel engine */
+        control_reply(fd, "ERR obsolete — use patchbay links (aggregation-link)\n");
     } else if (!strncmp(line, "PCADD ", 6)) {
         char buf[96];
         snprintf(buf, sizeof(buf), "%s", line + 6);
@@ -2867,13 +2869,13 @@ static void control_handle_command(int fd, char *line) {
         n += snprintf(buf + n, sizeof(buf) - n, ".\n");
         control_reply(fd, buf);
     } else if (!strncmp(line, "RELEASEALL", 10)) {
-        /* récupération explicite : libère tous les états hid (touche
-         * collée, désynchronisation) — action volontaire de maintenance */
+        /* explicit recovery: releases all hid states (stuck
+         * key, desynchronization) — voluntary maintenance action */
         release_all();
         txbuf_drain();
         control_reply(fd, "OK released\n");
     } else if (!strncmp(line, "RESYNC", 6)) {
-        /* repousse l'état hid complet sur tous les endpoints actifs */
+        /* pushes the full hid state to every active endpoint */
         engine_sync();
         txbuf_drain();
         control_reply(fd, "OK resynced\n");
@@ -2921,10 +2923,10 @@ static void control_client_io(int slot) {
 }
 
 
-/* ---------- découverte udp lan ----------
- * le compagnon GTK broadcaste 'PKDISCOVER' sur udp/7213; on répond
- * 'PKZERO|<hostname>' à l'émetteur. trafic uniquement sur sollicitation
- * — pas d'annonce périodique. */
+/* ---------- lan udp discovery ----------
+ * the GTK companion broadcasts 'PKDISCOVER' on udp/7213; we reply
+ * 'PKZERO|<hostname>' to the sender. traffic only on solicitation
+ * — no periodic announcement. */
 static int discovery_fd = -1;
 
 static int discovery_open(void) {
@@ -3014,8 +3016,8 @@ int main(int argc, char **argv) {
         for (int e = 0; e < PKRT_MAX_EPS; e++) ep_udp_slot[i][e] = -1;
     config_load(PKD_CONFIG_PATH);
     config_load(PKD_CONFIG_FALLBACK);
-    /* migration legacy: sans aucune définition de PC, tout repose sur le
-     * pc par défaut usb — comportement strictement identique à pré-0004 */
+    /* legacy migration: with no PC definition at all, everything relies on
+     * the default usb pc — behavior strictly identical to pre-0004 */
     if (!router.pc_count) {
         struct pkrt_pc *pc = router_default_pc();
         if (pc) {
@@ -3066,16 +3068,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "no keyboard yet; waiting for hotplug\n");
     }
 
-    /* le graphe devient la source de vérité : conversion des anciennes
-     * routes (mode/activepc/endpoints) en liaisons explicites si le
-     * fichier ne contient pas encore de schema graphe, puis compilation */
+    /* the graph becomes the source of truth: convert old
+     * routes (mode/activepc/endpoints) into explicit links if the
+     * file has no graph schema yet, then compile */
     graph_migrate_legacy();
     engine_recompile();
     fprintf(stderr, "engine: %d routes actives, %d agregats, schema=%d\n",
             eng_out_count, graph_cfg.agg_count, graph_cfg.seen_schema ? 1 : 0);
 
     if (!pico_baud_handshake())
-        fprintf(stderr, "warning: pico uart ne repond a aucun debit\n");
+        fprintf(stderr, "warning: pico uart answers at no baud\n");
     /* ask the Pico for the current host LED state (it stores every output
      * report the usb host pushes). the answer arrives as a regular
      * HID_LED frame and is applied to the physical keyboards, restoring
@@ -3122,8 +3124,8 @@ int main(int argc, char **argv) {
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, discovery_fd, &ev);
     }
 
-    /* sockets des cibles udp configurées au chargement: réception des
-     * accusés de réception (les ajouts à chaud s'enregistrent eux-mêmes) */
+    /* sockets for udp targets configured at load: receive
+     * acks (hot adds register themselves) */
     for (int i = 0; i < udp_target_count; i++) {
         if (!udp_targets[i].valid) continue;
         ev.events = EPOLLIN;
@@ -3212,8 +3214,8 @@ int main(int argc, char **argv) {
             }
             if (dead) input_forget(epoll_fd, idx);
         }
-        /* télémétrie pico (carte web « pont usb »): statut léger toutes
-         * les 5 s — l'uart est partagé avec le chemin hid, cadence basse */
+        /* pico telemetry (web "usb bridge" card): light status every
+         * 5 s — the uart is shared with the hid path, low cadence */
         {
             static uint64_t last_pico_status_ms;
             uint64_t now_ms_q = route_now_ms();
@@ -3224,8 +3226,8 @@ int main(int argc, char **argv) {
         }
         udp_health_evaluate();
         backend_health_enforce();
-        /* une transition de santé (usb, endpoint udp/bt) change la
-         * projection : recompilation pour activer les replis */
+        /* a health transition (usb, udp/bt endpoint) changes the
+         * projection: recompile to activate fallbacks */
         {
             static uint8_t health_sig[PKRT_MAX_PCS * PKRT_MAX_EPS + 2];
             uint8_t sig[sizeof(health_sig)];
@@ -3242,7 +3244,7 @@ int main(int argc, char **argv) {
                 engine_recompile();
             }
         }
-        bt_client_connect();   /* no-op si connecté ou tentative récente */
+        bt_client_connect();   /* no-op if connected or recently attempted */
         /* keyboards that never emit the Pause release event would otherwise
          * leave the modifier latched forever: expire it after 2s of silence.
          * Repeat events keep it alive while genuinely held on sane hardware. */
@@ -3252,16 +3254,16 @@ int main(int argc, char **argv) {
         flush_reports();
         txbuf_drain();
 
-        /* cause 3 incident-0001: le pico redémarre à 115200 sans prévenir.
-         * aucune trame reçue depuis 10s → renégociation complète du débit. */
+        /* incident-0001 cause 3: the pico reboots at 115200 without
+         * warning. no frame received for 10s → full baud renegotiation. */
         static uint64_t last_resync_ms;
         if (route_now_ms() - last_uart_rx_ms > 10000 &&
             route_now_ms() - last_resync_ms > 15000) {
             last_resync_ms = route_now_ms();
-            fprintf(stderr, "uart silencieux depuis 10s, renégociation du débit\n");
+            fprintf(stderr, "uart silent for 10s, renegotiating baud\n");
             pico_baud_handshake();
-            /* le pico a pu redémarrer ou perdre l'état hid : repousser
-             * l'état complet (les rapports sont idempotents) */
+            /* the pico may have rebooted or lost the hid state: push
+             * the full state back (reports are idempotent) */
             engine_sync();
             txbuf_drain();
         }

@@ -1,173 +1,173 @@
-# État d'avancement phase 0002 (fichier de suivi de session)
+# Phase 0002 progress status (session tracking file)
 
-## Fait et compilé, PAS ENCORE TESTÉ sur matériel
+## Done and compiled, NOT YET TESTED on hardware
 
-1. `zero/daemon/pkdaemon.c` v2 : modes wired/wireless/both, bascule immédiate
-   avec release_all, raccourcis configurables (ctrl+alt+1/2/3 défaut,
-   parse_combo supporte ctrl/shift/alt/meta + lettres/chiffres/f1-f12,
-   désactivable), socket de contrôle unix `/run/pi-keyboard/control.sock`
-   (fallback /tmp) avec commandes STATUS/SETMODE/GETMODE/SET k=v/GETCONF/PING,
-   config persistée `/etc/pi-keyboard/pkdaemon.conf` (fallback ./),
-   sortie UDP non bloquante multi-cibles (format radio PK01, port 7210),
-   statistiques percentiles (ring 256 échantillons roundtrip).
-   COMPILÉ sur le Zero (gcc natif, warnings mineurs seulement).
-   Binaire sur le Zero : pi-keyboard/zero/daemon/pkdaemon (compilé avec
+1. `zero/daemon/pkdaemon.c` v2: wired/wireless/both modes, immediate
+   switch with release_all, configurable shortcuts (ctrl+alt+1/2/3 default,
+   parse_combo supports ctrl/shift/alt/meta + letters/digits/f1-f12,
+   disableable), unix control socket `/run/pi-keyboard/control.sock`
+   (/tmp fallback) with STATUS/SETMODE/GETMODE/SET k=v/GETCONF/PING commands,
+   persisted config `/etc/pi-keyboard/pkdaemon.conf` (./ fallback),
+   non-blocking multi-target UDP output (PK01 radio format, port 7210),
+   percentile statistics (256-sample roundtrip ring).
+   COMPILED on the Zero (native gcc, minor warnings only).
+   Binary on the Zero: pi-keyboard/zero/daemon/pkdaemon (built with
    `gcc -O2 -Wall -Wextra -o pkdaemon pkdaemon.c ../../common/protocol/src/pk_protocol.c -I../../common/protocol/include`)
-2. `zero/receiver/pkrecv.c` + `pk_hid_to_linux.h` : récepteur UDP → uinput
-   pour hôte Linux distant. COMPILÉ sur PC x86. Table reverse générée
-   (dédoublonnée, consumer filtré). JAMAIS TESTÉ.
-3. Architecture complète dans `docs/phase-0002-architecture.md`.
+2. `zero/receiver/pkrecv.c` + `pk_hid_to_linux.h`: UDP → uinput receiver
+   for remote Linux host. COMPILED on x86 PC. Generated reverse table
+   (deduplicated, consumer filtered). NEVER TESTED.
+3. Full architecture in `docs/phase-0002-architecture.md`.
 
-## Prochaines étapes immédiates (dans l'ordre)
+## Immediate next steps (in order)
 
-1. rsync dépôt vers Zero (déjà fait une fois), recompiler pkdaemon.
-2. Test non-régression filaire : pk_uinput_kbd → pkdaemon → UART → Pico →
-   capture PC (avec grab EVIOCGRAB protecteur, méthode éprouvée phase 0001 :
-   harnais python sur /dev/input/eventX des 2 interfaces).
-   Vérifier : modificateurs, appuis simultanés, répétitions, consumer,
-   zéro perte/doublon/touche bloquée.
-3. Test udp-zero : lancer pkrecv sur le PC local (uinput), configurer
-   pkdaemon mode=both udp_target=192.168.2.x, vérifier injection.
-4. Mesure latence bout-en-bout segmentée (déjà instrumentée dans daemon).
-5. Ensuite : web UI (zero/web/), puis udp-pico (firmware WiFi core1/lwIP),
-   bt-hid (BTstack), usbip (scripts). Firmware : ajouter PK_MSG_SET_OUTPUTS.
-   [note 0004 : les transports natifs du pico ont été abandonnés —
-   dead end matériel, voir phase-0004-progress.md]
-6. Validation clavier physique avec l'utilisateur à la fin.
+1. rsync repo to Zero (done once already), rebuild pkdaemon.
+2. Wired non-regression test: pk_uinput_kbd → pkdaemon → UART → Pico →
+   PC capture (with protective EVIOCGRAB grab, proven phase-0001 method:
+   python harness on /dev/input/eventX of the 2 interfaces).
+   Check: modifiers, simultaneous presses, repeats, consumer,
+   zero loss/duplicates/stuck keys.
+3. udp-zero test: run pkrecv on the local PC (uinput), configure
+   pkdaemon mode=both udp_target=192.168.2.x, verify injection.
+4. Segmented end-to-end latency measurement (already instrumented in daemon).
+5. Then: web UI (zero/web/), then udp-pico (WiFi core1/lwIP firmware),
+   bt-hid (BTstack), usbip (scripts). Firmware: add PK_MSG_SET_OUTPUTS.
+   [0004 note: the pico's native transports were abandoned —
+   hardware dead end, see phase-0004-progress.md]
+6. Physical keyboard validation with the user at the end.
 
-## Pièges connus
+## Known traps
 
-- Le clavier physique sur le Zero s'appelle " USB Keyboard" (event2-4) ;
-  le match par défaut du daemon est "Evision" qui est sur le PC. Configurer
-  match dans pkdaemon.conf ou --match.
-- Toujours grabber EVIOCGRAB côté PC pendant les tests d'injection.
-- Le daemon v2 release_all émet inconditionnellement sur UART même en mode
-  wireless au démarrage : vérifier la logique (mode==MODE_WIRED forcé dans
-  release_all pour le cas exit) — à relire.
-- compile pkrecv cible : hôte distant Linux quelconque (tester sur le PC
-  local d'abord).
+- The physical keyboard on the Zero is named " USB Keyboard" (event2-4);
+  the daemon's default match is "Evision" which is on the PC. Configure
+  match in pkdaemon.conf or --match.
+- Always EVIOCGRAB on the PC side during injection tests.
+- The v2 daemon's release_all unconditionally emits on UART even in
+  wireless mode at startup: check the logic (mode==MODE_WIRED forced in
+  release_all for the exit case) — to reread.
+- pkrecv target compile: any remote Linux host (test on the local PC
+  first).
 
-## Validation clavier réel (11/12/2025 soir) — VALIDÉ
+## Real keyboard validation (11/12/2025 evening) — VALIDATED
 
-- Frappe quotidienne complète à travers la chaîne (message tapé par l'utilisateur).
-- Toutes les lettres corrigées (bug ordre de scan Linux vs alphabétique HID).
-- Appui long : répétition continue validée (heartbeat 100 ms dans le daemon).
-- Multi-appuis : NKRO bitmap 128 touches implémenté de bout en bout
-  (descripteur custom, conversion boot protocol dans le firmware pour BIOS).
-- LEDs caps/num : chaîne complète validée. PC envoie output report au
-  pico-keyboard -> Pico forwarde via UART (PK_MSG_HID_LED) -> daemon écrit
-  EV_LED dans le clavier physique. Bug clé : le daemon ouvrait les devices
-  en O_RDONLY, les écritures LED échouaient silencieusement (corrigé O_RDWR).
-- Arrêt défil / scroll lock : ignoré volontairement. Preuve par evtest que
-  le clavier Evision n'émet AUCUN événement pour cette touche (matériel),
-  et Linux/Wayland ignore scroll lock même avec un clavier en direct.
-- Hotplug validé en architecture (inotify), à tester plus en profondeur.
-- Limitation restante : la limite de rollover constatée dépend de la matrice
-  du clavier physique branché, pas de notre chaîne (128 usages NKRO).
+- Full daily typing through the chain (message typed by the user).
+- All letters fixed (Linux scan order vs alphabetical HID bug).
+- Long press: continuous repeat validated (100 ms heartbeat in the daemon).
+- Multi-press: 128-key NKRO bitmap implemented end to end
+  (custom descriptor, boot protocol conversion in firmware for BIOS).
+- caps/num LEDs: full chain validated. PC sends output report to the
+  pico-keyboard -> Pico forwards via UART (PK_MSG_HID_LED) -> daemon writes
+  EV_LED into the physical keyboard. Key bug: the daemon opened devices
+  O_RDONLY, LED writes failed silently (fixed to O_RDWR).
+- Scroll lock: deliberately ignored. Proven by evtest that the Evision
+  keyboard emits NO event for that key (hardware), and Linux/Wayland
+  ignores scroll lock even with a direct keyboard.
+- Hotplug validated in architecture (inotify), to test more deeply.
+- Remaining limitation: the observed rollover limit depends on the
+  physical keyboard's matrix, not on our chain (128-usage NKRO).
 
-## DÉCISION DESIGN POUR LA SUITE (à implémenter)
+## DESIGN DECISION FOR THE REST (to implement)
 
-**La touche Pause/Attn (Pause/Break) est la "special key" remplaçant Fn.**
-Elle doit être TOTALEMENT bypassée : jamais transmise aux destinataires,
-elle sert de touche modificatrice pour les raccourcis système
-(Pause+1/2/3 pour les modes, etc.). Le daemon doit l'intercepter comme
-modificateur spécial dans le moteur de raccourcis. Linux KEY_PAUSE = 119,
-HID usage 0x48. Attention : certains claviers émettent Pause avec une
-séquence spéciale (ctrl+numlock historiquement) — à vérifier sur evtest.
+**The Pause/Attn (Pause/Break) key is the "special key" replacing Fn.**
+It must be TOTALLY bypassed: never forwarded to receivers,
+it serves as a modifier key for system shortcuts
+(Pause+1/2/3 for modes, etc.). The daemon must intercept it as a
+special modifier in the shortcut engine. Linux KEY_PAUSE = 119,
+HID usage 0x48. Careful: some keyboards emit Pause with a special
+sequence (ctrl+numlock historically) — verify on evtest.
 
-## Souris forwardée — VALIDÉ (11/12/2025 nuit)
+## Forwarded mouse — VALIDATED (11/12/2025 night)
 
-- Architecture : périphérique composite USB (PAS un hub — un hub ne s'émule
-  pas côté device). 3 interfaces HID : clavier NKRO, consumer, souris boot.
-- PK_MSG_HID_MOUSE (0x13) : 4 octets buttons/dx/dy/wheel, accumulés par
-  tranche de 127 max par rapport.
-- Bugs trouvés au diagnostic :
-  1. match_cfg par défaut "Evision" rejetait la Logitech -> défaut vide.
-  2. vc4-hdmi (CEC) grabée -> exclusion par nom "vc4".
-  3. BUG PRINCIPAL : classification is_mouse testait ioctl(EVIOCGBIT)==0
-     or l'ioctl retourne le nombre d'octets copiés (>0) -> jamais vrai,
-     les souris n'étaient jamais reconnues. Corrigé en >0.
-- Diagnostic par instrumentation : compteurs par device dans STATUS
+- Architecture: USB composite device (NOT a hub — a hub can't be emulated
+  device-side). 3 HID interfaces: NKRO keyboard, consumer, boot mouse.
+- PK_MSG_HID_MOUSE (0x13): 4 bytes buttons/dx/dy/wheel, accumulated in
+  chunks of 127 max per report.
+- Bugs found during diagnosis:
+  1. default match_cfg "Evision" rejected the Logitech -> default empty.
+  2. vc4-hdmi (CEC) grabbed -> exclusion by "vc4" name.
+  3. MAIN BUG: is_mouse classification tested ioctl(EVIOCGBIT)==0
+     but the ioctl returns the copied byte count (>0) -> never true,
+     mice were never recognized. Fixed to >0.
+- Diagnosis by instrumentation: per-device counters in STATUS
   (inputN=name mouse= ev= rel=), wired_active, mouse_dirty.
-- Test automatisé moitié firmware : injection UART directe de trames
-  souris -> reçues sur le PC (evtest event30). Puis vraie souris validée.
-- Note : souris ET clavier simultanés sur le même canal UART, trames
-  indépendantes par type.
+- Half-firmware automated test: direct UART injection of mouse
+  frames -> received on the PC (evtest event30). Then real mouse validated.
+- Note: mouse AND keyboard simultaneously on the same UART channel,
+  independent frames per type.
 
-## Persistance au boot (11/12/2025 nuit)
+## Boot persistence (11/12/2025 night)
 
-- Service systemd pkdaemon.service (zero/daemon/pkdaemon.service,
-  install-service.sh) : démarre au boot, redémarre en cas de crash.
-- UART enable_uart=1 déjà persistant, pas de console série conflictuelle.
-- Le Pico est ALIMENTÉ PAR LE PC : un reboot du Zero ne l'affecte pas.
-  Il reste énuméré USB, se remet à forwarder dès que le daemon revient.
+- systemd pkdaemon.service (zero/daemon/pkdaemon.service,
+  install-service.sh): starts at boot, restarts on crash.
+- UART enable_uart=1 already persistent, no conflicting serial console.
+- The Pico is POWERED BY THE PC: a Zero reboot doesn't affect it.
+  It stays USB-enumerated, resumes forwarding as soon as the daemon returns.
 
-## Récupération USB au boot (11/12/2025 nuit)
+## USB recovery at boot (11/12/2025 night)
 
-- Bug : le dongle Logitech (046d:c534) échoue parfois son probe driver au
-  boot (error -71 EPROTO, timing d'enumération USB) -> aucun device input.
-- Fix : pk-usb-recovery.sh + service oneshot : détecte l'absence de node
-  input Logitech malgré le dongle présent, unbind/rebind, 3 essais max.
-- VALIDÉ : le hotplug du daemon grabbe automatiquement les devices qui
-  apparaissent tardivement (preuve : hotplug grabbed Logitech en live).
-- Test reboot #1 : service OK, clavier OK, souris absente (probe fail) ->
-  c'est ce bug. Rebind manuel a immédiatement récupéré la souris.
+- Bug: the Logitech dongle (046d:c534) sometimes fails its driver probe at
+  boot (error -71 EPROTO, USB enumeration timing) -> no input device.
+- Fix: pk-usb-recovery.sh + oneshot service: detects the missing Logitech
+  input node despite the dongle being present, unbind/rebind, 3 tries max.
+- VALIDATED: the daemon's hotplug automatically grabs devices that
+  appear late (proof: hotplug grabbed Logitech live).
+- Reboot test #1: service OK, keyboard OK, mouse missing (probe fail) ->
+  that was this bug. Manual rebind immediately recovered the mouse.
 
-## Test reboot #2 — VALIDÉ COMPLET (11/12/2025 nuit)
+## Reboot test #2 — FULLY VALIDATED (11/12/2025 night)
 
-Séquence automatique validée après reboot du Zero, zéro intervention :
-1. boot -> pkdaemon.service démarre seul (systemd, Restart=always)
-2. le dongle Logitech rate encore son probe (bug kernel/timing USB)
-3. pk-usb-recovery détecte l'absence, rebind -> "recovered after attempt 1"
-4. hotplug inotify du daemon grabbe la souris automatiquement
-5. daemon renégocie l'UART avec le Pico (resté alimenté par le PC)
-6. chaîne complète clavier+souris fonctionnelle (ev souris=795, rel=488)
+Automatic sequence validated after a Zero reboot, zero intervention:
+1. boot -> pkdaemon.service starts alone (systemd, Restart=always)
+2. the Logitech dongle misses its probe again (kernel/USB timing bug)
+3. pk-usb-recovery detects the absence, rebinds -> "recovered after attempt 1"
+4. daemon's inotify hotplug grabs the mouse automatically
+5. daemon renegotiates UART with the Pico (still powered by the PC)
+6. full keyboard+mouse chain functional (mouse ev=795, rel=488)
 
--> Le système est désormais COMPLÈTEMENT autonome au reboot.
+-> The system is now COMPLETELY autonomous on reboot.
 
-## Mesure de latence bout-en-bout (11/12/2025 nuit) — VALIDÉ
+## End-to-end latency measurement (11/12/2025 night) — VALIDATED
 
-Méthodologie : segments mesurés séparément (pas de synchro d'horloge
-inter-machines), sommés.
+Methodology: segments measured separately (no cross-machine clock
+sync), summed.
 
-- S1 capture Zero (timestamp kernel evdev CLOCK_MONOTONIC -> daemon) :
-  min 28us, p50 37us, p95 70us, p99 90us, max 138us (n=2366, fiable)
-- S2+S3 transport UART + traitement Pico + livraison USB (horloge unique
-  firmware, UART-RX -> completion transfert USB host) : ~1ms typique
-- Roundtrip médian 1,4ms, cohérent.
-- ESTIMATION BOUT-EN-BOUT MEDIANE : 1,5-2 ms = niveau d'un vrai clavier
-  USB. VALIDÉ par l'utilisateur, mesures actives désactivées ensuite.
-- Caveats documentés : queues de distribution roundtrip corrompues par
-  non-appariement des complétions (artefacts 100ms+ sans signification),
-  fw max 20ms non investigué (probablement artefact similaire).
-- Instrumentation passive conservée dans STATUS (kernel_evdev percentiles,
-  compteurs par device) - zero cout. ACK + polling stats désactivés.
+- S1 Zero capture (kernel evdev timestamp CLOCK_MONOTONIC -> daemon):
+  min 28us, p50 37us, p95 70us, p99 90us, max 138us (n=2366, reliable)
+- S2+S3 UART transport + Pico processing + USB delivery (single firmware
+  clock, UART-RX -> USB host transfer completion): ~1ms typical
+- Median roundtrip 1.4ms, consistent.
+- END-TO-END MEDIAN ESTIMATE: 1.5-2 ms = level of a real USB
+  keyboard. VALIDATED by the user, active measurements disabled afterwards.
+- Documented caveats: roundtrip distribution queues corrupted by
+  unpaired completions (meaningless 100ms+ artifacts),
+  fw max 20ms not investigated (probably similar artifact).
+- Passive instrumentation kept in STATUS (kernel_evdev percentiles,
+  per-device counters) - zero cost. ACK + stats polling disabled.
 
-## Touche Pause modificateur spécial — VALIDÉ (12/12/2025)
+## Pause key as special modifier — VALIDATED (12/12/2025)
 
-- KEY_PAUSE (119) totallement intercepté par le daemon, jamais forwardé.
-- Raccourcis par défaut : pause+1 = filaire, pause+2 = sans fil, pause+3 =
-  simultané. Configurables/persistants (config daemon + socket SET).
-- Les chiffres matchent la rangée du haut ET le pavé numérique.
-- Le combo supprime la touche trigger + modificateurs (aucune fuite),
-  release_all propre à la bascule.
-- Vérifié par evtest brut : l'Evision émet bien KEY_PAUSE (press/release/
-  repeat) contrairement à scroll lock.
-- Validé live : shortcuts=3, mode_switches=2, pas de fuite du trigger.
+- KEY_PAUSE (119) totally intercepted by the daemon, never forwarded.
+- Default shortcuts: pause+1 = wired, pause+2 = wireless, pause+3 =
+  both. Configurable/persistent (daemon config + socket SET).
+- Digits match the top row AND the keypad.
+- The combo suppresses the trigger key + modifiers (no leakage),
+  clean release_all on switch.
+- Verified by raw evtest: the Evision does emit KEY_PAUSE (press/release/
+  repeat) unlike scroll lock.
+- Validated live: shortcuts=3, mode_switches=2, no trigger leakage.
 
-## Transport sans fil UDP via Zero — VALIDÉ (12/12/2025)
+## Wireless UDP transport via Zero — VALIDATED (12/12/2025)
 
-- Chemin : clavier/souris USB -> Zero (daemon) -> WiFi UDP -> PC (pkrecv
-  uinput). Le Pico n'est PAS impliqué dans ce chemin.
-- pkrecv (zero/receiver/pkrecv.c, compilé /usr/local/bin/pkrecv sur PC) :
-  clavier NKRO bitmap diffe, consumer, souris (boutons/dx/dy/molette),
-  watchdog release-all apres 1s de silence, seq gap detection.
-- Protocole : magic PK01 + type + seq16 + payload. Types: keyboard(17o),
-  consumer(2o), release_all, mouse(4o buttons/dx/dy/wheel).
-- Bug corrigé : flush_reports gâtait la souris par wired_active() seul,
-  en mode wireless jamais émis.
-- Config daemon persistée : udp_enabled, udp_target=PC:7210, mode.
-- Validé live par l'utilisateur en mode wireless pur : clavier + souris.
-- NOTE SECU/limites : pas de chiffrement ni d'auth sur UDP (LAN trusted),
-  UDP = pertes possibles, le protocole tolère via etats complets + release
-  watchdog. Latence WiFi a mesurer (vs filaire 1.5-2ms).
+- Path: keyboard/mouse USB -> Zero (daemon) -> WiFi UDP -> PC (pkrecv
+  uinput). The Pico is NOT involved in this path.
+- pkrecv (zero/receiver/pkrecv.c, compiled /usr/local/bin/pkrecv on PC):
+  NKRO bitmap keyboard diff, consumer, mouse (buttons/dx/dy/wheel),
+  release-all watchdog after 1s of silence, seq gap detection.
+- Protocol: magic PK01 + type + seq16 + payload. Types: keyboard(17B),
+  consumer(2B), release_all, mouse(4B buttons/dx/dy/wheel).
+- Fixed bug: flush_reports spoiled the mouse by wired_active() alone,
+  never emitted in wireless mode.
+- Persisted daemon config: udp_enabled, udp_target=PC:7210, mode.
+- Validated live by the user in pure wireless mode: keyboard + mouse.
+- SECURITY NOTE/limits: no encryption or auth on UDP (trusted LAN),
+  UDP = possible losses, the protocol tolerates via full states + release
+  watchdog. WiFi latency to measure (vs wired 1.5-2ms).

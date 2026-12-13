@@ -1,21 +1,21 @@
-/* pkbt — service Bluetooth HID du Zero (0004-C).
+/* pkbt — Bluetooth HID service of the Zero (0004-C).
  *
- * périphérique HID classique (BR/EDR) composite clavier NKRO + souris +
- * consumer, enregistré auprès de BlueZ par son api officielle D-Bus :
- * - enregistrement SDP via org.bluez.ProfileManager1 (annonce/découverte)
- * - sockets L2CAP propres sur psm 17 (contrôle) et 19 (interruption) :
- *   bluez ne lie pas les psm pour les profils externes, l'acceptation
- *   est donc faite directement ici
- * - org.bluez.Agent1 NoInputNoOutput : appairage automatique, limité à
- *   la fenêtre d'association commandée
+ * classic (BR/EDR) composite HID device NKRO keyboard + mouse +
+ * consumer, registered with BlueZ through its official D-Bus api:
+ * - SDP record via org.bluez.ProfileManager1 (announcement/discovery)
+ * - own L2CAP sockets on psm 17 (control) and 19 (interrupt):
+ *   bluez does not bind psms for external profiles, so accepting
+ *   is done directly here
+ * - org.bluez.Agent1 NoInputNoOutput: automatic pairing, limited to
+ *   the commanded association window
  *
- * plan de contrôle avec pkdaemon via /run/pi-keyboard/pkbt.sock :
- *   trames [type:1][len:1][payload]
- *   daemon -> pkbt : KBD=1(17o) CONSUMER=2(2o) MOUSE=3(4o)
+ * control plane with pkdaemon via /run/pi-keyboard/pkbt.sock:
+ *   frames [type:1][len:1][payload]
+ *   daemon -> pkbt : KBD=1(17B) CONSUMER=2(2B) MOUSE=3(4B)
  *                    PAIR_ON=10 PAIR_OFF=11 STATUS=12
- *   pkbt -> daemon : LED=20(1o) HOSTSTATE=21(1o: 0/1)
+ *   pkbt -> daemon : LED=20(1B) HOSTSTATE=21(1B: 0/1)
  *
- * aucune donnée de frappe n'est journalisée — compteurs uniquement.
+ * no keystroke data is logged — counters only.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -36,10 +36,10 @@
 #define HID_UUID "00001124-0000-1000-8000-00805f9b34fb"
 #define PAIR_WINDOW_MS 60000
 
-/* ---------- descripteur de rapport HID composite ----------
- * id 1: clavier nkro (1o mods + 16o bitmap) + sortie leds (5 bits)
- * id 2: consumer control (usage 16 bits)
- * id 3: souris relative (5 boutons, x/y/roulette 8 bits signés) */
+/* ---------- composite HID report descriptor ----------
+ * id 1: nkro keyboard (1B mods + 16B bitmap) + leds output (5 bits)
+ * id 2: consumer control (16-bit usage)
+ * id 3: relative mouse (5 buttons, x/y/wheel 8-bit signed) */
 static const uint8_t report_desc[] = {
     0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,
     0x85, 0x01,
@@ -72,7 +72,7 @@ static const uint8_t report_desc[] = {
     0xc0
 };
 
-/* ---------- état ---------- */
+/* ---------- state ---------- */
 static GDBusConnection *bus;
 static GMainLoop *loop;
 static int ctrl_fd = -1, intr_fd = -1;
@@ -83,11 +83,11 @@ static guint pair_timer;
 static uint64_t stat_sent, stat_dropped, stat_led, stat_pairings;
 static uint64_t stat_rejected;
 
-/* sécurité des connexions: les deux canaux doivent venir du même hôte,
- * autorisé (associé dans bluez) ou accepté pendant la fenêtre d'association.
- * une connexion n'est opérationnelle que lorsque contrôle ET interruption
- * sont établis — un canal seul est une connexion partielle, purgée après
- * PARTIAL_TIMEOUT_MS. */
+/* connection security: both channels must come from the same host,
+ * authorized (paired in bluez) or accepted during the pairing window.
+ * a connection is operational only when control AND interrupt
+ * are established — a lone channel is a partial connection, purged
+ * after PARTIAL_TIMEOUT_MS. */
 #define PARTIAL_TIMEOUT_MS 5000
 static bdaddr_t ctrl_addr, intr_addr;
 static guint partial_timer;
@@ -95,12 +95,12 @@ static gboolean bluez_up;
 
 enum { MSG_LED = 20, MSG_HOSTSTATE = 21 };
 
-/* état hid courant — dernière copie des rapports du daemon */
+/* current hid state — last copy of the daemon's reports */
 static uint8_t cur_kbd[17];
 static uint8_t cur_consumer[2];
 static uint8_t cur_mouse[4];
 
-/* ---------- messages vers le daemon ---------- */
+/* ---------- messages to the daemon ---------- */
 static void to_daemon(uint8_t type, uint8_t val) {
     if (daemon_fd < 0) return;
     uint8_t m[3] = { type, 1, val };
@@ -128,7 +128,7 @@ static void hs_reply(uint8_t result) {
 static void watch_fd(int fd, int what);
 static void reeval_hoststate(void);
 
-/* adresse du pair d'un socket l2cap */
+/* peer address of an l2cap socket */
 static void peer_addr(int fd, bdaddr_t *out) {
     struct sockaddr_l2 sa = {0};
     socklen_t sl = sizeof(sa);
@@ -141,8 +141,8 @@ static void fmt_addr(const bdaddr_t *a, char out[18]) {
     ba2str(a, out);
 }
 
-/* l'hôte est-il autorisé? associé dans bluez (paired/trusted) ou bien
- * la fenêtre d'association est ouverte (nouvel hôte explicitement invité) */
+/* is the host authorized? paired in bluez (paired/trusted) or
+ * the pairing window is open (new host explicitly invited) */
 static gboolean host_authorized(const bdaddr_t *addr) {
     if (pairing_mode) return TRUE;
     char str[18];
@@ -158,7 +158,7 @@ static gboolean host_authorized(const bdaddr_t *addr) {
         NULL, G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &err);
     if (err) {
         g_error_free(err);
-        return FALSE; /* hôte inconnu de bluez = jamais associé */
+        return FALSE; /* host unknown to bluez = never paired */
     }
     GVariant *inner = NULL;
     g_variant_get(res, "(v)", &inner);
@@ -168,7 +168,7 @@ static gboolean host_authorized(const bdaddr_t *addr) {
     return paired;
 }
 
-/* purge du timer partiel quand la connexion devient complète ou tombe */
+/* purge the partial timer when the connection completes or drops */
 static void partial_clear(void) {
     if (partial_timer) { g_source_remove(partial_timer); partial_timer = 0; }
 }
@@ -191,7 +191,7 @@ static void partial_arm(void) {
         partial_timer = g_timeout_add(PARTIAL_TIMEOUT_MS, partial_expire, NULL);
 }
 
-/* l'état vers le daemon ne reflète que l'opérationnel réel: deux canaux */
+/* the state towards the daemon only reflects real operational: two channels */
 static void reeval_hoststate(void) {
     gboolean full = (ctrl_fd >= 0 && intr_fd >= 0);
     if (full) partial_clear(); else partial_arm();
@@ -204,8 +204,8 @@ static void reeval_hoststate(void) {
     }
 }
 
-/* acceptation unifiée d'un canal — filtrage, cohérence, anti-remplacement.
- * retourne TRUE si le fd a été adopté (il ne faut pas le fermer). */
+/* unified channel acceptance — filtering, coherence, anti-replacement.
+ * returns TRUE if the fd was adopted (it must not be closed). */
 static gboolean channel_adopt(int fd, int what) {
     bdaddr_t peer;
     peer_addr(fd, &peer);
@@ -215,23 +215,23 @@ static gboolean channel_adopt(int fd, int what) {
     /* 1) autorisation */
     if (!host_authorized(&peer)) {
         stat_rejected++;
-        fprintf(stderr, "pkbt: hote refuse (non autorise): %s\n", str);
+        fprintf(stderr, "pkbt: host refused (not authorized): %s\n", str);
         return FALSE;
     }
-    /* 2) cohérence avec l'autre canal déjà établi */
+    /* 2) coherence with the other already-established channel */
     if (what == 0 && intr_fd >= 0 && bacmp(&peer, &intr_addr)) {
-        /* connexion complète ou partielle d'un autre hôte: refus sauf si
-         * c'est une reconnexion du même hôte que le canal contrôle mort */
+        /* complete or partial connection from another host: refuse unless
+         * it's a reconnect of the same host on the dead control channel */
         stat_rejected++;
-        fprintf(stderr, "pkbt: controle refuse: autre hote deja present (%s)\n", str);
+        fprintf(stderr, "pkbt: control refused: another host already present (%s)\n", str);
         return FALSE;
     }
     if (what == 1 && ctrl_fd >= 0 && bacmp(&peer, &ctrl_addr)) {
         stat_rejected++;
-        fprintf(stderr, "pkbt: interruption refusee: autre hote deja present (%s)\n", str);
+        fprintf(stderr, "pkbt: interrupt refused: another host already present (%s)\n", str);
         return FALSE;
     }
-    /* 3) adoption — le même hôte peut remplacer son propre canal (reconnexion) */
+    /* 3) adoption — the same host may replace its own channel (reconnect) */
     if (what == 0) {
         if (ctrl_fd >= 0) close(ctrl_fd);
         ctrl_fd = fd;
@@ -247,17 +247,17 @@ static gboolean channel_adopt(int fd, int what) {
     return TRUE;
 }
 
-/* durcissement du canal: chiffrement requis une fois l'appairage fait.
- * niveau medium = encrypt, cohérent avec le profil hid classique. */
+/* channel hardening: encryption required once paired.
+ * medium level = encrypt, consistent with the classic hid profile. */
 static void l2cap_harden(int fd) {
     struct bt_security sec = { .level = BT_SECURITY_MEDIUM };
     setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
 }
 
-/* ---------- listeners l2cap (psm 17 contrôle / 19 interruption) ----------
- * bluez ne crée pas de listeners pour les profils externes : on accepte
- * nous-mêmes. un seul hôte à la fois — une nouvelle connexion sur un canal
- * déjà établi remplace l'ancienne (reconnexion). */
+/* ---------- l2cap listeners (psm 17 control / 19 interrupt) ----------
+ * bluez creates no listeners for external profiles: we accept
+ * ourselves. one host at a time — a new connection on an
+ * established channel replaces the old one (reconnect). */
 static int l2cap_listen(int psm) {
     int fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, BTPROTO_L2CAP);
     if (fd < 0) return -1;
@@ -297,8 +297,8 @@ static void host_drop(void) {
     fprintf(stderr, "pkbt: hote deconnecte\n");
 }
 
-/* fin de fichier ou erreur sur un canal: on ne ferme que ce canal —
- * l'hôte peut rétablir l'autre; le timer partiel purge sinon. */
+/* eof or error on a channel: only that channel is closed —
+ * the host may re-establish the other; the partial timer purges else. */
 static void channel_lost(int what) {
     if (what == 0 && ctrl_fd >= 0) { close(ctrl_fd); ctrl_fd = -1; }
     if (what == 1 && intr_fd >= 0) { close(intr_fd); intr_fd = -1; }
@@ -355,7 +355,7 @@ static void ctrl_io(void) {
             break;
         case HIDP_SET_REPORT:
             hs_reply(0x0);
-            /* set_report output peut porter les leds: [hdr][id][leds] */
+            /* set_report output may carry the leds: [hdr][id][leds] */
             if (param == HIDP_DT_OUTPUT && n >= 3 && buf[1] == 1) {
                 stat_led++;
                 to_daemon(MSG_LED, buf[2]);
@@ -386,7 +386,7 @@ static void intr_io(void) {
     }
 }
 
-/* ---------- émission hid ---------- */
+/* ---------- hid emission ---------- */
 static void hid_send(int report_id, const uint8_t *payload, size_t len) {
     if (intr_fd < 0 || !host_connected) {
         stat_dropped++;
@@ -574,8 +574,8 @@ static void profile_call(GDBusConnection *conn, const gchar *sender, const gchar
         }
         int flags = fcntl(fd, F_GETFL, 0);
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        /* le canal de contrôle (psm 17) arrive en premier, l'interruption
-         * (psm 19) ensuite — ordre imposé par le profil hid */
+        /* the control channel (psm 17) arrives first, interrupt
+         * (psm 19) second — order imposed by the hid profile */
         int what = (ctrl_fd < 0) ? 0 : 1;
         l2cap_harden(fd);
         if (!channel_adopt(fd, what)) close(fd);
@@ -620,7 +620,7 @@ static char *build_sdp_xml(void) {
         "<attribute id=\"0x0203\"><uint8 value=\"0x00\"/></attribute>"
         "<attribute id=\"0x0204\"><boolean value=\"true\"/></attribute>"
         "<attribute id=\"0x0205\"><boolean value=\"true\"/></attribute>"
-        /* 0x0206 = hid descriptor list — le rapport composite complet */
+        /* 0x0206 = hid descriptor list — the full composite report */
         "<attribute id=\"0x0206\"><sequence><sequence>"
         "<uint8 value=\"0x22\"/><text encoding=\"hex\" value=\"%s\"/>"
         "</sequence></sequence></attribute>"
@@ -636,7 +636,7 @@ static char *build_sdp_xml(void) {
         "</record>", hex);
 }
 
-/* relecture d'une propriété booléenne de l'adaptateur */
+/* re-read an adapter boolean property */
 static gboolean adapter_get_bool(const char *prop) {
     GError *err = NULL;
     GVariant *res = g_dbus_connection_call_sync(bus, "org.bluez", "/org/bluez/hci0",
@@ -652,9 +652,9 @@ static gboolean adapter_get_bool(const char *prop) {
     return v;
 }
 
-/* enregistrement auprès de bluez — réutilisable après un redémarrage de
- * bluetoothd. les objets locaux (agent/profil) restent enregistrés sur le
- * bus; seuls les appels vers bluez doivent être rejoués. */
+/* registration with bluez — reusable after a bluetoothd restart.
+ * local objects (agent/profile) stay registered on the
+ * bus; only the calls towards bluez need replaying. */
 static gboolean bluez_register(void) {
     GError *err = NULL;
 
@@ -694,7 +694,7 @@ static gboolean bluez_register(void) {
     g_free(xml);
     if (err) {
         if (strstr(err->message, "AlreadyExists")) {
-            /* le record est deja chez bluez — etat desire atteint */
+            /* the record is already in bluez — desired state reached */
             g_error_free(err);
         } else {
             fprintf(stderr, "pkbt: register profile: %s\n", err->message);
@@ -705,11 +705,11 @@ static gboolean bluez_register(void) {
     if (res) g_variant_unref(res);
     fprintf(stderr, "pkbt: profil hid enregistre\n");
 
-    /* l'adaptateur peut être en cours d'initialisation au démarrage de
-     * bluetoothd — les Set ci-dessus échouent alors silencieusement
-     * (busy). on exige l'état réel, sinon nouvel essai complet. */
+    /* the adapter may still be initializing when bluetoothd
+     * starts — the Sets above then fail silently
+     * (busy). we require the real state, else full retry. */
     if (!adapter_get_bool("Powered") || !adapter_get_bool("Connectable")) {
-        fprintf(stderr, "pkbt: adaptateur pas encore pret — nouvel essai\n");
+        fprintf(stderr, "pkbt: adapter not ready yet — retrying\n");
         return FALSE;
     }
     return TRUE;
@@ -729,9 +729,9 @@ static gboolean bluez_retry(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-/* surveillance de la disparition/réapparition de bluez sur le bus:
- * après un redémarrage de bluetoothd l'enregistrement du profil et de
- * l'agent est perdu — on le rejoue automatiquement. */
+/* watching bluez disappearance/reappearance on the bus:
+ * after a bluetoothd restart the profile and agent
+ * registration is lost — we replay it automatically. */
 static void bluez_owner_changed(GDBusConnection *conn, const gchar *sender,
     const gchar *path, const gchar *iface, const gchar *signal,
     GVariant *params, gpointer data) {
@@ -756,7 +756,7 @@ int main(void) {
         return 1;
     }
 
-    /* objets dbus locaux: agent + profil (persistants, indépendants de bluez) */
+    /* local dbus objects: agent + profile (persistent, independent of bluez) */
     static const GDBusInterfaceVTable agent_vtable = { agent_call, NULL, NULL };
     GDBusNodeInfo *agent_info = g_dbus_node_info_new_for_xml(agent_xml, NULL);
     guint reg = g_dbus_connection_register_object(bus, "/org/pikeyboard/agent",
@@ -778,11 +778,11 @@ int main(void) {
         "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
         "org.bluez", G_DBUS_SIGNAL_FLAGS_NONE, bluez_owner_changed, NULL, NULL);
 
-    /* enregistrement initial — bluetoothd peut ne pas être prêt au boot */
+    /* initial registration — bluetoothd may not be ready at boot */
     if (bluez_register()) {
         bluez_up = TRUE;
     } else {
-        fprintf(stderr, "pkbt: bluez indisponible — reessais en arriere-plan\n");
+        fprintf(stderr, "pkbt: bluez unavailable — background retries\n");
         retry_timer = g_timeout_add(3000, bluez_retry, NULL);
     }
 
@@ -822,7 +822,7 @@ int main(void) {
     g_io_channel_unref(lch);
 
     loop = g_main_loop_new(NULL, FALSE);
-    fprintf(stderr, "pkbt: en service\n");
+    fprintf(stderr, "pkbt: in service\n");
     g_main_loop_run(loop);
     return 0;
 }

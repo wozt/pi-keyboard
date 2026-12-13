@@ -146,12 +146,12 @@ int pkm_agg_input_validate(const struct pkmodel *m, int agg_idx, int fn_idx,
         return PKL_ERR_BADARG;
     }
     if (!m->agg[agg_idx].enabled) {
-        set_reason(reason, reason_len, "l'agregateur %s est desactive",
+        set_reason(reason, reason_len, "aggregator %s is disabled",
                    m->agg[agg_idx].name, 0, 0);
         return PKL_ERR_BADARG;
     }
     if (!profile_accepts(m->agg[agg_idx].profile, m->fn[fn_idx].kind)) {
-        set_reason(reason, reason_len, "%s n'accepte pas la fonction %s",
+        set_reason(reason, reason_len, "%s does not accept function %s",
                    pkagg_profile_name(m->agg[agg_idx].profile),
                    pkfn_name(m->fn[fn_idx].kind), 0);
         return PKL_ERR_PROFILE;
@@ -187,7 +187,7 @@ struct pkpc *pkm_pc_add(struct pkmodel *m, const char *id,
     snprintf(p->name, sizeof(p->name), "%s", name ? name : id);
     snprintf(p->addr, sizeof(p->addr), "%s", addr ? addr : "");
     p->active = 1;
-    p->transports_mask = 0x1f;       /* tout par défaut — affiné par sonde */
+    p->transports_mask = 0x1f;       /* everything by default — refined by probe */
     return &m->pc[m->pc_count++];
 }
 
@@ -205,7 +205,7 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
     }
     const struct pkpc *pc = &m->pc[pc_idx];
 
-    /* résolution du périphérique source */
+    /* resolve the source device */
     if (fn_idx >= 0) {
         const struct pkfn *f;
         if (fn_idx >= m->fn_count || !m->fn[fn_idx].active) {
@@ -218,8 +218,8 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
 
         if (PKT_IS_RAW(transport)) {
             set_reason(reason, reason_len,
-                       "un export reel porte le peripherique entier, "
-                       "pas une fonction", 0, 0, 0);
+                       "a real export carries the whole device, "
+                       "not a function", 0, 0, 0);
             return PKL_ERR_BADARG;
         }
     } else if (dev_idx >= 0) {
@@ -229,12 +229,12 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
         }
         support = pkcap_dev_support(m->dev[dev_idx].cls, transport);
         if (PKT_IS_LOGICAL(transport) && support != PKS_UNSUPPORTED) {
-            /* hid/composite : leurs fonctions se routent séparément —
-             * pas le périphérique entier. pour les autres classes, la
-             * matrice ci-dessous explique le refus (usb/ip réel requis) */
+            /* hid/composite: their functions are routed separately —
+             * not the whole device. for other classes, the
+             * matrix below explains the refusal (real usb/ip required) */
             set_reason(reason, reason_len,
-                       "un transport logique porte des fonctions hid, "
-                       "pas un peripherique", 0, 0, 0);
+                       "a logical transport carries hid functions, "
+                       "not a device", 0, 0, 0);
             return PKL_ERR_BADARG;
         }
     } else {
@@ -248,93 +248,93 @@ int pkm_link_validate(const struct pkmodel *m, int dev_idx, int fn_idx,
         return PKL_ERR_BADARG;
     }
 
-    /* matrice de capacités */
+    /* capability matrix */
     if (support == PKS_UNSUPPORTED) {
         if (d->cls == PKDEV_HUB) {
             set_reason(reason, reason_len,
-                       "les hubs ne s'exportent pas — leurs enfants "
+                       "hubs cannot be exported — their children "
                        "restent independants", 0, 0, 0);
             return PKL_ERR_HUB;
         }
         set_reason(reason, reason_len,
-                   "%s ne peut pas utiliser %s — ce peripherique "
+                   "%s cannot use %s — this device "
                    "necessite %s", d->name, pkt_name(transport),
                    "usb/ip reel");
         return PKL_ERR_UNSUPPORTED;
     }
     if (support == PKS_PLANNED) {
         set_reason(reason, reason_len,
-                   "%s vers %s : prevu mais non implemente",
+                   "%s to %s: planned but not implemented",
                    d->name, pkt_name(transport), 0);
         return PKL_ERR_PLANNED;
     }
 
-    /* capacité du pc destinataire */
+    /* destination pc capability */
     if (!(pc->transports_mask & (1u << transport))) {
         set_reason(reason, reason_len,
-                   "le pc %s ne fournit pas %s", pc->name,
+                   "pc %s does not provide %s", pc->name,
                    pkt_name(transport), 0);
         return PKL_ERR_UNSUPPORTED;
     }
 
-    /* exclusivité + conflits (parcourt les liaisons existantes) */
+    /* exclusivity + conflicts (walks existing links) */
     for (i = 0; i < m->link_count; i++) {
         const struct pklink *l = &m->link[i];
         if (!l->active) continue;
 
-        /* même liaison */
+        /* same link */
         if (l->dev == dev_idx && l->fn == fn_idx &&
             l->transport == transport && l->pc == pc_idx) {
-            set_reason(reason, reason_len, "liaison deja existante", 0, 0, 0);
+            set_reason(reason, reason_len, "link already exists", 0, 0, 0);
             return PKL_ERR_DUP;
         }
 
         if (PKT_IS_RAW(transport)) {
-            /* export réel : un seul pc à la fois, jamais pendant
-             * la capture locale */
+            /* real export: a single pc at a time, never during
+             * local capture */
             if (l->dev == dev_idx && PKT_IS_RAW(l->transport)) {
                 set_reason(reason, reason_len,
-                           "%s deja exporte vers %s", d->name,
+                           "%s already exported to %s", d->name,
                            m->pc[l->pc].name, 0);
                 return PKL_ERR_EXCLUSIVE;
             }
             if (d->captured) {
                 set_reason(reason, reason_len,
-                           "%s est capture localement — l'export reel "
-                           "exige une bascule confirmee", d->name, 0, 0);
+                           "%s is locally captured — real export "
+                           "requires a confirmed switch", d->name, 0, 0);
                 return PKL_ERR_CAPTURE_CONFLICT;
             }
             if (l->dev == dev_idx && l->fn >= 0) {
                 set_reason(reason, reason_len,
-                           "%s a des routes logiques actives — bascule "
+                           "%s has active logical routes — switch "
                            "confirmee requise", d->name, 0, 0);
                 return PKL_ERR_CAPTURE_CONFLICT;
             }
         } else {
-            /* logique : pas deux liaisons primaires de la même
-             * fonction vers le même pc (injection double) */
+            /* logical: no two primary links from the same
+             * function to the same pc (double injection) */
             if (l->fn == fn_idx && l->pc == pc_idx &&
                 !l->backup && !backup) {
                 set_reason(reason, reason_len,
-                           "%s a deja une liaison primaire vers %s — "
-                           "marquer en repli", d->name, pc->name, 0);
+                           "%s already has a primary link to %s — "
+                           "mark as backup", d->name, pc->name, 0);
                 return PKL_ERR_DUP_INJECT;
             }
         }
     }
 
-    /* stockage : export interdit tant qu'un volume est monté */
+    /* storage: export forbidden while a volume is mounted */
     if (PKT_IS_RAW(transport) &&
         (d->cls == PKDEV_STORAGE) && d->mounted) {
         set_reason(reason, reason_len,
-                   "%s a des volumes montes — demontage requis avant "
+                   "%s has mounted volumes — unmount required before "
                    "export", d->name, 0, 0);
         return PKL_ERR_STORAGE_BUSY;
     }
 
     if (support == PKS_EXPERIMENTAL) {
         set_reason(reason, reason_len,
-                   "%s vers %s : experimental — compatibilite non "
+                   "%s to %s: experimental — compat not "
                    "garantie", d->name, pkt_name(transport), 0);
         return PKL_OK_EXPERIMENTAL;
     }
@@ -385,20 +385,20 @@ int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
     const struct pkagg *a = &m->agg[agg_idx];
     const struct pkpc *pc = &m->pc[pc_idx];
     if (!a->enabled) {
-        set_reason(reason, reason_len, "l'agregateur %s est desactive", a->name, 0, 0);
+        set_reason(reason, reason_len, "aggregator %s is disabled", a->name, 0, 0);
         return PKL_ERR_BADARG;
     }
     if (PKT_IS_RAW(transport)) {
         set_reason(reason, reason_len,
-                   "un agregateur HID ne peut pas etre exporte en usb/ip reel", 0, 0, 0);
+                   "a HID aggregator cannot be exported over real usb/ip", 0, 0, 0);
         return PKL_ERR_UNSUPPORTED;
     }
     if (a->profile == PKAGG_GAMEPAD) {
-        set_reason(reason, reason_len, "profil manette : prevu mais non implemente", 0, 0, 0);
+        set_reason(reason, reason_len, "gamepad profile: planned but not implemented", 0, 0, 0);
         return PKL_ERR_PLANNED;
     }
     if (!(pc->transports_mask & (1u << transport))) {
-        set_reason(reason, reason_len, "le pc %s ne fournit pas %s", pc->name,
+        set_reason(reason, reason_len, "pc %s does not provide %s", pc->name,
                    pkt_name(transport), 0);
         return PKL_ERR_UNSUPPORTED;
     }
@@ -406,12 +406,12 @@ int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
         const struct pklink *l = &m->link[i];
         if (!l->active || l->agg != agg_idx) continue;
         if (l->transport == transport && l->pc == pc_idx) {
-            set_reason(reason, reason_len, "liaison deja existante", 0, 0, 0);
+            set_reason(reason, reason_len, "link already exists", 0, 0, 0);
             return PKL_ERR_DUP;
         }
         if (l->pc == pc_idx && !l->backup && !backup) {
             set_reason(reason, reason_len,
-                       "%s a deja une liaison primaire vers %s — marquer en repli",
+                       "%s already has a primary link to %s — mark as backup",
                        a->name, pc->name, 0);
             return PKL_ERR_DUP_INJECT;
         }
@@ -530,7 +530,7 @@ uint32_t pkm_agg_kinds(const struct pkmodel *m, int agg_idx)
     return mask;
 }
 
-/* un transport est-il exécutable vers ce pc dans l'environnement courant ? */
+/* is a transport executable to this pc in the current environment? */
 static int link_transport_usable(const struct pklink *l, int pc_idx,
                                  const struct pkm_env *env)
 {
@@ -559,26 +559,26 @@ void pkm_project(struct pkmodel *m, const struct pkm_env *env)
 
         if (l->agg >= 0) {
             const struct pkagg *a = &m->agg[l->agg];
-            /* agrégateur éteint ou sans entrée effective : lien décoratif */
+            /* aggregator off or with no effective input: decorative link */
             if (!a->enabled || !pkm_agg_kinds(m, l->agg)) {
                 l->pstatus = PKLS_UNAVAILABLE;
                 continue;
             }
-            /* primaire du couple (agg,pc) = premier lien non-backup dans
-             * l'ordre déclaré ; les autres sont des repli/standby */
+            /* primary of the (agg,pc) pair = first non-backup link in
+             * declared order; the others are fallback/standby */
             int primary = -1;
             for (int k = 0; k < m->link_count; k++)
                 if (m->link[k].active && m->link[k].agg == l->agg &&
                     m->link[k].pc == l->pc && !m->link[k].backup) {
                     primary = k; break;
                 }
-            if (primary < 0) primary = i;   /* tout en backup : 1er repli */
+            if (primary < 0) primary = i;   /* all backup: 1st fallback */
             int usable = link_transport_usable(l, l->pc, env);
             if (!usable) { l->pstatus = PKLS_UNAVAILABLE; continue; }
             if (i == primary) { l->pstatus = PKLS_ACTIVE; continue; }
-            /* repli choisi seulement si le primaire est inutilisable */
+            /* fallback chosen only if the primary is unusable */
             if (!link_transport_usable(&m->link[primary], l->pc, env)) {
-                /* premier repli utilisable dans l'ordre déclaré */
+                /* first usable fallback in declared order */
                 int first_fb = -1;
                 for (int k = 0; k < m->link_count; k++)
                     if (m->link[k].active && m->link[k].agg == l->agg &&
@@ -589,8 +589,8 @@ void pkm_project(struct pkmodel *m, const struct pkm_env *env)
                 l->pstatus = (i == first_fb) ? PKLS_FALLBACK : PKLS_STANDBY;
             }
         } else if (l->dev >= 0) {
-            /* export brut : actif si le transport est exécutable et le
-             * périphérique présent — l'exclusivité est garantie par la
+            /* raw export: active if the transport is executable and the
+             * device present — exclusivity is guaranteed by
              * validation */
             int usable = link_transport_usable(l, l->pc, env) &&
                          m->dev[l->dev].connected;

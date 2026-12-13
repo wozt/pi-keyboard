@@ -1,82 +1,83 @@
-# Architecture phase 0002
+# Phase 0002 architecture
 
-## Vue d'ensemble
+## Overview
 
 ```
-clavier physique ──evdev──> pkdaemon (Zero, C, epoll)
-                              │  1. raccourcis (consommés, jamais transmis)
-                              │  2. routage selon mode : filaire / sans fil / simultané
-                              ├──filaire──> UART 2Mbaud ──> Pico ──USB HID──> PC
-                              ├──udp-zero──────────────UDP/IP──> pkrecv ──uinput──> hôte distant
-                              └──(via Pico)──> UART ──> Pico ──WiFi UDP ou BT HID──> destinataire
+physical keyboard ──evdev──> pkdaemon (Zero, C, epoll)
+                              │  1. shortcuts (consumed, never forwarded)
+                              │  2. routing by mode: wired / wireless / both
+                              ├──wired──> UART 2Mbaud ──> Pico ──USB HID──> PC
+                              ├──udp-zero──────────────UDP/IP──> pkrecv ──uinput──> remote host
+                              └──(via Pico)──> UART ──> Pico ──WiFi UDP or BT HID──> receiver
 
-contrôle : interface web (Zero) <──unix socket──> pkdaemon ; config persistée en fichier
+control: web interface (Zero) <──unix socket──> pkdaemon; config persisted to file
 ```
 
 ## Modes
 
-- `wired` : UART→USB uniquement.
-- `wireless` : transport(s) sans fil actifs uniquement (le Pico n'émet pas en USB).
-- `both` : filaire + sans fil simultanément.
+- `wired`: UART→USB only.
+- `wireless`: wireless transport(s) only (the Pico does not emit USB).
+- `both`: wired + wireless simultaneously.
 
-Bascule immédiate par socket de contrôle ou raccourci. À chaque bascule :
-libération de toutes les touches sur toutes les sorties avant activation du
-nouveau routage (évite les touches bloquées).
+Immediate switch via control socket or shortcut. On every switch:
+release all keys on all outputs before enabling the new routing
+(avoids stuck keys).
 
-## Transports sans fil (activables indépendamment)
+## Wireless transports (independently enabled)
 
-| transport | chemin | destinataire | statut |
+| transport | path | receiver | status |
 |---|---|---|---|
-| `udp-zero` | daemon → UDP direct | `pkrecv` (uinput) sur hôte Linux | implémenté en premier |
-| `udp-pico` | daemon → UART → Pico core1/CYW43/lwIP → UDP | `pkrecv` | ~~ensuite~~ abandonné (dead end, cf. phase-0004) |
-| `bt-hid`   | daemon → UART → Pico BTstack HID device | hôte Bluetooth natif | ~~ensuite~~ remplacé par bt-hid zero |
-| `usbip`    | export USB/IP côté PC hôte du Pico | hôte distant usbip-vhci | scripts + doc |
+| `udp-zero` | daemon → direct UDP | `pkrecv` (uinput) on Linux host | implemented first |
+| `udp-pico` | daemon → UART → Pico core1/CYW43/lwIP → UDP | `pkrecv` | ~~next~~ abandoned (dead end, cf. phase-0004) |
+| `bt-hid`   | daemon → UART → Pico BTstack HID device | native Bluetooth host | ~~next~~ replaced by bt-hid zero |
+| `usbip`    | USB/IP export on the Pico's host PC | remote usbip-vhci host | scripts + doc |
 
-Contrainte absolue : aucun transport sans fil ne doit ralentir le chemin
-filaire. Les envois UDP du daemon sont non bloquants (SOCK_DGRAM + O_NONBLOCK,
-drop compté). Sur le Pico, le WiFi/BT tourne sur core1 ; core0 garde UART+USB.
+Absolute constraint: no wireless transport may slow down the wired
+path. The daemon's UDP sends are non-blocking (SOCK_DGRAM + O_NONBLOCK,
+drops counted). On the Pico, WiFi/BT runs on core1; core0 keeps UART+USB.
 
-## Protocole radio (UDP, ports 7210)
+## Radio protocol (UDP, port 7210)
 
-paquet binaire : magic 'PK01' (2) | type (1) | seq (2 LE) | payload
-- type 1 = rapport clavier (8 octets identiques au rapport HID boot)
-- type 2 = rapport consumer (2 octets LE)
-- type 3 = tout relâcher
-Perte de paquet => état incohérent possible : le daemon envoie l'état complet
-à chaque événement (idempotent), et pkrecv applique le dernier état reçu.
-Watchdog côté récepteur : si silence > 1000 ms avec touches actives, tout relâcher.
+binary packet: magic 'PK01' (2) | type (1) | seq (2 LE) | payload
+- type 1 = keyboard report (8 bytes identical to the HID boot report)
+- type 2 = consumer report (2 bytes LE)
+- type 3 = release all
+Packet loss => possible inconsistent state: the daemon sends the full
+state on every event (idempotent), and pkrecv applies the last received
+state. Receiver-side watchdog: if silence > 1000 ms with active keys,
+release everything.
 
-## Protocole UART étendu (daemon → Pico)
+## Extended UART protocol (daemon → Pico)
 
-Nouvelles trames : PK_MSG_SET_OUTPUTS (bitmap usb/wifi/bt + IP/port cible),
-PK_MSG_GET_OUTPUTS. Les rapports HID restent les mêmes ; le Pico les route
-selon ses sorties actives.
+New frames: PK_MSG_SET_OUTPUTS (usb/wifi/bt bitmap + target IP/port),
+PK_MSG_GET_OUTPUTS. HID reports stay the same; the Pico routes them
+according to its active outputs.
 
-## Raccourcis
+## Shortcuts
 
-Format config : liste de combinaisons `MOD+MOD+KEY` -> action
+Config format: list of `MOD+MOD+KEY` combinations -> action
 (`mode-wired`, `mode-wireless`, `mode-both`, `mode-cycle`, `none`).
-Défaut : CTRL+ALT+1/2/3/0. Détection dans le daemon avant routage ; la
-combinaison et ses relâchements ne sont jamais transmis. Persisté dans
-`/etc/pi-keyboard/config.ini`. Désactivable (`none`).
+Default: CTRL+ALT+1/2/3/0. Detection in the daemon before routing; the
+combination and its releases are never forwarded. Persisted in
+`/etc/pi-keyboard/config.ini`. Disableable (`none`).
 
-## Interface web
+## Web interface
 
-Service Python léger (`zero/web/`) sur le Zero, port 8080, sans framework
-lourd (http.server) : aucune dépendance, hors chemin critique.
-Communique avec pkdaemon par socket unix `/run/pi-keyboard/control.sock`.
-Fonctions : mode actif, changement de mode, config raccourcis, état
-connexions, versions (daemon, protocole, firmware Pico via trame GET_VERSION),
-déclenchement mise à jour Pico UART avec progression, statistiques de latence
-et erreurs. Jamais de contenu de frappes : uniquement compteurs/timing.
+Lightweight Python service (`zero/web/`) on the Zero, port 8080, no
+heavy framework (http.server): no dependencies, off the critical path.
+Talks to pkdaemon over unix socket `/run/pi-keyboard/control.sock`.
+Functions: active mode, mode change, shortcut config, connection
+states, versions (daemon, protocol, Pico firmware via GET_VERSION frame),
+Pico UART update trigger with progress, latency
+and error statistics. Never keystroke contents: counters/timing only.
 
-## Mesure de latence bout-en-bout
+## End-to-end latency measurement
 
-Horloges Zero/PC non synchronisées au µs : la mesure honnête segmente :
-1. evdev (timestamp noyau) → émission UART (daemon, déjà instrumenté)
-2. UART → fin de transaction USB (compteur firmware, déjà mesuré)
-3. HID_COMPLETE aller-retour (daemon)
-Segment PC (fin IN → événement input) borné par la nature interrupt-IN
-(transfert déjà complété à la réception) ; documenté, non mesurable sans
-matériel externe. Validation complémentaire : test uinput de bout en bout
-avec capture PC et comparaison des séquences exactes.
+Zero/PC clocks not synchronized to the µs: the honest measure segments:
+1. evdev (kernel timestamp) → UART emission (daemon, already instrumented)
+2. UART → USB transaction end (firmware counter, already measured)
+3. HID_COMPLETE round trip (daemon)
+PC segment (IN end → input event) bounded by the interrupt-IN nature
+(transfer already complete at reception); documented, not measurable
+without external hardware. Complementary validation: end-to-end uinput
+test with PC capture and exact sequence comparison.

@@ -1,8 +1,8 @@
-/* tests unitaires du moteur de routage pkrouter — simulation pure,
- * aucune interaction materielle. couvre les exigences phase 0004 §10:
- * pc actif unique, diffusion multi-pc, un/plusieurs transports par pc,
- * priorites, failover, retour au prioritaire avec hysteresis,
- * prevention des doublons. */
+/* pkrouter routing engine unit tests — pure simulation,
+ * no hardware interaction. covers phase 0004 §10 requirements:
+ * single active pc, multi-pc broadcast, one/several transports per pc,
+ * priorities, failover, return to preferred with hysteresis,
+ * duplicate prevention. */
 #include "../../zero/daemon/pkrouter.h"
 
 #include <stdio.h>
@@ -21,7 +21,7 @@ static int checks;
 
 static struct pkrt_target tg[8];
 
-/* transport choisi pour le pc d'index pi, ou -99 si non route */
+/* transport chosen for the pc at index pi, or -99 if unrouted */
 static int routed_as(struct pkrouter *r, uint64_t now, int pi) {
     int n = pkrt_route(r, now, tg, 8);
     for (int i = 0; i < n; i++)
@@ -30,7 +30,7 @@ static int routed_as(struct pkrouter *r, uint64_t now, int pi) {
 }
 
 static void setup_default(struct pkrouter *r) {
-    /* reproduit la config de production pre-0004: un pc, usb + udp */
+    /* reproduces the pre-0004 production config: one pc, usb + udp */
     pkrt_init(r);
     struct pkrt_pc *pc = pkrt_pc_add(r, "default", "PC principal");
     pc->usb_owner = 1;
@@ -42,7 +42,7 @@ static void setup_default(struct pkrouter *r) {
 static void test_single_usb_priority(void) {
     struct pkrouter r;
     setup_default(&r);
-    /* usb sain => jamais udp, une seule cible */
+    /* healthy usb => never udp, single target */
     int n = pkrt_route(&r, 10000, tg, 8);
     CHECK(n == 1);
     CHECK(tg[0].transport == -2);
@@ -52,7 +52,7 @@ static void test_failover_immediat(void) {
     struct pkrouter r;
     setup_default(&r);
     pkrt_route(&r, 10000, tg, 8);
-    /* panne usb: bascule immediate sur udp, une seule cible */
+    /* usb down: immediate switch to udp, single target */
     pkrt_set_usb_health(&r, false, 11000);
     int n = pkrt_route(&r, 11001, tg, 8);
     CHECK(n == 1);
@@ -65,7 +65,7 @@ static void test_retour_avec_hysteresis(void) {
     pkrt_route(&r, 10000, tg, 8);
     pkrt_set_usb_health(&r, false, 11000);
     pkrt_route(&r, 11001, tg, 8);
-    /* usb revient: pas de retour avant settle_ms */
+    /* usb returns: no switch back before settle_ms */
     pkrt_set_usb_health(&r, true, 12000);
     int n = pkrt_route(&r, 12500, tg, 8);
     CHECK(n == 1);
@@ -83,7 +83,7 @@ static void test_oscillation_evitee(void) {
     pkrt_route(&r, 10000, tg, 8);
     pkrt_set_usb_health(&r, false, 11000);
     pkrt_route(&r, 11001, tg, 8);
-    /* usb flapping: chaque retour est trop bref pour etre promu */
+    /* usb flapping: every return too brief to be promoted */
     for (int i = 0; i < 5; i++) {
         pkrt_set_usb_health(&r, true, 12000 + i * 1000);
         pkrt_route(&r, 12000 + i * 1000 + 500, tg, 8);
@@ -115,7 +115,7 @@ static void test_single_mode_exclut_autres_pc(void) {
     int n = pkrt_route(&r, 10000, tg, 8);
     CHECK(n == 1);
     CHECK(tg[0].pc_index == 0);
-    /* bascule de pc actif */
+    /* active pc switch */
     snprintf(r.active_pc, sizeof(r.active_pc), "pcb");
     n = pkrt_route(&r, 10001, tg, 8);
     CHECK(n == 1);
@@ -135,11 +135,11 @@ static void test_broadcast_multi_pc(void) {
     b->broadcast = 1;
     pkrt_ep_add(b, PKRT_UDP_ZERO, "10.0.0.2:7210");
     struct pkrt_pc *c = pkrt_pc_add(&r, "pcc", "C");
-    c->broadcast = 0;   /* exclu de la diffusion */
+    c->broadcast = 0;   /* excluded from broadcast */
     pkrt_ep_add(c, PKRT_UDP_ZERO, "10.0.0.3:7210");
     int n = pkrt_route(&r, 10000, tg, 8);
     CHECK(n == 2);
-    /* jamais deux cibles pour le meme pc */
+    /* never two targets for the same pc */
     int seen[8] = {0};
     for (int i = 0; i < n; i++) {
         CHECK(seen[tg[i].pc_index] == 0);
@@ -159,16 +159,16 @@ static void test_priorite_categories(void) {
     pkrt_ep_add(pc, PKRT_UDP_ZERO, "10.0.0.1:7210");
     pkrt_ep_add(pc, PKRT_USBIP, "10.0.0.1:3240");
     snprintf(r.active_pc, sizeof(r.active_pc), "multi");
-    /* udp zero (cat 1) avant usbip (cat 2) avant bt (cat 3) */
+    /* udp zero (cat 1) before usbip (cat 2) before bt (cat 3) */
     int n = pkrt_route(&r, 10000, tg, 8);
     CHECK(n == 1);
     CHECK(tg[0].transport == 1);
-    /* udp zero en panne: usbip */
+    /* udp zero down: usbip */
     pkrt_set_ep_health(pc, 1, false, 11000);
     n = pkrt_route(&r, 11001, tg, 8);
     CHECK(n == 1);
     CHECK(tg[0].transport == 2);
-    /* usbip en panne aussi: bluetooth */
+    /* usbip down too: bluetooth */
     pkrt_set_ep_health(pc, 2, false, 12000);
     n = pkrt_route(&r, 12001, tg, 8);
     CHECK(n == 1);
@@ -180,7 +180,7 @@ static void test_udp_desactive_globalement(void) {
     setup_default(&r);
     r.udp_enabled = 0;
     pkrt_set_usb_health(&r, false, 1000);
-    /* usb mort + udp desactive: aucune cible — reproduit le mode wired */
+    /* usb dead + udp disabled: no target — reproduces wired mode */
     int n = pkrt_route(&r, 1001, tg, 8);
     CHECK(n == 0);
 }
@@ -189,7 +189,7 @@ static void test_usb_desactive(void) {
     struct pkrouter r;
     setup_default(&r);
     r.usb_enabled = 0;
-    /* reproduit le mode wireless: udp choisi direct */
+    /* reproduces wireless mode: udp chosen directly */
     int n = pkrt_route(&r, 1000, tg, 8);
     CHECK(n == 1);
     CHECK(tg[0].transport == 0);
@@ -204,7 +204,7 @@ static void test_failover_en_broadcast(void) {
     a->broadcast = 1;
     pkrt_ep_add(a, PKRT_UDP_ZERO, "10.0.0.1:7210");
     pkrt_route(&r, 10000, tg, 8);
-    /* usb tombe en diffusion: pca continue par udp, une seule copie */
+    /* usb drops while broadcasting: pca continues over udp, single copy */
     pkrt_set_usb_health(&r, false, 11000);
     int n = pkrt_route(&r, 11001, tg, 8);
     CHECK(n == 1);
@@ -217,15 +217,15 @@ static void test_ep_persistant_ids(void) {
     struct pkrt_pc *pc = pkrt_pc_add(&r, "x", "x");
     int a = pkrt_ep_add(pc, PKRT_UDP_ZERO, "h:1");
     int b = pkrt_ep_add(pc, PKRT_UDP_ZERO, "h:1");
-    CHECK(a == b);   /* pas de doublon d'endpoint */
-    struct pkrt_pc *again = pkrt_pc_add(&r, "x", "autre nom");
-    CHECK(again == pc);   /* pas de doublon de pc */
+    CHECK(a == b);   /* no endpoint duplicate */
+    struct pkrt_pc *again = pkrt_pc_add(&r, "x", "other name");
+    CHECK(again == pc);   /* no pc duplicate */
     CHECK(r.pc_count == 1);
 }
 
-/* --- sous-priorites configurables dans une meme categorie --- */
+/* --- configurable sub-priorities within a category --- */
 
-/* helper: force un pc sans usb, deux endpoints udp zero */
+/* helper: force a usb-less pc, two udp zero endpoints */
 static void setup_two_udp(struct pkrouter *r, struct pkrt_pc **pc, int *ez, int *ep) {
     pkrt_init(r);
     *pc = pkrt_pc_add(r, "a", "a");
@@ -233,9 +233,9 @@ static void setup_two_udp(struct pkrouter *r, struct pkrt_pc **pc, int *ez, int 
     (*pc)->usb_owner = 0;
     *ez = pkrt_ep_add(*pc, PKRT_UDP_ZERO, "h:1");
     *ep = pkrt_ep_add(*pc, PKRT_UDP_ZERO, "h:2");
-    /* le second endpoint est tier-2: a sub_prio egale l'hysteresis
-     * conserve le transport courant — la hierarchie s'exprime par
-     * sub_prio, pas par l'ordre d'ajout */
+    /* the second endpoint is tier-2: at equal sub_prio hysteresis
+     * keeps the current transport — hierarchy expressed by
+     * sub_prio, not by add order */
     (*pc)->ep[*ep].sub_prio = 8;
 }
 
@@ -254,7 +254,7 @@ static void test_sousprio_inversee_second_dabord(void) {
     struct pkrt_pc *pc;
     int ez, ep;
     setup_two_udp(&r, &pc, &ez, &ep);
-    /* preference inversee: le second endpoint passe devant par sub_prio */
+    /* inverted preference: the second endpoint overtakes via sub_prio */
     pc->ep[ep].sub_prio = 0;
     pc->ep[ez].sub_prio = 8;
     struct pkrt_target out[4];
@@ -270,8 +270,8 @@ static void test_sousprio_egale_ne_change_pas_la_categorie(void) {
     pc->usb_owner = 0;
     int eu = pkrt_ep_add(pc, PKRT_UDP_ZERO, "h:2");   /* udp, sub_prio defaut 0 */
     int eb = pkrt_ep_add(pc, PKRT_BT_ZERO, "bt:x");   /* bt, sub_prio defaut 0 */
-    /* meme avec une sous-priorite bt plus favorable, udp reste la
-     * categorie superieure — l'ordre global est fige */
+    /* even with a more favorable bt sub-priority, udp stays the
+     * higher category — the global order is fixed */
     pc->ep[eb].sub_prio = 0;
     struct pkrt_target out[4];
     int n = pkrt_route(&r, 100, out, 4);
@@ -285,15 +285,15 @@ static void test_failover_intra_categorie(void) {
     setup_two_udp(&r, &pc, &ez, &ep);
     struct pkrt_target out[4];
     pkrt_route(&r, 100, out, 4);
-    /* premier udp tombe: le second prend le relais (meme categorie) */
+    /* first udp falls: the second takes over (same category) */
     pkrt_set_ep_health(pc, ez, false, 200);
     int n = pkrt_route(&r, 200, out, 4);
     CHECK(n == 1 && out[0].transport == ep);
-    /* retour: avec hysteresis, zero ne reprend pas tout de suite */
+    /* return: with hysteresis, zero doesn't take over right away */
     pkrt_set_ep_health(pc, ez, true, 300);
     pkrt_route(&r, 400, out, 4);
     CHECK(pc->cur == ep);
-    /* apres settle_ms il reprend sa place prioritaire */
+    /* after settle_ms it takes back its preferred place */
     pkrt_route(&r, 4000, out, 4);
     CHECK(pc->cur == ez);
 }
@@ -305,23 +305,23 @@ static void test_etat_proven_degraded(void) {
     setup_two_udp(&r, &pc, &ez, &ep);
     struct pkrt_target out[4];
     pkrt_route(&r, 100, out, 4);
-    /* endpoint inactif sans preuve: AVAILABLE */
+    /* inactive endpoint with no proof: AVAILABLE */
     CHECK(pkrt_transport_state(&r, pc, ep) == PKRTS_AVAILABLE);
-    /* endpoint inactif avec accuses recents: PROVEN */
+    /* inactive endpoint with recent acks: PROVEN */
     pkrt_set_ep_proof(pc, ep, PKRT_PROOF_ACKED);
     CHECK(pkrt_transport_state(&r, pc, ep) == PKRTS_PROVEN);
     /* preuves interrompues + malsain: DEGRADED */
     pkrt_set_ep_proof(pc, ep, PKRT_PROOF_LOST);
     pkrt_set_ep_health(pc, ep, false, 200);
     CHECK(pkrt_transport_state(&r, pc, ep) == PKRTS_DEGRADED);
-    /* jamais prouve + malsain: ERROR simple */
+    /* never proven + unhealthy: plain ERROR */
     pkrt_set_ep_proof(pc, ep, PKRT_PROOF_NONE);
     CHECK(pkrt_transport_state(&r, pc, ep) == PKRTS_ERROR);
 }
 
-/* --- non-regression 0004 dead-end: seuls les transports zero existent --- */
+/* --- non-regression 0004 dead-end: only zero transports exist --- */
 static void test_modele_transports_restreint(void) {
-    /* l'enum ne porte plus que usb + les trois transports zero */
+    /* the enum now only carries usb + the three zero transports */
     CHECK(PKRT_TYPE_COUNT == 4);
     CHECK(pkrt_ep_category(PKRT_USB) == PKRT_CAT_USB);
     CHECK(pkrt_ep_category(PKRT_UDP_ZERO) == PKRT_CAT_UDP);

@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "move")) {
         int ms = argc >= 3 ? atoi(argv[2]) : 10000;
         usleep(1200000); /* grab delay */
-        /* mouvement continu type utilisateur: petites oscillations, ~60Hz */
+        /* user-style continuous movement: small oscillations, ~60Hz */
         int steps = ms * 60 / 1000;
         for (int i = 0; i < steps; i++) {
             int dx = (i % 40 < 20) ? 3 : -3;

@@ -1,39 +1,39 @@
-# Audit phase 0003 — état des lieux (12/12/2025)
+# Phase 0003 audit — state of the art (12/12/2025)
 
-## Terminé et validé matériellement
-- Chemin filaire complet clavier NKRO (bitmap 128 usages) + consumer + LEDs
-  caps/num (chaîne PC->Pico->UART->daemon->clavier, O_RDWR).
-- Souris forwardée filaire (composite USB 3 interfaces HID sur le Pico).
-- Hotplug claviers/souris (inotify), filtrage vc4-hdmi/pico-keyboard/pkrecv.
-- Persistance boot complète : pkdaemon.service + pk-usb-recovery.service
-  (rebind Logitech, validé 2 reboots réels), hotplug reprend les devices tardifs.
-- Latence mesurée : médiane bout-en-bout ~1.5-2ms (segments instrumentés).
-- Touche Pause interceptée, jamais forwardée, combos pause+1/2/3 (modes),
-  digits rangée+pavé, pas de fuite des touches du combo.
-- Transport UDP via Zero VALIDÉ en mode wireless pur : clavier+souris,
-  pkrecv uinput sur PC (service systemd persistant).
-- A/B firmware update par UART, flash lockout corrigé, watchdog actif.
+## Done and validated on hardware
+- Full wired NKRO keyboard path (128-usage bitmap) + consumer + caps/num
+  LEDs (PC->Pico->UART->daemon->keyboard chain, O_RDWR).
+- Wired forwarded mouse (USB composite 3 HID interfaces on the Pico).
+- Keyboard/mouse hotplug (inotify), vc4-hdmi/pico-keyboard/pkrecv filtering.
+- Full boot persistence: pkdaemon.service + pk-usb-recovery.service
+  (Logitech rebind, validated on 2 real reboots), hotplug picks up late devices.
+- Measured latency: end-to-end median ~1.5-2ms (instrumented segments).
+- Pause key intercepted, never forwarded, pause+1/2/3 combos (modes),
+  top-row+keypad digits, no combo-key leakage.
+- UDP transport via Zero VALIDATED in pure wireless mode: keyboard+mouse,
+  pkrecv uinput on PC (persistent systemd service).
+- A/B firmware update over UART, flash lockout fixed, watchdog active.
 
-## Partiellement implémenté
-- pause+0 cycle : spec demandée, pas encore implémenté (sc_cycle existe
-  dans la config mais combo vide par défaut).
-- Raccourcis : pas d'activation/désactivation individuelle par raccourci,
-  pas d'actions custom au-delà des modes.
-- Edge cases Pause : pas de gestion des claviers sans événement release,
-  séquences spéciales non traitées (aucune observée sur l'Evision).
-- Modes : la bascule existe, release_all sur changement de mode,
-  mais wireless ne libère pas explicitement la sortie filaire et inversement
-  (release_all couvre les deux, à vérifier).
-- pkrecv : fonctionne, tests automatisés absents, diagnostics réseau sommaires.
-- Incohérence doc/code : README probablement en retard sur souris/UDP/Pause.
+## Partially implemented
+- pause+0 cycle: spec requested, not yet implemented (sc_cycle exists
+  in config but combo empty by default).
+- Shortcuts: no per-shortcut enable/disable,
+  no custom actions beyond modes.
+- Pause edge cases: no handling of keyboards without a release event,
+  special sequences unhandled (none observed on the Evision).
+- Modes: switching exists, release_all on mode change,
+  but wireless doesn't explicitly release the wired output and vice versa
+  (release_all covers both, to verify).
+- pkrecv: works, no automated tests, summary network diagnostics.
+- Doc/code inconsistency: README probably behind on mouse/UDP/Pause.
 
-## Absent
-- Interface web (zero/web n'existe pas) — priorité absolue du cahier.
+## Missing
+- Web interface (zero/web doesn't exist) — top priority of the spec.
 - UDP via Pico WiFi, Bluetooth HID, USB/IP.
-- Auth protection des actions admin.
-- Update Pico depuis interface web.
-- Tests automatisés section 8.
+- Auth protection on admin actions.
+- Pico update from the web interface.
+- Section 8 automated tests.
 
-## Contraintes rappelées
-Pas de journalisation des frappes, pas de télémétrie, CPU/RAM faibles,
-ne pas dégrader le chemin UART/USB, rien déclarer validé sans test réel.
+## Constraints recalled
+No keystroke logging, no telemetry, low CPU/RAM,
+don't degrade the UART/USB path, declare nothing validated without a real test.

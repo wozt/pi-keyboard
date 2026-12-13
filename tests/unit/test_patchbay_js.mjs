@@ -1,6 +1,6 @@
-/* test_patchbay_js — non-régression des transformations de coordonnées
- * et de la sélection du patchbay. Le script navigateur est chargé dans
- * un contexte vm avec un DOM minimal simulé.
+/* test_patchbay_js — non-regression of coordinate transforms
+ * and patchbay selection. The browser script is loaded in
+ * a vm context with a minimal simulated DOM.
  * run: node tests/unit/test_patchbay_js.mjs */
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -35,7 +35,7 @@ const viewEl = fakeEl(), svgEl = fakeEl(), inspEl = fakeEl(), toastEl = fakeEl()
 const byId = { 'pb-canvas': canvasEl, 'pb-view': viewEl, 'pb-svg': svgEl,
                'pb-inspector': inspEl, 'pb-toast': toastEl, 'pb-node-layer': fakeEl() };
 
-const svgPaths = [];   /* chemins créés via createElementNS */
+const svgPaths = [];   /* paths created via createElementNS */
 const listeners = {};
 
 const sandbox = {
@@ -60,7 +60,7 @@ const { PB, pbToGraph, pbPortPos, pbPathD, pbCableDown, pbCableById,
   src + '\n;({PB,pbToGraph,pbPortPos,pbPathD,pbCableDown,pbCableById,pbScheduleCables,pbUpdateCables})',
   sandbox);
 
-/* ---------- transformations de coordonnées ---------- */
+/* ---------- coordinate transforms ---------- */
 PB.pan = [10, 20]; PB.zoom = 1;
 let g = pbToGraph({ clientX: 110, clientY: 70 });
 CK(g[0] === 0 && g[1] === 0, 'canvas corner = origine graphe');
@@ -68,7 +68,7 @@ PB.pan = [10, 20]; PB.zoom = 2;
 g = pbToGraph({ clientX: 110, clientY: 70 });
 CK(g[0] === 0 && g[1] === 0, 'corner stable sous zoom');
 g = pbToGraph({ clientX: 310, clientY: 270 });
-CK(Math.abs(g[0] - 100) < 1e-9 && Math.abs(g[1] - 100) < 1e-9, 'zoom divisé dans la conversion');
+CK(Math.abs(g[0] - 100) < 1e-9 && Math.abs(g[1] - 100) < 1e-9, 'zoom divided in the conversion');
 
 /* ---------- ports : position = noeud + offset ---------- */
 PB.pos = { 'agg:a': [300, 200] };
@@ -78,11 +78,11 @@ const pp = pbPortPos('agin:a');
 CK(pp[0] === 291 && pp[1] === 240, 'port = pos noeud + offset local');
 CK(pbPortPos('inconnu') === null, 'port inconnu → null');
 
-/* ---------- chemin bézier ---------- */
+/* ---------- bezier path ---------- */
 const d = pbPathD([0, 0], [200, 100]);
 CK(/^M 0 0 C 65 0, 135 100, 200 100$/.test(d), 'bezier horizontal attendu');
 
-/* ---------- câbles : suivi en temps réel ---------- */
+/* ---------- cables: real-time tracking ---------- */
 PB.cables = [{
   id: 'a.udp>pc1', kind: 'output',
   segs: [
@@ -97,31 +97,31 @@ PB.portNode['pcin:p1'] = 'pc:p1'; PB.portOff['pcin:p1'] = [0, 30];
 PB.pos['tr:udp'] = [600, 100]; PB.pos['pc:p1'] = [900, 100];
 pbUpdateCables();
 CK(PB.cables[0].segs[0].el.attr_d === 'M 500 240 C 565 240, 535 130, 600 130',
-   'segment 1 suit les ports');
+   'segment 1 follows the ports');
 CK(PB.cables[0].segs[1].el.attr_d === 'M 770 130 C 835 130, 835 130, 900 130',
-   'segment 2 suit les ports');
-/* déplacement du noeud → mise à jour via rAF sans reconstruire le DOM */
+   'segment 2 follows the ports');
+/* node move → update via rAF without rebuilding the DOM */
 PB.pos['pc:p1'] = [950, 300];
 pbScheduleCables();
-CK(typeof sandbox.__raf === 'function', 'mise à jour planifiée via rAF');
+CK(typeof sandbox.__raf === 'function', 'update scheduled via rAF');
 sandbox.__raf();
 CK(PB.cables[0].segs[1].el.attr_d === 'M 770 130 C 835 130, 885 330, 950 330',
-   'câble suit le déplacement du noeud');
-/* le deuxième segment seul bouge : les autres noeuds ne sont pas touchés */
+   'cable follows the node move');
+/* only the second segment moves: other nodes untouched */
 CK(PB.cables[0].segs[0].el.attr_d === 'M 500 240 C 565 240, 535 130, 600 130',
-   'déplacement local, autre segment inchangé');
+   'local move, other segment unchanged');
 
-/* ---------- sélection : clic / ctrl+clic ---------- */
+/* ---------- selection: click / ctrl+click ---------- */
 const evClick = (ctrl = false) => ({ stopPropagation() {}, button: 0, ctrlKey: ctrl, metaKey: false });
 PB.selCables.clear();
 pbCableDown(evClick(), 'c1');
-CK(PB.selCables.has('c1') && PB.selCables.size === 1, 'clic sélectionne');
+CK(PB.selCables.has('c1') && PB.selCables.size === 1, 'click selects');
 pbCableDown(evClick(), 'c2');
-CK(!PB.selCables.has('c1') && PB.selCables.has('c2'), 'clic simple remplace la sélection');
+CK(!PB.selCables.has('c1') && PB.selCables.has('c2'), 'plain click replaces the selection');
 pbCableDown(evClick(true), 'c1');
-CK(PB.selCables.has('c1') && PB.selCables.has('c2'), 'ctrl+clic ajoute');
+CK(PB.selCables.has('c1') && PB.selCables.has('c2'), 'ctrl+click adds');
 pbCableDown(evClick(true), 'c1');
-CK(!PB.selCables.has('c1') && PB.selCables.has('c2'), 'ctrl+clic retire');
+CK(!PB.selCables.has('c1') && PB.selCables.has('c2'), 'ctrl+click removes');
 
 console.log(`${checks} verifications, ${fails} echecs`);
 process.exit(fails ? 1 : 0);

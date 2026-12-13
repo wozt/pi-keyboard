@@ -64,7 +64,7 @@ int main(void) {
     CHECK(parser.rx_frames == 1);
     CHECK(parser.rx_errors == 0);
 
-    /* nouveaux messages de synchronisation explicite : round-trip
+    /* new explicit sync messages: round-trip
      * encode → cobs → decode → parse */
     CHECK(PK_MSG_HID_SYNC_REQUEST == 0x15u);
     CHECK(PK_MSG_HID_RELEASE_ALL == 0x16u);

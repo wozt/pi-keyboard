@@ -1,26 +1,26 @@
-/* pkrecv_core — logique de réception UDP pure, sans sockets ni uinput.
+/* pkrecv_core — pure UDP reception logic, no sockets or uinput.
  *
- * sépare la décision (quel paquet appliquer, lequel ignorer) de
- * l'exécution (injection evdev). testable hors matériel.
+ * separates the decision (which packet to apply, which to drop) from
+ * execution (evdev injection). testable without hardware.
  *
- * politiques différenciées selon la sémantique des rapports :
- * - clavier NKRO : état complet. un état obsolète ne doit JAMAIS être
- *   appliqué après un état plus récent, sinon il rétablit des touches
- *   déjà relâchées. les trous de séquence sont tolérés (l'état complet
- *   se corrige tout seul au paquet suivant).
- * - souris : mouvements RELATIFS non idempotents. un duplicata applique
- *   deux fois le déplacement — il doit être détecté et ignoré. un paquet
- *   réordonné transporte des deltas déjà partiellement obsolètes : ignoré.
- * - consumer : état complet, même politique que le clavier.
- * - release-all : commande idempotente, toujours appliquée.
+ * differentiated policies by report semantics:
+ * - NKRO keyboard: full state. a stale state must NEVER be
+ *   applied after a newer one, or it would restore already-released
+ *   keys. sequence gaps are tolerated (the full state
+ *   self-corrects on the next packet).
+ * - mouse: non-idempotent RELATIVE movements. a duplicate applies
+ *   the displacement twice — it must be detected and dropped. a
+ *   reordered packet carries partly-stale deltas: dropped.
+ * - consumer: full state, same policy as keyboard.
+ * - release-all: idempotent command, always applied.
  *
- * leçon incident-0001 : le filtrage incorrect qui avait tué 100% du
- * sans-fil utilisait une séquence GLOBALE tous types confondus alors
- * que l'émetteur numérote globalement — les types s'intercalent et le
- * delta par type devient imprévisible. ici le suivi est PAR TYPE à
- * l'intérieur d'une session (émetteur+génération), ce qui est exact :
- * l'émetteur incrémente une séquence globale, donc la sous-séquence de
- * chaque type est strictement croissante à l'émission.
+ * incident-0001 lesson: the wrong filtering that killed 100% of
+ * wireless used a GLOBAL sequence across all types while
+ * the emitter numbers globally — types interleave and the
+ * per-type delta becomes unpredictable. here tracking is PER TYPE
+ * within a session (emitter+generation), which is exact:
+ * the emitter increments a global sequence, so each type's
+ * subsequence is strictly increasing at emission.
  */
 #ifndef PKRECV_CORE_H
 #define PKRECV_CORE_H
@@ -37,11 +37,11 @@
 
 #define PKRECV_MAX_EMITTERS 8
 
-/* verdicts retournés par pkrecv_process */
+/* verdicts returned by pkrecv_process */
 enum pkrecv_verdict {
-    PKRECV_DROP_BAD = 0,   /* paquet malformé / magic inconnu */
-    PKRECV_DROP_STALE,     /* génération révolue */
-    PKRECV_DROP_DUP,       /* duplicata ou réordonné : ne pas rejouer */
+    PKRECV_DROP_BAD = 0,   /* malformed packet / unknown magic */
+    PKRECV_DROP_STALE,     /* stale generation */
+    PKRECV_DROP_DUP,       /* duplicate or reordered: do not replay */
     PKRECV_APPLY,          /* appliquer normalement */
     PKRECV_NEW_SESSION     /* appliquer + nouvelle session reconnue */
 };
@@ -49,25 +49,25 @@ enum pkrecv_verdict {
 struct pkrecv_emitter {
     uint32_t emitter;
     uint32_t generation;
-    uint16_t last_seq[PKR_TYPE_COUNT]; /* dernière séquence appliquée par type */
+    uint16_t last_seq[PKR_TYPE_COUNT]; /* last applied sequence per type */
     uint8_t valid;
 };
 
 struct pkrecv_core {
     struct pkrecv_emitter em[PKRECV_MAX_EMITTERS];
     int em_count;
-    /* session legacy v1 (pas d'identité): un seul suivi partagé */
+    /* legacy v1 session (no identity): single shared tracking */
     uint16_t v1_last_seq[PKR_TYPE_COUNT];
-    /* compteurs — jamais de données de frappe */
+    /* counters — never keystroke data */
     uint64_t packets, bad, gaps, reordered, stale, duplicates, sessions;
     uint32_t last_emitter, last_generation;
 };
 
 void pkrecv_core_init(struct pkrecv_core *c);
 
-/* analyse un datagramme. en retour PKRECV_APPLY/NEW_SESSION, remplit
- * *type, *payload et *payload_len vers le rapport à appliquer.
- * seq_out reçoit la séquence du paquet pour l'ack éventuel. */
+/* parses a datagram. on PKRECV_APPLY/NEW_SESSION, fills
+ * *type, *payload and *payload_len to the report to apply.
+ * seq_out receives the packet sequence for a possible ack. */
 int pkrecv_process(struct pkrecv_core *c, const uint8_t *buf, size_t len,
                    uint8_t *type, const uint8_t **payload, size_t *payload_len,
                    uint32_t *emitter_out, uint32_t *generation_out, uint16_t *seq_out);
