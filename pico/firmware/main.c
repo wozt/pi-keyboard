@@ -30,7 +30,14 @@
 #define HID_INSTANCE_KEYBOARD 0u
 #define HID_INSTANCE_CONSUMER 1u
 #define HID_INSTANCE_MOUSE 2u
-#define PK_HID_TIMEOUT_US 500000u
+/* pas de timeout de maintien : l'absence de trafic uart n'est jamais une
+ * instruction de relâchement — un état hid valide reste stable
+ * indéfiniment. la resynchronisation d'état est explicite :
+ * le daemon sonde le statut toutes les ~5 s ; si aucune trame valide
+ * n'arrive pendant PK_LINK_GAP_US le lien est considéré perdu et le
+ * premier octet reçu ensuite déclenche une demande d'état complet. */
+#define PK_LINK_GAP_US 10000000u
+#define PK_SYNC_RETRY_US 1000000u
 #define PK_BOOT_VALIDATE_MS 5000u
 
 static uint32_t rx_frames;
@@ -55,6 +62,10 @@ static bool mouse_dirty;
 static bool mouse_active;
 static bool consumer_dirty;
 static uint32_t last_hid_rx_us;
+static uint32_t last_link_rx_us;    /* toute trame uart valide reçue */
+static bool peer_seen;
+static bool sync_request_due;
+static uint32_t last_sync_req_us;
 static bool hid_ack_enabled;
 static bool hid_pending;
 static uint16_t hid_pending_seq;
@@ -156,6 +167,27 @@ static void neutral_keyboard(void) {
     consumer_dirty = true;
     kbd_active = false;
     consumer_active = false;
+}
+
+/* libération générale de tous les contrôles — uniquement sur ordre
+ * explicite (PK_MSG_HID_RELEASE_ALL) ou remontée usb, jamais sur un
+ * simple délai sans trafic */
+static void release_all_controls(void) {
+    neutral_keyboard();
+    memset(mouse_report, 0, sizeof(mouse_report));
+    mouse_dirty = true;
+    mouse_active = false;
+    hid_timeouts++;
+}
+
+/* demande au zero l'état hid complet (touche réellement maintenue) —
+ * émis au boot jusqu'à la première trame reçue, à la remontée usb et à
+ * la reprise du lien uart après un silence */
+static void request_hid_sync(void) {
+    pk_uart_send(PK_MSG_HID_SYNC_REQUEST, 0, NULL, 0);
+    tx_frames++;
+    last_sync_req_us = time_us_32();
+    sync_request_due = false;
 }
 
 /* Canonical TinyUSB pattern: reports are full-state, so when the endpoint
@@ -363,6 +395,15 @@ static uint8_t keyboard_leds;
 static void handle_frame(void *context, const pk_frame_t *frame) {
     (void)context;
     rx_frames++;
+    /* reprise du lien après un silence prolongé : l'état hid peut avoir
+     * divergé (relâchements perdus pendant la coupure) → resync complet.
+     * une trame corrompue n'atteint jamais ce point, donc ne peut pas
+     * prolonger artificiellement la fenêtre de silence. */
+    uint32_t rx_now = time_us_32();
+    if (peer_seen && (uint32_t)(rx_now - last_link_rx_us) > PK_LINK_GAP_US)
+        sync_request_due = true;
+    last_link_rx_us = rx_now;
+    peer_seen = true;
     switch (frame->type) {
         case PK_MSG_HELLO: {
             const char text[] = "pi-keyboard-application";
@@ -420,6 +461,9 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
         case PK_MSG_HID_MOUSE:
             handle_mouse_report(frame);
             break;
+        case PK_MSG_HID_RELEASE_ALL:
+            release_all_controls();
+            break;
         case PK_MSG_HID_ACK_CTRL:
             if (frame->payload_len == 1) {
                 hid_ack_enabled = frame->payload[0] != 0;
@@ -460,7 +504,10 @@ static void handle_error(void *context, uint8_t error) {
 }
 
 void tud_mount_cb(void) {
-    neutral_keyboard();
+    release_all_controls();
+    /* l'hôte repart sur un état vierge : redemander l'état physique
+     * courant au zero (une touche encore maintenue se repose proprement) */
+    sync_request_due = true;
 }
 
 void tud_umount_cb(void) {
@@ -578,12 +625,12 @@ int main(void) {
         uint32_t iter_cost = time_us_32() - t0;
         if (iter_cost > loop_led_max_us) loop_led_max_us = iter_cost;
 
-        if ((kbd_active || consumer_active || mouse_active) && (uint32_t)(time_us_32() - last_hid_rx_us) > PK_HID_TIMEOUT_US) {
-            neutral_keyboard();
-            memset(mouse_report, 0, sizeof(mouse_report));
-            mouse_dirty = true;
-            mouse_active = false;
-            hid_timeouts++;
+        /* resynchronisation explicite : au boot jusqu'à la première trame
+         * valide reçue, puis uniquement sur événement (reprise du lien
+         * uart après silence, remontée usb). aucun timeout de maintien. */
+        if (sync_request_due ||
+            (!peer_seen && (uint32_t)(time_us_32() - last_sync_req_us) > PK_SYNC_RETRY_US)) {
+            request_hid_sync();
         }
 
         if (reboot_to_update || reboot_normal_pending) {

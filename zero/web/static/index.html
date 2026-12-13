@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0009">
+<link rel="stylesheet" href="/style.css?v=0010">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -156,14 +156,17 @@
     <p class="hint">Après un changement, vous serez déconnecté et devrez vous reconnecter.</p>
     <h2>Daemon</h2>
     <p><button id="adm-restart" class="action danger">Redémarrer le daemon</button> <span id="adm-restart-result"></span></p>
+    <p><button id="adm-release-all" class="action">Relâcher toutes les touches</button>
+       <button id="adm-resync" class="action">Resynchroniser l'état HID</button> <span id="adm-release-result"></span></p>
+    <p class="hint">Récupération : à utiliser si une touche reste bloquée ou si l'état du clavier semble désynchronisé.</p>
     <h2>Mise à jour firmware Pico</h2>
     <p><input type="file" id="fw-file"> <button id="fw-upload" class="action">Flasher</button></p>
     <pre id="fw-progress"></pre>
   </section>
 </main>
 </div>
-<script src="/app.js?v=0009"></script>
-<script src="/patchbay.js?v=0009"></script>
+<script src="/app.js?v=0010"></script>
+<script src="/patchbay.js?v=0010"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

@@ -288,6 +288,14 @@ document.getElementById('adm-restart').addEventListener('click', async () => {
   const r = await api('/api/daemon/restart', { json: {} });
   document.getElementById('adm-restart-result').textContent = r.result || r.error || '';
 });
+document.getElementById('adm-release-all').addEventListener('click', async () => {
+  const r = await api('/api/pc-cmd', { json: { cmd: 'RELEASEALL' } });
+  document.getElementById('adm-release-result').textContent = r.reply || r.error || '';
+});
+document.getElementById('adm-resync').addEventListener('click', async () => {
+  const r = await api('/api/pc-cmd', { json: { cmd: 'RESYNC' } });
+  document.getElementById('adm-release-result').textContent = r.reply || r.error || '';
+});
 document.getElementById('fw-upload').addEventListener('click', async () => {
   const f = document.getElementById('fw-file').files[0];
   if (!f) return alert('choisir un fichier .bin');

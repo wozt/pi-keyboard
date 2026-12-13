@@ -84,6 +84,13 @@ struct input_dev {
     char busid[64];          /* "1-1.4" — résolu via sysfs à la capture */
     uint8_t fns;             /* masque de bits enum pkfn_kind (pkcap) */
     uint8_t fns_primary;     /* fonctions réellement portées par ce noeud */
+    /* état tenu par ce périphérique — permet de retirer uniquement sa
+     * contribution à la déconnexion, et de resemer après EVIOCGKEY */
+    uint8_t held[16];        /* bitmap usages hid <0x80 pressés */
+    uint8_t held_mod;        /* modificateurs pressés */
+    uint16_t held_consumer;  /* usage consumer pressé (0 = aucun) */
+    uint8_t held_buttons;    /* boutons souris pressés */
+    bool    held_pending;    /* état EVIOCGKEY en attente de routage */
     unsigned long ev_count;
     unsigned long rel_count;
 };
@@ -153,6 +160,12 @@ struct agg_rt {
     uint8_t  bitmap[16];
     uint16_t consumer;
     uint8_t  mouse_buttons;
+    /* compteurs de pression par usage : deux claviers maintenant la même
+     * touche doivent la garder enfoncée tant que l'un la tient — le bit
+     * est posé quand le compteur passe à 1, retiré à 0 */
+    uint8_t  key_counts[128];
+    uint8_t  mod_counts[8];
+    uint8_t  btn_counts[8];
     int      mouse_dx, mouse_dy, mouse_wheel;
     bool     d_kbd, d_cons, d_mouse;
 };
@@ -175,6 +188,7 @@ static struct pkmodel eng_model;
 static bool   eng_valid;
 
 static void engine_recompile(void);
+static void engine_sync(void);
 static void engine_flush_kind(int kind);
 static void engine_neutral(void);
 
@@ -794,9 +808,18 @@ static void release_all(void) {
     mouse_buttons = 0;
     mouse_dx = mouse_dy = mouse_wheel = 0;
     memset(agg_st, 0, sizeof(agg_st));
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        memset(inputs[i].held, 0, sizeof(inputs[i].held));
+        inputs[i].held_mod = 0;
+        inputs[i].held_consumer = 0;
+        inputs[i].held_buttons = 0;
+    }
     /* neutralise chaque endpoint effectivement alimenté — aucune touche ne
      * peut rester collée sur un chemin que le graphe vient de fermer */
     engine_neutral();
+    /* libération générale explicite pour le pico : ordre volatile qui
+     * survit même si une trame de rapport neutre a été perdue en vol */
+    send_frame(PK_MSG_HID_RELEASE_ALL, NULL, 0);
     kbd_dirty = false;
     consumer_dirty = false;
 }
@@ -1005,28 +1028,44 @@ static void agg_feed_mouse_move(int idx, int dx, int dy, int wheel) {
 
 static void agg_feed_mouse_button(int idx, uint8_t bit, bool pressed) {
     if (!eng_valid) return;
+    int b = __builtin_ctz(bit);
     uint8_t am = eng_in_agg[idx][PKFN_MOUSE];
     for (int a = 0; a < PKM_MAX_AGGS && am; a++, am >>= 1) {
         if (!(am & 1)) continue;
         struct agg_rt *s = &agg_st[a];
-        if (pressed) s->mouse_buttons |= bit;
-        else s->mouse_buttons &= (uint8_t)~bit;
-        s->d_mouse = true;
+        if (pressed) {
+            if (s->btn_counts[b] < 255 && ++s->btn_counts[b] == 1) {
+                s->mouse_buttons |= bit;
+                s->d_mouse = true;
+            }
+        } else if (s->btn_counts[b] > 0 && --s->btn_counts[b] == 0) {
+            s->mouse_buttons &= (uint8_t)~bit;
+            s->d_mouse = true;
+        }
+    }
+}
+
+static uint8_t mouse_button_bit(uint16_t code) {
+    switch (code) {
+        case BTN_LEFT: return 0x01;
+        case BTN_RIGHT: return 0x02;
+        case BTN_MIDDLE: return 0x04;
+        case BTN_SIDE: return 0x08;
+        case BTN_EXTRA: return 0x10;
+        default: return 0;
     }
 }
 
 static void mouse_button_event(int idx, uint16_t code, int32_t value) {
-    uint8_t bit = 0;
-    switch (code) {
-        case BTN_LEFT: bit = 0x01; break;
-        case BTN_RIGHT: bit = 0x02; break;
-        case BTN_MIDDLE: bit = 0x04; break;
-        case BTN_SIDE: bit = 0x08; break;
-        case BTN_EXTRA: bit = 0x10; break;
-        default: return;
+    uint8_t bit = mouse_button_bit(code);
+    if (!bit) return;
+    if (value) {
+        mouse_buttons |= bit;
+        inputs[idx].held_buttons |= bit;
+    } else {
+        mouse_buttons &= (uint8_t)~bit;
+        inputs[idx].held_buttons &= (uint8_t)~bit;
     }
-    if (value) mouse_buttons |= bit;
-    else mouse_buttons &= (uint8_t)~bit;
     mouse_dirty = true;
     agg_feed_mouse_button(idx, bit, value != 0);
 }
@@ -1059,14 +1098,40 @@ static void agg_feed_key(int idx, uint8_t hid, uint8_t modbit, uint16_t consumer
             if (!(am & 1)) continue;
             struct agg_rt *s = &agg_st[a];
             if (modbit) {
-                uint8_t before = s->mod;
-                if (pressed) s->mod |= modbit;
-                else s->mod &= (uint8_t)~modbit;
-                if (before != s->mod) s->d_kbd = true;
+                int m = __builtin_ctz(modbit);
+                if (pressed) {
+                    /* value=2 sur un compteur nul : la répétition prouve
+                     * que la touche est tenue — resynchronise l'état */
+                    if (value == 2) {
+                        if (s->mod_counts[m] == 0) {
+                            s->mod_counts[m] = 1;
+                            s->mod |= modbit;
+                            s->d_kbd = true;
+                        }
+                    } else if (s->mod_counts[m] < 255 && ++s->mod_counts[m] == 1) {
+                        s->mod |= modbit;
+                        s->d_kbd = true;
+                    }
+                } else if (s->mod_counts[m] > 0 && --s->mod_counts[m] == 0) {
+                    s->mod &= (uint8_t)~modbit;
+                    s->d_kbd = true;
+                }
             } else if (hid < 0x80) {
-                if (pressed) s->bitmap[hid >> 3] |= (uint8_t)(1u << (hid & 7));
-                else s->bitmap[hid >> 3] &= (uint8_t)~(1u << (hid & 7));
-                if (value != 2) s->d_kbd = true;
+                if (pressed) {
+                    if (value == 2) {
+                        if (s->key_counts[hid] == 0) {
+                            s->key_counts[hid] = 1;
+                            s->bitmap[hid >> 3] |= (uint8_t)(1u << (hid & 7));
+                            s->d_kbd = true;
+                        }
+                    } else if (s->key_counts[hid] < 255 && ++s->key_counts[hid] == 1) {
+                        s->bitmap[hid >> 3] |= (uint8_t)(1u << (hid & 7));
+                        s->d_kbd = true;
+                    }
+                } else if (s->key_counts[hid] > 0 && --s->key_counts[hid] == 0) {
+                    s->bitmap[hid >> 3] &= (uint8_t)~(1u << (hid & 7));
+                    s->d_kbd = true;
+                }
             }
         }
     }
@@ -1102,17 +1167,31 @@ static void handle_key_event(int idx, uint16_t code, int32_t value) {
        so repeats only matter to keep state consistent; state unchanged */
     if (modbit) {
         uint8_t before = mod_state;
-        if (pressed) mod_state |= modbit;
-        else mod_state &= (uint8_t)~modbit;
+        if (pressed) {
+            mod_state |= modbit;
+            inputs[idx].held_mod |= modbit;
+        } else {
+            mod_state &= (uint8_t)~modbit;
+            inputs[idx].held_mod &= (uint8_t)~modbit;
+        }
         if (before != mod_state) kbd_dirty = true;
     } else if (hid) {
         if (pressed) push_key(hid);
         else release_key(hid);
+        if (hid < 0x80) {
+            if (pressed) inputs[idx].held[hid >> 3] |= (uint8_t)(1u << (hid & 7));
+            else inputs[idx].held[hid >> 3] &= (uint8_t)~(1u << (hid & 7));
+        }
         if (value != 2) kbd_dirty = true;
     } else if (consumer) {
         uint16_t before = consumer_state;
-        if (pressed) consumer_state = consumer;
-        else if (consumer_state == consumer) consumer_state = 0;
+        if (pressed) {
+            consumer_state = consumer;
+            inputs[idx].held_consumer = consumer;
+        } else if (consumer_state == consumer) {
+            consumer_state = 0;
+            inputs[idx].held_consumer = 0;
+        }
         if (before != consumer_state) consumer_dirty = true;
     }
     agg_feed_key(idx, hid, modbit, consumer, pressed, value);
@@ -1264,6 +1343,37 @@ static int try_grab_device(const char *path, const char *match_substring) {
         if (!inputs[slot].busid[0] && ev)
             snprintf(inputs[slot].busid, sizeof(inputs[slot].busid), "%s", ev + 1);
     }
+    /* redémarrage du daemon : reconstitue les touches physiquement
+     * maintenues (EVIOCGKEY) — injection différée dans les agrégateurs
+     * une fois le moteur compilé, via held_pending */
+    {
+        uint8_t keys[(KEY_MAX + 8) / 8];
+        if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) == 0) {
+            bool any = false;
+            for (int c = 0; c <= KEY_MAX; c++) {
+                if (!(keys[c >> 3] & (1u << (c & 7)))) continue;
+                uint8_t mb = pk_linux_to_hid_modifier((uint16_t)c);
+                uint8_t h = pk_linux_to_hid((uint16_t)c);
+                uint16_t cons = pk_linux_to_consumer((uint16_t)c);
+                if (mb) {
+                    inputs[slot].held_mod |= mb;
+                    any = true;
+                } else if (h && h < 0x80) {
+                    inputs[slot].held[h >> 3] |= (uint8_t)(1u << (h & 7));
+                    any = true;
+                } else if (cons) {
+                    inputs[slot].held_consumer = cons;
+                    any = true;
+                }
+                uint8_t bbit = mouse_button_bit((uint16_t)c);
+                if (bbit) {
+                    inputs[slot].held_buttons |= bbit;
+                    any = true;
+                }
+            }
+            inputs[slot].held_pending = any;
+        }
+    }
     return slot;
 }
 
@@ -1327,14 +1437,33 @@ static void input_forget(int epfd, int idx) {
     close(inputs[idx].fd);
     inputs[idx].fd = -1;
     stat_hotplug_removes++;
+    /* retrait ciblé : seule la contribution de ce périphérique est
+     * retirée — une touche encore maintenue sur un autre clavier reste
+     * enfoncée (compteurs par usage dans chaque agrégateur). à faire
+     * avant engine_recompile, tant que eng_in_agg[idx] est encore mappé */
+    for (int u = 0; u < 128; u++)
+        if (inputs[idx].held[u >> 3] & (1u << (u & 7)))
+            agg_feed_key(idx, (uint8_t)u, 0, 0, false, 0);
+    for (int m = 0; m < 8; m++)
+        if (inputs[idx].held_mod & (1u << m))
+            agg_feed_key(idx, 0, (uint8_t)(1u << m), 0, false, 0);
+    if (inputs[idx].held_consumer)
+        agg_feed_key(idx, 0, 0, inputs[idx].held_consumer, false, 0);
+    for (int b = 0; b < 8; b++)
+        if (inputs[idx].held_buttons & (1u << b))
+            agg_feed_mouse_button(idx, (uint8_t)(1u << b), false);
+    memset(inputs[idx].held, 0, sizeof(inputs[idx].held));
+    inputs[idx].held_mod = 0;
+    inputs[idx].held_consumer = 0;
+    inputs[idx].held_buttons = 0;
+    inputs[idx].held_pending = false;
     input_count = 0;
     for (int i = 0; i < PKD_MAX_INPUTS; i++) {
         if (inputs[i].fd >= 0) input_count++;
     }
-    /* safety: keys held on a vanished device would otherwise stay stuck */
-    release_all();
     engine_recompile();
-    fprintf(stderr, "pkdaemon: input device removed, keys released\n");
+    flush_reports();
+    fprintf(stderr, "pkdaemon: input device removed, held keys released\n");
 }
 
 static void hotplug_pump(void) {
@@ -1445,6 +1574,11 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         host_led_state = leds;
         host_led_known = true;
         apply_leds_to_keyboards(leds);
+    } else if (frame->type == PK_MSG_HID_SYNC_REQUEST) {
+        /* le pico demande l'état complet (boot, reprise du lien uart,
+         * remontée usb) : réémettre tous les rapports courants */
+        engine_sync();
+        txbuf_drain();
     }
 }
 
@@ -1453,27 +1587,16 @@ static void on_error(void *context, uint8_t error) {
     (void)error;
 }
 
-/* heartbeat: while any key is held, re-emit the current state every
- * PKD_HEARTBEAT_MS so the firmware communication-loss timeout does not
- * release keys that are simply being held. Reports are idempotent state,
- * so duplicates are harmless. Reference: HID 1.11 typematic is host-side,
- * the device only reports held state. */
-#define PKD_HEARTBEAT_MS 100
-static uint64_t last_heartbeat_ms;
-
-static void heartbeat_pump(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now_ms = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
-    if (now_ms - last_heartbeat_ms < PKD_HEARTBEAT_MS) return;
-    last_heartbeat_ms = now_ms;
-    bool any = mod_state != 0 || consumer_state != 0;
-    for (int i = 0; i < 16; i++) {
-        if (key_bitmap[i]) any = true;
+/* resynchronisation complète : réémet l'état de chaque agrégateur sur
+ * tous les endpoints actifs — réponse à PK_MSG_HID_SYNC_REQUEST, après
+ * une renégociation uart et après chaque recompilation du moteur (un
+ * endpoint nouvellement alimenté reçoit immédiatement l'état courant) */
+static void engine_sync(void) {
+    for (int a = 0; a < PKM_MAX_AGGS; a++) {
+        agg_st[a].d_kbd = true;
+        agg_st[a].d_cons = true;
+        agg_st[a].d_mouse = true;
     }
-    if (!any) return;
-    kbd_dirty = true;
-    if (consumer_state) consumer_dirty = true;
     flush_reports();
 }
 
@@ -2053,7 +2176,14 @@ static int ep_for_link(struct pkrt_pc *pc, int rt, const char *target) {
  * hotplug d'un périphérique capturé. */
 static void engine_recompile(void) {
     struct pkg_state st;
+    /* snapshot des sorties pour ne resynchroniser l'état hid que lorsque
+     * la topologie change réellement (sinon chaque recompilation — santé,
+     * hotplug — spammerait des rapports identiques) */
+    struct eng_out prev_out[ENG_MAX_OUT];
+    int prev_out_count = eng_out_count;
+    memcpy(prev_out, eng_out, sizeof(prev_out));
     eng_valid = false;
+    eng_out_count = 0;
     graph_build_current(&eng_model, &st);
     struct pkmodel *m = &eng_model;
 
@@ -2202,6 +2332,38 @@ static void engine_recompile(void) {
             if (eng_out[i].pc == pi) { router.pc[pi].cur = eng_out[i].ep; break; }
     }
     eng_valid = true;
+
+    /* état tenu en attente de routage (état EVIOCGKEY semé au grab) :
+     * injection différée une fois eng_in_agg rempli */
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd < 0 || !inputs[i].held_pending) continue;
+        inputs[i].held_pending = false;
+        for (int u = 0; u < 128; u++)
+            if (inputs[i].held[u >> 3] & (1u << (u & 7)))
+                agg_feed_key(i, (uint8_t)u, 0, 0, true, 1);
+        for (int m = 0; m < 8; m++)
+            if (inputs[i].held_mod & (1u << m))
+                agg_feed_key(i, 0, (uint8_t)(1u << m), 0, true, 1);
+        if (inputs[i].held_consumer)
+            agg_feed_key(i, 0, 0, inputs[i].held_consumer, true, 1);
+        for (int b = 0; b < 8; b++)
+            if (inputs[i].held_buttons & (1u << b))
+                agg_feed_mouse_button(i, (uint8_t)(1u << b), true);
+    }
+
+    /* resynchronisation uniquement si la topologie des sorties a changé :
+     * un endpoint nouvellement alimenté reçoit l'état courant complet au
+     * prochain flush, sans spammer les recompilations sans effet */
+    bool changed = prev_out_count != eng_out_count ||
+                   memcmp(prev_out, eng_out,
+                          (size_t)eng_out_count * sizeof(eng_out[0])) != 0;
+    if (changed) {
+        for (int a = 0; a < PKM_MAX_AGGS; a++) {
+            agg_st[a].d_kbd = true;
+            agg_st[a].d_cons = true;
+            agg_st[a].d_mouse = true;
+        }
+    }
 }
 
 /* fusion des états de tous les agrégateurs alimentant un endpoint, puis
@@ -2702,6 +2864,17 @@ static void control_handle_command(int fd, char *line) {
         n += snprintf(buf + n, sizeof(buf) - n, "shortcuts_enabled=%d\n", shortcut_enabled ? 1 : 0);
         n += snprintf(buf + n, sizeof(buf) - n, ".\n");
         control_reply(fd, buf);
+    } else if (!strncmp(line, "RELEASEALL", 10)) {
+        /* récupération explicite : libère tous les états hid (touche
+         * collée, désynchronisation) — action volontaire de maintenance */
+        release_all();
+        txbuf_drain();
+        control_reply(fd, "OK released\n");
+    } else if (!strncmp(line, "RESYNC", 6)) {
+        /* repousse l'état hid complet sur tous les endpoints actifs */
+        engine_sync();
+        txbuf_drain();
+        control_reply(fd, "OK resynced\n");
     } else if (!strncmp(line, "PING", 4)) {
         control_reply(fd, "PONG\n");
     } else {
@@ -3047,7 +3220,6 @@ int main(int argc, char **argv) {
                 send_frame(PK_MSG_GET_STATUS, NULL, 0);
             }
         }
-        heartbeat_pump();
         udp_health_evaluate();
         backend_health_enforce();
         /* une transition de santé (usb, endpoint udp/bt) change la
@@ -3086,6 +3258,10 @@ int main(int argc, char **argv) {
             last_resync_ms = route_now_ms();
             fprintf(stderr, "uart silencieux depuis 10s, renégociation du débit\n");
             pico_baud_handshake();
+            /* le pico a pu redémarrer ou perdre l'état hid : repousser
+             * l'état complet (les rapports sont idempotents) */
+            engine_sync();
+            txbuf_drain();
         }
     }
 

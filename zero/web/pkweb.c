@@ -702,6 +702,7 @@ static void route_api(request_t *r) {
          * whitelist explicite, rien d'autre ne passe */
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
+            "RELEASEALL", "RESYNC",
             NULL
         };
         char cmd[200] = {0};

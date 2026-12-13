@@ -39,9 +39,11 @@ extern "C" {
 #define PK_MSG_HID_LED 0x12u
 #define PK_MSG_HID_MOUSE 0x13u
 #define PK_MSG_HID_LED_QUERY 0x14u
-/* 0x15..0x19 retirés — anciens messages du transport wi-fi natif du pico
- * (0004-D dead end). ne pas réutiliser ces identifiants: un firmware
- * ancien en circulation pourrait encore les interpréter. */
+/* synchronisation explicite d'état — le maintien hid n'est jamais limité
+ * par un timeout : le pico demande l'état complet après perte/reprise du
+ * lien, et le daemon peut ordonner une libération générale volontaire */
+#define PK_MSG_HID_SYNC_REQUEST 0x15u  /* pico -> zero : renvoyer l'état complet */
+#define PK_MSG_HID_RELEASE_ALL 0x16u   /* zero -> pico : libérer tous les contrôles */
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u
