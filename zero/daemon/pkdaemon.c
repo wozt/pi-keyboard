@@ -3274,7 +3274,7 @@ static void engine_recompile(void) {
         }
         if (oi >= 0) {
             eng_out[oi].aggs |= (uint8_t)(1u << l->agg);
-            eng_out[oi].kinds |= pkm_agg_kinds(m, l->agg);
+            eng_out[oi].kinds |= l->route_kinds;
         }
     }
 

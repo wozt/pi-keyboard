@@ -69,7 +69,7 @@ static int profile_accepts(int profile, int fn_kind)
     switch (profile) {
     case PKAGG_HID_COMPOSITE:
         return fn_kind == PKFN_KEYBOARD || fn_kind == PKFN_MOUSE ||
-               fn_kind == PKFN_CONSUMER;
+               fn_kind == PKFN_CONSUMER || fn_kind == PKFN_GAMEPAD;
     case PKAGG_KEYBOARD:
         return fn_kind == PKFN_KEYBOARD || fn_kind == PKFN_CONSUMER;
     case PKAGG_MOUSE:
@@ -409,19 +409,19 @@ int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
         return PKL_ERR_UNSUPPORTED;
     }
     uint32_t kinds = pkm_agg_kinds(m, agg_idx);
+    int routable = 0, planned = 0;
     for (int k = 0; k < PKFN_COUNT; k++) {
         if (!(kinds & (1u << k))) continue;
         int support = pkcap_fn_support(k, transport);
-        if (support == PKS_PLANNED) {
-            set_reason(reason, reason_len, "%s to %s: planned but not implemented",
-                       pkfn_name(k), pkt_name(transport), 0);
-            return PKL_ERR_PLANNED;
-        }
-        if (support == PKS_UNSUPPORTED) {
-            set_reason(reason, reason_len, "%s cannot use %s", pkfn_name(k),
-                       pkt_name(transport), 0);
-            return PKL_ERR_UNSUPPORTED;
-        }
+        if (support >= PKS_IMPLEMENTED) routable = 1;
+        else if (support == PKS_PLANNED) planned = 1;
+    }
+    /* A composite output can legitimately carry a subset: for example
+     * USB Pico gets keyboard/mouse while UDP gets its gamepad sibling. */
+    if (kinds && !routable) {
+        set_reason(reason, reason_len, planned ? "%s to %s: planned but not implemented" :
+                   "%s cannot use %s", pkfn_name(PKFN_GAMEPAD), pkt_name(transport), 0);
+        return planned ? PKL_ERR_PLANNED : PKL_ERR_UNSUPPORTED;
     }
     if (!(pc->transports_mask & (1u << transport))) {
         set_reason(reason, reason_len, "pc %s does not provide %s", pc->name,
@@ -582,9 +582,13 @@ static int link_transport_usable(const struct pklink *l, int pc_idx,
 
 void pkm_project(struct pkmodel *m, const struct pkm_env *env)
 {
+    /* First mark links that are physically eligible.  Selection happens
+     * below per HID function, not per aggregator: a composite may send
+     * keyboard/mouse over Pico while sending gamepad reports over UDP. */
     for (int i = 0; i < m->link_count; i++) {
         struct pklink *l = &m->link[i];
         if (!l->active) continue;
+        l->route_kinds = 0;
         l->pstatus = PKLS_STANDBY;
 
         if (l->agg >= 0) {
@@ -602,39 +606,6 @@ void pkm_project(struct pkmodel *m, const struct pkm_env *env)
             }
             int usable = link_transport_usable(l, l->pc, env);
             if (!usable) { l->pstatus = PKLS_UNAVAILABLE; continue; }
-
-            /* the emitting transport of this aggregator = manual
-             * override if usable, else the usable link with the best
-             * global priority (usb > udp > usbip > bt) */
-            int want_tr = (l->agg < PKM_MAX_AGGS)
-                          ? env->agg_manual_tr[l->agg] : -1;
-            int chosen = -1, chosen_prio = 99;
-            for (int k = 0; k < m->link_count; k++) {
-                const struct pklink *o = &m->link[k];
-                if (!o->active || o->agg != l->agg || o->pc != l->pc)
-                    continue;
-                if (!link_transport_usable(o, l->pc, env)) continue;
-                if (want_tr >= 0) {
-                    if ((int)o->transport == want_tr) { chosen = k; break; }
-                } else if (pkt_priority(o->transport) < chosen_prio) {
-                    chosen_prio = pkt_priority(o->transport);
-                    chosen = k;
-                }
-            }
-            /* manual pick unusable → auto fallback to best usable */
-            if (chosen < 0 && want_tr >= 0) {
-                for (int k = 0; k < m->link_count; k++) {
-                    const struct pklink *o = &m->link[k];
-                    if (!o->active || o->agg != l->agg || o->pc != l->pc)
-                        continue;
-                    if (!link_transport_usable(o, l->pc, env)) continue;
-                    if (pkt_priority(o->transport) < chosen_prio) {
-                        chosen_prio = pkt_priority(o->transport);
-                        chosen = k;
-                    }
-                }
-            }
-            l->pstatus = (chosen == i) ? PKLS_ACTIVE : PKLS_STANDBY;
         } else if (l->dev >= 0) {
             /* raw export: active if the transport is executable and the
              * device present — exclusivity is guaranteed by
@@ -643,5 +614,38 @@ void pkm_project(struct pkmodel *m, const struct pkm_env *env)
                          m->dev[l->dev].connected;
             l->pstatus = usable ? PKLS_ACTIVE : PKLS_UNAVAILABLE;
         }
+    }
+
+    /* Pick one eligible output for each function of each aggregator/PC.
+     * A manual transport applies where it supports that function; otherwise
+     * that function falls back independently to the best usable transport. */
+    for (int a = 0; a < m->agg_count; a++) {
+        uint32_t kinds = pkm_agg_kinds(m, a);
+        if (!kinds) continue;
+        for (int pc = 0; pc < m->pc_count; pc++) {
+            if (env->selected_pc >= 0 && pc != env->selected_pc) continue;
+            int want = a < PKM_MAX_AGGS ? env->agg_manual_tr[a] : -1;
+            for (int fn = 0; fn < PKFN_COUNT; fn++) {
+                if (!(kinds & (1u << fn))) continue;
+                int chosen = -1, best = 99;
+                for (int i = 0; i < m->link_count; i++) {
+                    struct pklink *l = &m->link[i];
+                    if (!l->active || l->agg != a || l->pc != pc ||
+                        l->pstatus == PKLS_UNAVAILABLE ||
+                        pkcap_fn_support(fn, l->transport) < PKS_IMPLEMENTED)
+                        continue;
+                    if (want >= 0 && l->transport == want) { chosen = i; break; }
+                    if (pkt_priority(l->transport) < best) {
+                        best = pkt_priority(l->transport); chosen = i;
+                    }
+                }
+                if (chosen >= 0) m->link[chosen].route_kinds |= 1u << fn;
+            }
+        }
+    }
+    for (int i = 0; i < m->link_count; i++) {
+        struct pklink *l = &m->link[i];
+        if (!l->active || l->agg < 0 || l->pstatus == PKLS_UNAVAILABLE) continue;
+        l->pstatus = l->route_kinds ? PKLS_ACTIVE : PKLS_STANDBY;
     }
 }

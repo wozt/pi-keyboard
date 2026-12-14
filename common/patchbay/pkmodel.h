@@ -141,6 +141,7 @@ struct pklink {
     uint8_t proven;               /* observed health feedback */
     uint8_t runtime;              /* 1 = applied by the current router */
     uint8_t pstatus;              /* enum pklink_status — projected decision */
+    uint32_t route_kinds;         /* projected function mask carried by this link */
 };
 
 /* projected state of a link: the graph→engine projection distinguishes

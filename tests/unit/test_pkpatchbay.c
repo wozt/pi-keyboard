@@ -152,7 +152,7 @@ int main(void)
     rc = pkm_agg_input_add(&m, desk_i, mouse_fn, reason, sizeof(reason));
     CK(rc >= 0, "physical mouse→same aggregator accepted");
     rc = pkm_agg_input_validate(&m, desk_i, pad_fn, reason, sizeof(reason));
-    CK(rc == PKL_ERR_PROFILE, "gamepad→composite aggregator refused");
+    CK(rc == PKL_OK, "gamepad→composite aggregator accepted");
     rc = pkm_agg_link_add(&m, desk_i, PKT_USB_PICO, pc2, 0, "", 0, reason, sizeof(reason));
     CK(rc >= 0, "aggregator→pico accepted");
     rc = pkm_agg_link_add(&m, desk_i, PKT_BT_ZERO, pc2, 1, "", 0, reason, sizeof(reason));
@@ -181,6 +181,8 @@ int main(void)
     int f2 = pkm_fn_add(&m2, "evision:keyboard", PKFN_KEYBOARD, k2, "kbd") - m2.fn;
     int mo2 = pkm_dev_add(&m2, "logi", "1-1.4", PKDEV_COMPOSITE, 0x046d, 0xc534, "Logi") - m2.dev;
     int mf2 = pkm_fn_add(&m2, "logi:mouse", PKFN_MOUSE, mo2, "mouse") - m2.fn;
+    int gp2 = pkm_dev_add(&m2, "xbox", "1-1.2", PKDEV_PROPRIETARY, 0x045e, 0x0b12, "Xbox") - m2.dev;
+    int gf2 = pkm_fn_add(&m2, "xbox:gamepad", PKFN_GAMEPAD, gp2, "gamepad") - m2.fn;
     int p2a = pkm_pc_add(&m2, "main", "Principal", "192.168.2.100") - m2.pc;
     int p2b = pkm_pc_add(&m2, "lap", "Portable", "192.168.2.50") - m2.pc;
     struct pkagg *ag = pkm_agg_add(&m2, "compat", "Migrated", PKAGG_HID_COMPOSITE, 1, 0);
@@ -190,8 +192,9 @@ int main(void)
     CK(rc >= 0, "wildcard accepted");
     CK(pkm_agg_has_fn(&m2, agi, f2), "wildcard covers the keyboard");
     CK(pkm_agg_has_fn(&m2, agi, mf2), "wildcard covers the mouse");
-    CK((pkm_agg_kinds(&m2, agi) & ((1u<<PKFN_KEYBOARD)|(1u<<PKFN_MOUSE))) ==
-       ((1u<<PKFN_KEYBOARD)|(1u<<PKFN_MOUSE)), "kinds = kbd|mouse");
+    CK(pkm_agg_has_fn(&m2, agi, gf2), "wildcard covers the gamepad");
+    CK((pkm_agg_kinds(&m2, agi) & ((1u<<PKFN_KEYBOARD)|(1u<<PKFN_MOUSE)|(1u<<PKFN_GAMEPAD))) ==
+       ((1u<<PKFN_KEYBOARD)|(1u<<PKFN_MOUSE)|(1u<<PKFN_GAMEPAD)), "kinds = kbd|mouse|gamepad");
     rc = pkm_agg_input_validate(&m2, agi, PKM_FN_WILDCARD, reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP, "double wildcard refused");
 
@@ -226,9 +229,12 @@ int main(void)
                            .selected_pc = p2a };
     memset(env.agg_manual_tr, -1, sizeof(env.agg_manual_tr));
     pkm_project(&m2, &env);
-    /* priority: usb wins, udp+bt wait, bt unusable anyway (not connected) */
+    /* USB owns kbd/mouse; the gamepad simultaneously uses UDP because
+     * Pico deliberately has no gamepad protocol. */
     CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico→pc1 active (best priority)");
-    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp→pc1 standby (healthy)");
+    CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp→pc1 active for gamepad");
+    CK((m2.link[0].route_kinds & (1u << PKFN_GAMEPAD)) == 0, "Pico excludes gamepad");
+    CK(m2.link[1].route_kinds == (1u << PKFN_GAMEPAD), "UDP carries gamepad only");
     CK(m2.link[2].pstatus == PKLS_UNAVAILABLE, "bt→pc1 unavailable (not connected)");
     /* the non-selected pc's link waits — no emission to pc2 */
     CK(m2.link[3].pstatus == PKLS_STANDBY, "agg2→pc2 waits (pc not selected)");
@@ -242,7 +248,7 @@ int main(void)
     env.usb_healthy = 1;
     pkm_project(&m2, &env);
     CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico back = active (failback)");
-    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp back to standby");
+    CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp remains active for gamepad");
 
     /* usb plugged to the other pc: pc1's pico link drops, udp replaces */
     env.usb_owner_pc = p2b;
