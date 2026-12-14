@@ -174,7 +174,7 @@ static gboolean caps_tick(gpointer data) {
     int u_c = sys_probe("systemctl cat pkrecv >/dev/null 2>&1 && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
     int u_a = sys_probe("systemctl is-active --quiet pkrecv && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
     p += sprintf(p, ";udp=%d,%d,%d", u_i, u_c, u_a);
-    int v_i = sys_probe("command -v usbip >/dev/null && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    int v_i = sys_probe("test -x /usr/sbin/usbip || command -v usbip >/dev/null; echo $?", tmp, sizeof(tmp)) && tmp[0] == '0';
     int v_c = sys_probe("lsmod | grep -q '^vhci_hcd' && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
     p += sprintf(p, ";usbipv=%d,%d,0;usbipr=%d,0,0", v_i, v_c, v_i);
     int b_i = sys_probe("hciconfig 2>/dev/null | grep -q '^hci' && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';

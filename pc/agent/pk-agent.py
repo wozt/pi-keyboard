@@ -304,7 +304,10 @@ def caps_report(cfg, ux):
     secret = cfg.get("secret", "")
     if not host or not pcid:
         return
-    i = 1 if shutil.which("usbip") else 0
+    # systemd's default PATH omits /usr/sbin on Debian, even though usbip
+    # is installed there.  Probe the configured absolute path first so the
+    # graph does not make the usbip-real endpoint flicker as "not installed".
+    i = 1 if os.path.isfile(USBIP) and os.access(USBIP, os.X_OK) else 0
     try:
         c = 1 if "vhci_hcd" in open("/proc/modules").read() else 0
     except OSError:
