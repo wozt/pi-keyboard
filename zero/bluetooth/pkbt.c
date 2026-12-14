@@ -124,6 +124,18 @@ static uint8_t cur_kbd[17];
 static uint8_t cur_consumer[2];
 static uint8_t cur_mouse[4];
 static uint8_t cur_gamepad[8][16];
+/* pending state: daemon reports arrive per evdev event — far faster
+ * than the l2cap interrupt channel drains when the 2.4GHz band is
+ * contended. each report carries complete state (kbd/cons/gamepad)
+ * or relative deltas (mouse), so we coalesce: latest state wins,
+ * mouse deltas accumulate, and a 4ms flush emits one report per
+ * changed report-id. keeps latency bounded instead of growing a
+ * backlog in the unix socket. */
+static uint8_t pend_kbd, pend_cons, pend_mouse, pend_gp;
+static int pend_mx, pend_my, pend_mw;
+/* stream rx buffer for the daemon socket (frames may split across reads) */
+static uint8_t rxbuf[4096];
+static size_t rxlen;
 
 /* solicitation state — driven by UP/DOWN from the daemon */
 #define PKRT_SEED_LEN 128
@@ -274,6 +286,12 @@ static gboolean channel_adopt(int fd, int what) {
         if (intr_fd >= 0) close(intr_fd);
         intr_fd = fd;
         bacpy(&intr_addr, &peer);
+        /* cap the kernel send queue: the default ~180KB sndbuf can hold
+         * thousands of HID reports = seconds of stale input on a slow
+         * link. a small buffer makes send() fail fast so flush_tick
+         * retries with the latest state instead of draining a backlog */
+        int sndbuf = 2048;
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
         watch_fd(fd, 1);
     }
     reeval_hoststate();
@@ -420,18 +438,57 @@ static void intr_io(void) {
 }
 
 /* ---------- hid emission ---------- */
-static void hid_send(int report_id, const uint8_t *payload, size_t len) {
+static gboolean hid_send(int report_id, const uint8_t *payload, size_t len) {
     if (intr_fd < 0 || !host_connected) {
         stat_dropped++;
-        return;
+        return FALSE;
     }
     uint8_t out[32];
-    if (len + 2 > sizeof(out)) return;
+    if (len + 2 > sizeof(out)) return FALSE;
     out[0] = (uint8_t)((HIDP_DATA << 4) | HIDP_DT_INPUT);
     out[1] = (uint8_t)report_id;
     memcpy(out + 2, payload, len);
-    if (send(intr_fd, out, len + 2, MSG_DONTWAIT) < 0) stat_dropped++;
-    else stat_sent++;
+    if (send(intr_fd, out, len + 2, MSG_DONTWAIT) < 0) {
+        stat_dropped++;
+        return FALSE;
+    }
+    stat_sent++;
+    return TRUE;
+}
+
+static int8_t clamp_i8(int v) {
+    return v > 127 ? 127 : (v < -128 ? -128 : (int8_t)v);
+}
+
+/* emit the latest coalesced state at a fixed cadence; a report stays
+ * pending until it actually went out so a congested link retries with
+ * the freshest state rather than queueing stale packets */
+static gboolean flush_tick(gpointer data) {
+    (void)data;
+    /* latency-sensitive first: gamepads and mouse, then keyboard
+     * state (already complete bitmaps) and consumer keys */
+    for (int i = 0; i < 8 && pend_gp; i++)
+        if ((pend_gp & (1u << i)) && hid_send(4 + i, cur_gamepad[i], 16))
+            pend_gp &= ~(1u << i);
+    if (pend_mouse) {
+        int ex = clamp_i8(pend_mx), ey = clamp_i8(pend_my), ew = clamp_i8(pend_mw);
+        uint8_t m[4] = { cur_mouse[0], (uint8_t)ex, (uint8_t)ey, (uint8_t)ew };
+        if (hid_send(3, m, 4)) {
+            pend_mx -= ex; pend_my -= ey; pend_mw -= ew;
+            pend_mouse = (pend_mx || pend_my || pend_mw);
+        }
+    }
+    if (pend_kbd && hid_send(1, cur_kbd, 17)) pend_kbd = 0;
+    if (pend_cons && hid_send(2, cur_consumer, 2)) pend_cons = 0;
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean stats_tick(gpointer data) {
+    (void)data;
+    fprintf(stderr, "pkbt: stats sent=%llu dropped=%llu pend=%02x/%02x rxbuf=%zu\n",
+            (unsigned long long)stat_sent, (unsigned long long)stat_dropped,
+            pend_kbd | (pend_cons << 1) | (pend_mouse << 2), pend_gp, rxlen);
+    return G_SOURCE_CONTINUE;
 }
 
 /* ---------- adapter ---------- */
@@ -624,44 +681,57 @@ static void solicit_down(void) {
 }
 
 /* ---------- socket daemon ---------- */
-static void daemon_io(void) {
-    uint8_t buf[128];
-    ssize_t n = recv(daemon_fd, buf, sizeof(buf), MSG_DONTWAIT);
-    if (n == 0) {
-        close(daemon_fd);
-        daemon_fd = -1;
-        return;
+static void daemon_msg(uint8_t type, const uint8_t *pl, uint8_t len) {
+    switch (type) {
+        case 1: if (len == 17) { memcpy(cur_kbd, pl, 17); pend_kbd = 1; } break;
+        case 2: if (len == 2) { memcpy(cur_consumer, pl, 2); pend_cons = 1; } break;
+        case 3:
+            if (len == 4) {
+                cur_mouse[0] = pl[0];
+                pend_mx += (int8_t)pl[1];
+                pend_my += (int8_t)pl[2];
+                pend_mw += (int8_t)pl[3];
+                pend_mouse = 1;
+            }
+            break;
+        case 4:
+            if (len == 17 && pl[0] < 8) {
+                memcpy(cur_gamepad[pl[0]], pl + 1, 16);
+                pend_gp |= 1u << pl[0];
+            }
+            break;
+        case 10: pairing_start(); break;
+        case 11: pairing_stop(); break;
+        case 12: to_daemon(MSG_HOSTSTATE, host_connected ? 1 : 0); break;
+        case MSG_UP: if (len) solicit_up(pl, len); break;
+        case MSG_DOWN: solicit_down(); break;
     }
-    if (n < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            close(daemon_fd);
-            daemon_fd = -1;
+}
+
+static void daemon_io(void) {
+    for (;;) {
+        ssize_t n = recv(daemon_fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen,
+                         MSG_DONTWAIT);
+        if (n == 0) { close(daemon_fd); daemon_fd = -1; return; }
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                close(daemon_fd);
+                daemon_fd = -1;
+            }
+            break;
         }
-        return;
+        rxlen += (size_t)n;
+        if (rxlen == sizeof(rxbuf)) break;
     }
     size_t off = 0;
-    while (off + 2 <= (size_t)n) {
-        uint8_t type = buf[off], len = buf[off + 1];
-        if (off + 2 + len > (size_t)n) break;
-        const uint8_t *pl = buf + off + 2;
-        switch (type) {
-            case 1: if (len == 17) { memcpy(cur_kbd, pl, 17); hid_send(1, pl, 17); } break;
-            case 2: if (len == 2) { memcpy(cur_consumer, pl, 2); hid_send(2, pl, 2); } break;
-            case 3: if (len == 4) { memcpy(cur_mouse, pl, 4); hid_send(3, pl, 4); } break;
-            case 4:
-                if (len == 17 && pl[0] < 8) {
-                    memcpy(cur_gamepad[pl[0]], pl + 1, 16);
-                    hid_send(4 + pl[0], pl + 1, 16);
-                }
-                break;
-            case 10: pairing_start(); break;
-            case 11: pairing_stop(); break;
-            case 12: to_daemon(MSG_HOSTSTATE, host_connected ? 1 : 0); break;
-            case MSG_UP: if (len) solicit_up(pl, len); break;
-            case MSG_DOWN: solicit_down(); break;
-        }
+    while (off + 2 <= rxlen) {
+        uint8_t len = rxbuf[off + 1];
+        if (off + 2 + len > rxlen) break;
+        daemon_msg(rxbuf[off], rxbuf + off + 2, len);
         off += 2 + len;
     }
+    memmove(rxbuf, rxbuf + off, rxlen - off);
+    rxlen -= off;
 }
 
 static gboolean io_watch(GIOChannel *ch, GIOCondition cond, gpointer data) {
@@ -819,8 +889,11 @@ static char *build_sdp_xml(void) {
         "<attribute id=\"0x020c\"><uint16 value=\"0x0c80\"/></attribute>"
         "<attribute id=\"0x020d\"><boolean value=\"false\"/></attribute>"
         "<attribute id=\"0x020e\"><boolean value=\"false\"/></attribute>"
-        "<attribute id=\"0x020f\"><uint16 value=\"0x0640\"/></attribute>"
-        "<attribute id=\"0x0210\"><uint16 value=\"0x0320\"/></attribute>"
+        /* SSR hints: max latency 48 slots (~30ms) — the host may not let
+         * the link idle longer than that, keeping hid reports flowing at
+         * gamepad pace instead of the 1s default that stacks up lag */
+        "<attribute id=\"0x020f\"><uint16 value=\"0x0030\"/></attribute>"
+        "<attribute id=\"0x0210\"><uint16 value=\"0x0030\"/></attribute>"
         "</record>", hex);
 }
 
@@ -1010,6 +1083,9 @@ int main(void) {
     GIOChannel *lch = g_io_channel_unix_new(listen_fd);
     g_io_add_watch(lch, G_IO_IN, listen_accept, NULL);
     g_io_channel_unref(lch);
+
+    g_timeout_add(4, flush_tick, NULL);
+    g_timeout_add_seconds(30, stats_tick, NULL);
 
     loop = g_main_loop_new(NULL, FALSE);
     fprintf(stderr, "pkbt: in service\n");
