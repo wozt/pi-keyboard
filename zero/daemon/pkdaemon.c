@@ -855,7 +855,12 @@ static int backend_usb_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_
      * aggregator id carried as the first byte. */
     if (udp_type == PKR_TYPE_GAMEPAD) {
         if (len != PKGP_REPORT_LEN + 1) return -1;
-        send_frame(PK_MSG_HID_GAMEPAD, payload, (uint16_t)len);
+        uint8_t hid[PKGP_REPORT_LEN + 1];
+        struct pkgp_report report;
+        hid[0] = payload[0];
+        pkgp_decode(&report, payload + 1);
+        pkgp_hid_encode(hid + 1, &report);
+        send_frame(PK_MSG_HID_GAMEPAD, hid, sizeof(hid));
         return 0;
     }
     send_frame(uart_msg, payload, (uint16_t)len);
@@ -883,7 +888,16 @@ static int backend_bt_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_t
         btype = 4;
     }
     else return 0;
-    bt_send_report(btype, payload, len);
+    if (udp_type == PKR_TYPE_GAMEPAD) {
+        uint8_t hid[PKGP_REPORT_LEN + 1];
+        struct pkgp_report report;
+        hid[0] = payload[0];
+        pkgp_decode(&report, payload + 1);
+        pkgp_hid_encode(hid + 1, &report);
+        bt_send_report(btype, hid, sizeof(hid));
+    } else {
+        bt_send_report(btype, payload, len);
+    }
     return 0;
 }
 
@@ -902,7 +916,11 @@ static int backend_usbip_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t ud
     else if (udp_type == PKR_TYPE_MOUSE)     kind = 2;
     else if (udp_type == PKR_TYPE_GAMEPAD) {
         if (len != PKGP_REPORT_LEN + 1) return -1;
-        return uv_emit(3, payload + 1, len - 1);
+        uint8_t hid[PKGP_REPORT_LEN];
+        struct pkgp_report report;
+        pkgp_decode(&report, payload + 1);
+        pkgp_hid_encode(hid, &report);
+        return uv_emit(3, hid, sizeof(hid));
     }
     else return 0;
     return uv_emit(kind, payload, len);

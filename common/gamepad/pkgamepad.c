@@ -1,5 +1,7 @@
 #include "pkgamepad.h"
 
+#include <stdbool.h>
+
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 
@@ -42,4 +44,41 @@ void pkgp_decode(struct pkgp_report *r, const uint8_t in[PKGP_REPORT_LEN]) {
     r->lx = (int16_t)get16(in + 4); r->ly = (int16_t)get16(in + 6);
     r->rx = (int16_t)get16(in + 8); r->ry = (int16_t)get16(in + 10);
     r->lt = get16(in + 12); r->rt = get16(in + 14);
+}
+
+void pkgp_hid_encode(uint8_t out[PKGP_REPORT_LEN], const struct pkgp_report *r) {
+    /* HID gamepad button usages map to Linux as:
+     * 1 South, 2 East, 3 C, 4 North, 5 West, 6 Z, 7 TL, 8 TR…
+     * The semantic report deliberately has no C/Z buttons, so leave the
+     * two reserved slots clear rather than shifting every later button. */
+    static const uint8_t hid_bit[] = {
+        [PKGP_SOUTH] = 0, [PKGP_EAST] = 1,
+        [PKGP_NORTH] = 3, [PKGP_WEST] = 4,
+        [PKGP_TL] = 6, [PKGP_TR] = 7,
+        [PKGP_TL2] = 8, [PKGP_TR2] = 9,
+        [PKGP_SELECT] = 10, [PKGP_START] = 11, [PKGP_MODE] = 12,
+        [PKGP_THUMBL] = 13, [PKGP_THUMBR] = 14,
+    };
+    uint32_t buttons = 0;
+    for (unsigned b = PKGP_SOUTH; b <= PKGP_THUMBR; b++)
+        if (r->buttons & (1u << b)) buttons |= 1u << hid_bit[b];
+
+    /* HID Hat: 0=up, 1=up/right, … 7=up/left, 8=null. */
+    bool up = r->buttons & (1u << PKGP_DPAD_UP);
+    bool down = r->buttons & (1u << PKGP_DPAD_DOWN);
+    bool left = r->buttons & (1u << PKGP_DPAD_LEFT);
+    bool right = r->buttons & (1u << PKGP_DPAD_RIGHT);
+    uint8_t hat = 8;
+    if (up && !down) hat = right && !left ? 1 : left && !right ? 7 : 0;
+    else if (down && !up) hat = right && !left ? 3 : left && !right ? 5 : 4;
+    else if (right && !left) hat = 2;
+    else if (left && !right) hat = 6;
+
+    out[0] = (uint8_t)buttons;
+    out[1] = (uint8_t)(buttons >> 8);
+    out[2] = hat;                 /* high nibble is descriptor padding */
+    out[3] = 0;
+    put16(out + 4, (uint16_t)r->lx); put16(out + 6, (uint16_t)r->ly);
+    put16(out + 8, (uint16_t)r->rx); put16(out + 10, (uint16_t)r->ry);
+    put16(out + 12, r->lt); put16(out + 14, r->rt);
 }

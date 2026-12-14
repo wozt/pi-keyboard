@@ -28,4 +28,10 @@ uint16_t pkgp_normalize_trigger(int value, int minimum, int maximum, int flat);
 void pkgp_encode(uint8_t out[PKGP_REPORT_LEN], const struct pkgp_report *r);
 void pkgp_decode(struct pkgp_report *r, const uint8_t in[PKGP_REPORT_LEN]);
 
+/* Encode the semantic report for the HID Gamepad descriptors used by Pico,
+ * USB/IP virtual and Bluetooth.  Linux's HID button numbering reserves C
+ * and Z between the Xbox face buttons and shoulders; the d-pad is a Hat,
+ * not four unrelated buttons. */
+void pkgp_hid_encode(uint8_t out[PKGP_REPORT_LEN], const struct pkgp_report *r);
+
 #endif

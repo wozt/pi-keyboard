@@ -74,17 +74,26 @@ static uint8_t const desc_hid_report_mouse[] = {
     TUD_HID_REPORT_DESC_MOUSE()
 };
 
-/* 32 buttons, four signed sticks and two unsigned triggers.  The wire
- * representation is shared with pkgp_report: 4 + 4*2 + 2*2 = 16 bytes. */
+/* HID Gamepad: 15 button usages (with C/Z reservations), a Hat switch,
+ * four signed sticks and two unsigned triggers.  The report is 16 bytes. */
 static uint8_t const desc_hid_report_gamepad[] = {
     HID_USAGE_PAGE(HID_USAGE_PAGE_DESKTOP),
     HID_USAGE(HID_USAGE_DESKTOP_GAMEPAD),
     HID_COLLECTION(HID_COLLECTION_APPLICATION),
         HID_USAGE_PAGE(HID_USAGE_PAGE_BUTTON),
-        HID_USAGE_MIN(1), HID_USAGE_MAX(32),
+        HID_USAGE_MIN(1), HID_USAGE_MAX(15),
         HID_LOGICAL_MIN(0), HID_LOGICAL_MAX(1),
-        HID_REPORT_COUNT(32), HID_REPORT_SIZE(1),
+        HID_REPORT_COUNT(15), HID_REPORT_SIZE(1),
         HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+        HID_REPORT_COUNT(1), HID_REPORT_SIZE(1), HID_INPUT(HID_CONSTANT),
+        HID_USAGE_PAGE(HID_USAGE_PAGE_DESKTOP),
+        HID_USAGE(HID_USAGE_DESKTOP_HAT_SWITCH),
+        HID_LOGICAL_MIN(0), HID_LOGICAL_MAX(7),
+        HID_PHYSICAL_MIN(0), HID_PHYSICAL_MAX_N(315, 2), HID_UNIT(0x14),
+        HID_REPORT_COUNT(1), HID_REPORT_SIZE(4),
+        HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE | HID_NULL_STATE),
+        HID_REPORT_COUNT(1), HID_REPORT_SIZE(4), HID_INPUT(HID_CONSTANT),
+        HID_REPORT_COUNT(1), HID_REPORT_SIZE(8), HID_INPUT(HID_CONSTANT),
         HID_USAGE_PAGE(HID_USAGE_PAGE_DESKTOP),
         HID_USAGE(HID_USAGE_DESKTOP_X), HID_USAGE(HID_USAGE_DESKTOP_Y),
         HID_USAGE(HID_USAGE_DESKTOP_RX), HID_USAGE(HID_USAGE_DESKTOP_RY),
