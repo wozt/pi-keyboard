@@ -49,11 +49,15 @@ void pkgp_decode(struct pkgp_report *r, const uint8_t in[PKGP_REPORT_LEN]) {
 void pkgp_hid_encode(uint8_t out[PKGP_REPORT_LEN], const struct pkgp_report *r) {
     /* HID gamepad button usages map to Linux as:
      * 1 South, 2 East, 3 C, 4 North, 5 West, 6 Z, 7 TL, 8 TR…
-     * The semantic report deliberately has no C/Z buttons, so leave the
-     * two reserved slots clear rather than shifting every later button. */
+     * PKGP_* keeps the evdev naming (NORTH = code 0x133, emitted for the
+     * Xbox X button), but browsers map generic pads POSITIONALLY:
+     * NORTH is the top face slot (shown "Y"), WEST the left slot ("X").
+     * Xbox X must therefore land on usage 5 and Y on usage 4 so the
+     * rendered labels match the physical buttons (mozilla #2000789).
+     * The C/Z reserved slots stay clear rather than shifting buttons. */
     static const uint8_t hid_bit[] = {
         [PKGP_SOUTH] = 0, [PKGP_EAST] = 1,
-        [PKGP_NORTH] = 3, [PKGP_WEST] = 4,
+        [PKGP_NORTH] = 4, [PKGP_WEST] = 3,
         [PKGP_TL] = 6, [PKGP_TR] = 7,
         [PKGP_TL2] = 8, [PKGP_TR2] = 9,
         [PKGP_SELECT] = 10, [PKGP_START] = 11, [PKGP_MODE] = 12,

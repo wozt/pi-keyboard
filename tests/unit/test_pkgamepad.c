@@ -19,12 +19,13 @@ int main(void) {
     in.buttons = (1u << PKGP_SOUTH) | (1u << PKGP_NORTH) |
                  (1u << PKGP_TL) | (1u << PKGP_DPAD_UP);
     pkgp_hid_encode(wire, &in);
-    CK(wire[0] == 0x49 && wire[1] == 0 && wire[2] == 0 && wire[3] == 0);
+    /* positional output: SOUTH→bit0, NORTH(=X phys)→bit4, TL→bit6, hat up→0 */
+    CK(wire[0] == 0x51 && wire[1] == 0 && wire[2] == 0 && wire[3] == 0);
     in.buttons = 0; pkgp_hid_encode(wire, &in);
     CK(wire[2] == 8); /* neutral Hat uses HID null state */
     /* Full button/hat regression */
     {
-        const unsigned hid_bits[13] = {0,1,3,4,6,7,8,9,10,11,12,13,14};
+        const unsigned hid_bits[13] = {0,1,4,3,6,7,8,9,10,11,12,13,14};
         struct pkgp_report gp = {0};
         for (unsigned i = 0; i < 13; ++i) {
             gp.buttons = 1u << i;
@@ -55,6 +56,40 @@ int main(void) {
         CK(wire[12] == 42 && wire[13] == 0);
         CK(wire[14] == 0xff && wire[15] == 0xff);
     }
+    /* Regression: face-button positions are positional on the wire —
+     * PKGP_NORTH (xpad X) must land on usage 5 / WEST slot and
+     * PKGP_WEST (xpad Y) on usage 4 / NORTH slot. */
+    in.buttons = 1u << PKGP_WEST; /* physical Y (top face button) */
+    pkgp_hid_encode(wire, &in);
+    CK((wire[0] & (1u << 3)) != 0);
+    CK((wire[0] & (1u << 4)) == 0);
+    in.buttons = 1u << PKGP_NORTH; /* physical X (left face button) */
+    pkgp_hid_encode(wire, &in);
+    CK((wire[0] & (1u << 4)) != 0);
+    CK((wire[0] & (1u << 3)) == 0);
+    /* Hat value must be 8 at rest and 0..7 for the eight directions. */
+    in.buttons = 0;
+    pkgp_hid_encode(wire, &in);
+    CK(wire[2] == 8);
+    in.buttons = 1u << PKGP_DPAD_LEFT;
+    pkgp_hid_encode(wire, &in);
+    CK(wire[2] == 6);
+    in.buttons = 1u << PKGP_DPAD_RIGHT;
+    pkgp_hid_encode(wire, &in);
+    CK(wire[2] == 2);
+    in.buttons = 1u << PKGP_DPAD_UP;
+    pkgp_hid_encode(wire, &in);
+    CK(wire[2] == 0);
+    in.buttons = 1u << PKGP_DPAD_DOWN;
+    pkgp_hid_encode(wire, &in);
+    CK(wire[2] == 4);
+    /* Combo: A + RT + down-right cohabitent — boutons, gâchette et hat. */
+    in.buttons = (1u << PKGP_SOUTH) | (1u << PKGP_DPAD_DOWN) |
+                 (1u << PKGP_DPAD_RIGHT);
+    in.rt = 40000;
+    pkgp_hid_encode(wire, &in);
+    CK((wire[0] & 0x01) != 0 && wire[2] == 3 &&
+       wire[14] == (40000 & 0xff) && wire[15] == (40000 >> 8));
     printf("%d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

@@ -83,7 +83,7 @@ static int create_gamepad_uinput(int id) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) fd = open("/dev/input/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) return -1;
-    static const uint16_t buttons[] = { BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST,
+    static const uint16_t buttons[] = { BTN_SOUTH, BTN_EAST, BTN_WEST, BTN_NORTH,
         BTN_TL, BTN_TR, BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_MODE,
         BTN_THUMBL, BTN_THUMBR, BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT };
     static const uint16_t axes[] = { ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ };
@@ -115,7 +115,7 @@ static void apply_gamepad(int id, const uint8_t *wire) {
     if (g->fd < 0 && !next.buttons && !next.lx && !next.ly && !next.rx &&
         !next.ry && !next.lt && !next.rt) return;
     if (g->fd < 0 && (g->fd = create_gamepad_uinput(id)) < 0) { perror("create gamepad uinput"); return; }
-    static const uint16_t buttons[] = { BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST,
+    static const uint16_t buttons[] = { BTN_SOUTH, BTN_EAST, BTN_WEST, BTN_NORTH,
         BTN_TL, BTN_TR, BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_MODE,
         BTN_THUMBL, BTN_THUMBR, BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT };
     for (int b = 0; b < (int)(sizeof(buttons) / sizeof(buttons[0])); b++) {
