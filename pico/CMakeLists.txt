@@ -75,7 +75,6 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         firmware/main.c
         firmware/usb_descriptors.c
         firmware/pk_bt.c
-        ${PICO_SDK_PATH}/lib/btstack/src/classic/btstack_link_key_db_memory.c
         ${COMMON_SRC}
         ${SHARED_SRC}
     )
@@ -96,8 +95,8 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     endif()
     target_compile_options(${target} PRIVATE -Os)
     # arch_poll: le cyw43 pilote la led (core1) et la radio bt-pico
-    # (btstack classic, pollué depuis la boucle principale core0)
-    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_poll pico_btstack_classic pico_btstack_cyw43 pico_multicore pico_flash)
+    # (btstack ble hogp, pollué depuis la boucle core1)
+    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_poll pico_btstack_ble pico_btstack_cyw43 pico_multicore pico_flash)
     pico_add_extra_outputs(${target})
 endfunction()
 
