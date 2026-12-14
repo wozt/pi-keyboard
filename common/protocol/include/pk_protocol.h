@@ -55,6 +55,7 @@ extern "C" {
 #define PK_MSG_BT_PAIR 0x1cu       /* zero -> pico: [seconds] discoverable+pairable window */
 #define PK_MSG_BT_LKEY 0x1du       /* zero -> pico: [bd_addr 6][link key 16][type 1] — push a stored key */
 #define PK_MSG_BT_LKEY_RPT 0x1eu   /* pico -> zero: same layout — a newly learned link key to persist */
+#define PK_MSG_BT_RECOVER 0x1fu    /* zero -> pico: [0=HCI Reset, 1=CYW43 power-cycle + BT reinit] */
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u

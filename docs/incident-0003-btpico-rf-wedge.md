@@ -69,6 +69,34 @@ it back every 3 s while armed — remove once the radio is healthy.
 - Try `hci_reset` mid-session to see if the baseband recovers.
 - If the chip is dead, replace the Pico W or fall back to bt-zero.
 
+## Controlled recovery trial — 2026-12-14
+
+The diagnostic/recovery firmware was deployed to the Zero and exercised
+without changing the Pico bootloader or its USB HID configuration:
+
+- A mid-session `HCI_Reset` was accepted by the CYW43 SPI transport
+  (`HCI_EVENT_TRANSPORT_PACKET_SENT`) but never produced its Command
+  Complete event. The diagnostic remained `reset=0x01` (pending).
+- `BTRECOVER full` then ran `cyw43_arch_deinit()` followed by
+  `cyw43_arch_init()` on core1. This is a real `WL_REG_ON` cycle (20 ms
+  low / 250 ms high in the SDK), re-downloads the controller firmware,
+  and completed as `recover=0x02`.
+- After that complete cycle the controller again reached
+  `HCI_STATE_WORKING`, but forced `Write_Scan_Enable(3)` still read back
+  zero. No HCI hardware-error or vendor event was reported.
+- On debian-pc, inquiry still found no Pico and a privileged direct page
+  to `2C:CF:67:DD:39:E4` failed with `Input/output error`; the same host
+  continued to discover other nearby devices.
+- A subsequent manual Pico reboot reproduced the same sequence from a
+  cold controller: the radio reached `HCI_STATE_WORKING`, `HCI_Reset`
+  again remained pending, and a following full recovery completed but
+  left `scan_enable=0` and no discoverable Pico.
+
+This rules out a recoverable BTstack state or an omitted CYW43 reset as
+the cause. The evidence now points to a failed/wedged CYW43439 baseband
+or RF hardware. Keep the diagnostic firmware for future evidence, then
+replace the Pico W or move this PC to the bt-zero transport.
+
 ## Architecture landed in this commit (unaffected by the wedge)
 
 - Daemon persists link keys to `/var/lib/pi-keyboard/btkeys`

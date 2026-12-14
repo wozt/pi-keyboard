@@ -2234,7 +2234,7 @@ static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
 static uint8_t pico_bt_ring;
-static uint8_t pico_bt_conn[6];
+static uint8_t pico_bt_conn[10];
 static int16_t pico_cyw_rc = -1;
 static uint8_t pico_boot_validated;
 static uint64_t pico_status_ms;   /* last GET_STATUS received */
@@ -2269,6 +2269,7 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         if (frame->payload_len >= 31) pico_bt_diag = frame->payload[30];
         if (frame->payload_len >= 32) pico_bt_ring = frame->payload[31];
         if (frame->payload_len >= 38) memcpy(pico_bt_conn, frame->payload + 32, 6);
+        if (frame->payload_len >= 42) memcpy(pico_bt_conn + 6, frame->payload + 38, 4);
         pico_status_ms = route_now_ms();
     } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
@@ -2915,10 +2916,11 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "pico_status_age_ms=%llu\n",
                   (unsigned long long)(pico_status_ms ? route_now_ms() - pico_status_ms : 999999));
     n += snprintf(out + n, cap - n,
-                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u btp_host=%d btp_solicit=%d\n",
+                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u hwerr=0x%02x vendor=0x%02x reset=0x%02x recover=0x%02x btp_host=%d btp_solicit=%d\n",
                   pico_bt_diag, pico_bt_ring, pico_bt_conn[0], pico_bt_conn[1],
                   pico_bt_conn[2], pico_bt_conn[3], pico_bt_conn[4],
-                  pico_bt_conn[5],
+                  pico_bt_conn[5], pico_bt_conn[6], pico_bt_conn[7],
+                  pico_bt_conn[8], pico_bt_conn[9],
                   btp_host_connected ? 1 : 0, btp_solicited ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);
@@ -4411,6 +4413,19 @@ static void control_handle_command(int fd, char *line) {
     } else if (!strncmp(line, "BTPAIR", 6)) {
         bt_pairing_start();
         control_reply(fd, bt_fd >= 0 ? "OK\n" : "ERR pkbt offline\n");
+    } else if (!strncmp(line, "BTRECOVER", 9)) {
+        /* BTRECOVER [hci|full] — diagnostic recovery for the Pico W
+         * controller.  hci sends only HCI_Reset; full performs the SDK's
+         * CYW43 deinit/init sequence, including WL_REG_ON power cycling.
+         * The latter briefly interrupts the pico-side Bluetooth link but
+         * leaves USB HID and the UART daemon running. */
+        if (!wired_healthy) {
+            control_reply(fd, "ERR pico uart offline\n");
+            return;
+        }
+        uint8_t kind = !strcmp(line + 9, " full") ? 1u : 0u;
+        send_frame(PK_MSG_BT_RECOVER, &kind, 1);
+        control_reply(fd, kind ? "OK full recovery queued\n" : "OK HCI reset queued\n");
     } else if (!strncmp(line, "PCUSB ", 6)) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }

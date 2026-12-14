@@ -327,7 +327,7 @@ setInterval(() => {
 setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none' &&
       typeof pbRefresh === 'function' &&
-      !PB.dragCable && !PB.rubber) pbRefresh();
+      !PB.dragCable && !PB.dragNode && !PB.rubber) pbRefresh();
 }, 4000);
 setInterval(() => {
   if (document.getElementById('screen-app').style.display !== 'none') refreshLogs();

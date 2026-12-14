@@ -5,6 +5,8 @@ const PB = {
   data: null, pos: {}, zoom: 1, pan: [0, 0],
   pending: null,            /* 2-gesture creation: {agg, transport} */
   dragCable: null,          /* new cable being dragged */
+  dragNode: null,           /* node being moved; rendering is deferred */
+  renderQueued: false,      /* refresh landed while a node was dragged */
   selNode: null,            /* inspected node */
   selCables: new Set(),     /* selected cable ids */
   menu: null,               /* open context menu element */
@@ -71,6 +73,10 @@ function pbCableStatus(link){
 }
 
 function pbRender(){
+  /* A periodic graph refresh must not replace the node held by the
+   * pointer.  Its old move handler would otherwise continue updating the
+   * model and the cables while the newly rendered box stayed behind. */
+  if(PB.dragNode){PB.renderQueued=true;return;}
   const d=PB.data,layer=document.getElementById('pb-node-layer'),svg=document.getElementById('pb-svg');
   if(!d||!layer)return;
   layer.innerHTML='';svg.innerHTML='';PB.cables=[];PB.tempCables=[];
@@ -394,9 +400,14 @@ function pbRender(){
 function pbNodeDown(ev,e){
   if(ev.button!==0)return;
   ev.preventDefault();
+  if(PB.dragNode)return;
   const id=e.dataset.nid,s=pbToGraph(ev),o=PB.pos[id].slice();
+  const pointerId=ev.pointerId;
+  PB.dragNode={id,pointerId};
+  try{e.setPointerCapture(pointerId)}catch(_){}
   let moved=false;
   const move=x=>{
+    if(x.pointerId!==pointerId)return;
     const g=pbToGraph(x);
     if(!moved&&Math.abs(g[0]-s[0])+Math.abs(g[1]-s[1])<4/PB.zoom)return;
     moved=true;
@@ -404,14 +415,20 @@ function pbNodeDown(ev,e){
     e.style.left=PB.pos[id][0]+'px';e.style.top=PB.pos[id][1]+'px';
     pbScheduleCables();           /* cables synced on every frame */
   };
-  const up=x=>{
-    removeEventListener('pointermove',move);removeEventListener('pointerup',up);
+  const finish=x=>{
+    if(x&&x.type!=='blur'&&x.pointerId!==pointerId)return;
+    removeEventListener('pointermove',move);removeEventListener('pointerup',finish);
+    removeEventListener('pointercancel',finish);removeEventListener('blur',finish);
+    try{if(e.hasPointerCapture(pointerId))e.releasePointerCapture(pointerId)}catch(_){}
+    PB.dragNode=null;
     if(!moved){                   /* click without movement → select */
-      PB.selNode=id;if(!x.ctrlKey)PB.selCables.clear();
+      PB.selNode=id;if(!x?.ctrlKey)PB.selCables.clear();
       pbShowInspector();
     }else{pbSave();pbUpdateCables();}
+    if(PB.renderQueued){PB.renderQueued=false;pbRender();}
   };
-  addEventListener('pointermove',move);addEventListener('pointerup',up);
+  addEventListener('pointermove',move);addEventListener('pointerup',finish);
+  addEventListener('pointercancel',finish);addEventListener('blur',finish);
 }
 
 /* ---------- cable selection ---------- */
@@ -1002,7 +1019,7 @@ function pbInit(){
    * swap itself is near-instant, so the orange is a fixed flash) */
   let lastSel=null,lastTr='',pendTimer=0;
   setInterval(async()=>{
-    if(document.hidden||!PB.data||PB.data.error||PB.dragCable||PB.rubber)return;
+    if(document.hidden||!PB.data||PB.data.error||PB.dragCable||PB.dragNode||PB.rubber)return;
     try{
       const r=await api('/api/pc-cmd',{json:{cmd:'PCSTATE'}});
       const st=JSON.parse((r?.reply||'{}').trim());

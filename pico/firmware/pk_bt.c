@@ -77,6 +77,13 @@ static volatile uint8_t diag_hci_event;      /* last non-hid hci event */
 static volatile uint8_t diag_lkey_cmds;      /* BT_LKEY cmds seen on core1 */
 static volatile uint8_t diag_lkey_set;       /* keys actually put into lk_db */
 static volatile uint8_t diag_scan_enable;    /* chip-readback of scan_enable */
+static volatile uint8_t diag_hardware_error; /* last HCI hardware-error code */
+static volatile uint8_t diag_vendor_event;   /* last vendor-specific HCI event */
+static volatile uint8_t diag_reset;          /* 0 idle, 1 pending, 2+status complete */
+static volatile uint8_t diag_recover;        /* 0 idle, 1 running, 2 ok, 0x80|rc fail */
+static volatile bool recover_requested;
+static uint8_t cached_lkey[23];
+static bool cached_lkey_valid;
 static uint32_t next_scan_probe_ms;
 static uint8_t sdp_buffer[1600];
 static uint8_t device_id_buffer[200];
@@ -114,10 +121,17 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
     (void)channel; (void)packet_size;
     if (packet_type != HCI_EVENT_PACKET) return;
     diag_hci_event = hci_event_packet_get_type(packet);
+    if (diag_hci_event == HCI_EVENT_HARDWARE_ERROR && packet_size >= 3)
+        diag_hardware_error = hci_event_hardware_error_get_hardware_code(packet);
+    if (diag_hci_event == HCI_EVENT_VENDOR_SPECIFIC && packet_size >= 3)
+        diag_vendor_event = packet[2];
     if (diag_hci_event == HCI_EVENT_COMMAND_COMPLETE &&
         packet_size >= 7 &&
         little_endian_read_16(packet, 3) == 0x0c19)   /* Read_Scan_Enable */
         diag_scan_enable = packet[6];
+    if (diag_hci_event == HCI_EVENT_COMMAND_COMPLETE &&
+        packet_size >= 6 && little_endian_read_16(packet, 3) == 0x0c03)
+        diag_reset = (uint8_t)(2u + packet[5]);
     switch (diag_hci_event) {
         case BTSTACK_EVENT_STATE:
             hci_working = btstack_event_state_get_state(packet) == HCI_STATE_WORKING;
@@ -308,6 +322,55 @@ static void pk_bt_apply_up(const struct bt_cmd *c) {
     watchdog_hw->scratch[3] = 0xb0;   /* armed — init + arm survived */
 }
 
+/* A complete CYW43 recovery has to occur on core1, which owns both the
+ * async context and the SPI bus.  cyw43_arch_deinit() drives WL_REG_ON low;
+ * the following init pulses it high again and downloads the controller image.
+ * Keep the current arm target and link key locally so the daemon does not need
+ * to wait for its periodic BT_UP/LKEY reassertion after a recovery. */
+static void pk_bt_recover_cyw43(void) {
+    if (!bt_inited) return;
+    diag_recover = 1;
+    watchdog_hw->scratch[3] = 0xc0;
+    bt_inited = false;
+    bt_armed = false;
+    hci_working = false;
+    host_connected = false;
+    host_secured = false;
+    hid_cid = 0;
+    pend.valid = false;
+    state_sent = false;
+    cyw43_arch_deinit();
+    watchdog_hw->scratch[3] = 0xc1;
+    int rc = cyw43_arch_init();
+    if (rc != 0) {
+        diag_recover = (uint8_t)(0x80u | ((unsigned)-rc & 0x7fu));
+        return;
+    }
+    pk_bt_stack_init();
+    if (!bt_inited) {
+        diag_recover = 0x80u;
+        return;
+    }
+    if (cached_lkey_valid && lk_db) {
+        bd_addr_t a;
+        link_key_t k;
+        memcpy(a, cached_lkey, 6);
+        memcpy(k, cached_lkey + 6, 16);
+        lk_db->put_link_key(a, k, (link_key_type_t)cached_lkey[22]);
+        bond_known = true;
+        diag_lkey_set++;
+    }
+    if (want_armed) {
+        snprintf(bt_name, sizeof(bt_name), "%s-pico", (const char *)want_name);
+        gap_set_local_name(bt_name);
+        bt_armed = true;
+        gap_connectable_control(1);
+    }
+    next_dial_ms = 0;
+    diag_recover = 2;
+    watchdog_hw->scratch[3] = 0xc2;
+}
+
 /* core1's per-iteration step: drain uart commands then poll the chip */
 void pk_bt_core1_step(void) {
     while (cmd_tail != cmd_head) {
@@ -351,8 +414,21 @@ void pk_bt_core1_step(void) {
                     lk_db->put_link_key(a, k, (link_key_type_t)c.data[22]);
                     bond_known = true;
                     diag_lkey_set++;
+                    memcpy(cached_lkey, (const void *)c.data, 23);
+                    cached_lkey_valid = true;
                     gap_discoverable_control(0);
                     disc_until_ms = 0;
+                }
+                break;
+            case PK_MSG_BT_RECOVER:
+                if (c.len && c.data[0] == 1) {
+                    recover_requested = true;
+                } else if (bt_inited && hci_working) {
+                    /* Mid-session HCI Reset is deliberately a separate,
+                     * observable probe; a full recovery below is the path
+                     * that re-applies the BTstack configuration afterwards. */
+                    diag_reset = 1;
+                    hci_send_cmd(&hci_reset);
                 }
                 break;
             case PK_MSG_BT_HID:
@@ -372,6 +448,10 @@ void pk_bt_core1_step(void) {
         }
         __dmb();
         cmd_tail = (cmd_tail + 1) % BT_CMD_RING;
+    }
+    if (recover_requested) {
+        recover_requested = false;
+        pk_bt_recover_cyw43();
     }
     if (bt_inited) cyw43_arch_poll();
     /* probe the controller's real scan_enable every ~3s — tells us the
@@ -450,6 +530,10 @@ void pk_bt_lkey(const uint8_t *addr_key_type, size_t len) {
         pk_bt_post(PK_MSG_BT_LKEY, addr_key_type, 23);
 }
 
+void pk_bt_recover(uint8_t mode) {
+    pk_bt_post(PK_MSG_BT_RECOVER, &mode, 1);
+}
+
 void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len) {
     if (!host_connected || !data || len > 31) return;
     uint8_t msg[32];
@@ -496,8 +580,8 @@ uint8_t pk_bt_ring_diag(void) {
                ? (uint8_t)watchdog_hw->scratch[3]
                                         : (uint8_t)((cmd_head & 0x0f) | ((cmd_tail & 0x0f) << 4));
 }
-/* connection diag for GET_STATUS[32..37] */
-void pk_bt_conn_diag(uint8_t out[6]) {
+/* connection/recovery diag for GET_STATUS[32..41] */
+void pk_bt_conn_diag(uint8_t out[10]) {
     out[0] = diag_hci_event;
     out[1] = diag_hid_subevent;
     out[2] = diag_hid_status;
@@ -513,4 +597,8 @@ void pk_bt_conn_diag(uint8_t out[6]) {
         link_key_t k; link_key_type_t t;
         if (lk_db->get_link_key(want_host, k, &t)) out[5] |= 1;
     }
+    out[6] = diag_hardware_error;
+    out[7] = diag_vendor_event;
+    out[8] = diag_reset;
+    out[9] = diag_recover;
 }

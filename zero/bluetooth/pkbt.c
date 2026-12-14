@@ -509,25 +509,16 @@ static void pairing_stop(void) {
  * the selected pc and the protocol choice allows it — the adapter
  * is powered off otherwise ("pas son tour" = real off). */
 
-/* deterministic locally-administered bdaddr from the link source id —
- * each aggregator presents as a distinct device to the host.
- * best effort: some adapters refuse a runtime bdaddr change. */
+/* Keep the controller identity stable across aggregators.
+ *
+ * Bluetooth bonds are keyed by peer address.  Reprogramming hci0 here made
+ * the selected aggregator appear at 02:70:6B:*, whereas the host's valid
+ * bond was for the controller's hardware address.  The alias still names
+ * the selected aggregator; the radio address must stay paired. */
 static void bdaddr_apply(const char *seed) {
     if (!strcmp(seed, applied_seed)) return;
-    uint32_t h = 2166136261u;
-    for (const char *p = seed; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
-    char mac[18], cmd[160];
-    snprintf(mac, sizeof(mac), "02:70:6B:%02X:%02X:%02X",
-             (h >> 16) & 0xff, (h >> 8) & 0xff, h & 0xff);
-    adapter_set("Powered", FALSE);
-    usleep(200000);
-    snprintf(cmd, sizeof(cmd), "hciconfig hci0 bdaddr %s >/dev/null 2>&1", mac);
-    if (system(cmd))
-        fprintf(stderr, "pkbt: bdaddr %s refused — adapter keeps its own\n", mac);
-    else
-        fprintf(stderr, "pkbt: bdaddr -> %s (%s)\n", mac, seed);
     snprintf(applied_seed, sizeof(applied_seed), "%s", seed);
-    adapter_set("Powered", TRUE);
+    fprintf(stderr, "pkbt: identity preserved (%s)\n", seed);
 }
 
 /* device-initiated reconnect — HID devices dial their bonded host on
