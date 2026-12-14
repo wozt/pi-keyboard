@@ -233,7 +233,7 @@ static void attach_captured(struct pkmodel *m,
 /* ---------- routeur → pcs + liaisons ---------- */
 
 static const int rt_to_pkt[PKRT_TYPE_COUNT] = {
-    PKT_USB_PICO, PKT_UDP_ZERO, PKT_USBIP_VIRT, PKT_BT_ZERO,
+    PKT_USB_PICO, PKT_UDP_ZERO, PKT_USBIP_VIRT, PKT_BT_ZERO, PKT_BT_PICO,
 };
 
 static void attach_router(struct pkmodel *m, const struct pkrouter *r)
@@ -459,6 +459,7 @@ void pkg_build(struct pkmodel *m,
         .usb_healthy = (uint8_t)st->uart_ok,
         .udp_enabled = (uint8_t)st->udp_enabled,
         .bt_connected = (uint8_t)st->bt_ok,
+        .btp_connected = (uint8_t)st->btp_host,
         .usbip_virt_ready = (uint8_t)st->usbip_vudc,
         .usbip_real_ready = (uint8_t)st->usbip_host,
         .selected_pc = -1,
@@ -561,13 +562,13 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
         static const struct { const char *id; int t; } tt[] = {
             {"usb-pico", PKT_USB_PICO}, {"udp-zero", PKT_UDP_ZERO},
             {"usbip-virt", PKT_USBIP_VIRT}, {"bt-zero", PKT_BT_ZERO},
-            {"usbip-real", PKT_USBIP_REAL},
+            {"usbip-real", PKT_USBIP_REAL}, {"bt-pico", PKT_BT_PICO},
         };
         const int avail[] = {
             st->uart_ok, st->udp_enabled, st->usbip_vudc,
-            st->bt_ok, st->usbip_host,
+            st->bt_ok, st->usbip_host, st->uart_ok,
         };
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < 6; i++)
             n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"kind\":%d,"
                           "\"available\":%d}",
                           i ? "," : "", tt[i].id, tt[i].t, avail[i]);
@@ -628,6 +629,7 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             int t = rp->ep[e].type;
             const char *tn = t == PKRT_UDP_ZERO ? "udp-zero" :
                              t == PKRT_BT_ZERO ? "bt-zero" :
+                             t == PKRT_BT_PICO ? "bt-pico" :
                              t == PKRT_USBIP ? (rp->ep[e].usbip_real
                                                 ? "usbip-real" : "usbip-virt")
                                            : "?";
@@ -654,6 +656,9 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             const char *ls = pkls_name(l->pstatus);
             if (l->transport == PKT_BT_ZERO && st->bt_solicit &&
                 !st->bt_host && !strcmp(m->pc[l->pc].id, r->active_pc))
+                ls = "connecting";
+            if (l->transport == PKT_BT_PICO && st->btp_solicit &&
+                !st->btp_host && !strcmp(m->pc[l->pc].id, r->active_pc))
                 ls = "connecting";
             if (l->transport == PKT_USBIP_VIRT && st->uv_solicit &&
                 !st->uv_ready && !strcmp(m->pc[l->pc].id, r->active_pc))

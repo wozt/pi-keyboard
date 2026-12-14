@@ -74,16 +74,19 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     add_executable(${target}
         firmware/main.c
         firmware/usb_descriptors.c
+        firmware/pk_bt.c
+        ${PICO_SDK_PATH}/lib/btstack/src/classic/btstack_link_key_db_memory.c
         ${COMMON_SRC}
         ${SHARED_SRC}
     )
-    target_include_directories(${target} PRIVATE ${COMMON_INC} ${SHARED_INC} ${CMAKE_CURRENT_LIST_DIR}/firmware)
+    target_include_directories(${target} PRIVATE ${COMMON_INC} ${SHARED_INC} ${CMAKE_CURRENT_LIST_DIR}/firmware ${CMAKE_CURRENT_LIST_DIR}/../common/hid)
     target_compile_definitions(${target} PRIVATE
         PICO_STDIO_UART=0
         PICO_STDIO_USB=0
         CYW43_LWIP=0
         PICO_PANIC_FUNCTION=pk_panic
         PICO_PANIC_FUNCTION_DOES_NOT_RETURN=1
+        PICO_CORE1_STACK_SIZE=0
         PICO_CRT0_VERSION_MAJOR=${image_major}
         PICO_CRT0_VERSION_MINOR=${image_minor}
         PK_FIRMWARE_VERSION="${version_string}"
@@ -92,9 +95,9 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         target_compile_definitions(${target} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
     endif()
     target_compile_options(${target} PRIVATE -Os)
-    # arch_none: le cyw43 ne sert qu'à la led embarquée — aucune pile
-    # réseau (0004-D dead end: le pico est un pont usb hid physique pur)
-    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_none pico_multicore pico_flash)
+    # arch_poll: le cyw43 pilote la led (core1) et la radio bt-pico
+    # (btstack classic, pollué depuis la boucle principale core0)
+    target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_poll pico_btstack_classic pico_btstack_cyw43 pico_multicore pico_flash)
     pico_add_extra_outputs(${target})
 endfunction()
 

@@ -41,6 +41,8 @@ struct pkg_state {
     int bt_ok;                /* pkbt connected */
     int bt_solicit;           /* daemon soliciting the bt adapter */
     int bt_host;              /* bt host fully connected (2 channels) */
+    int btp_solicit;          /* daemon arming the pico's bt service */
+    int btp_host;             /* bt host attached to the pico's radio */
     int uv_solicit;           /* usbip-virt gadget armed (solicited) */
     int uv_ready;             /* gadget bound + hidg writable */
     int uvr_exported;         /* usbip-real device bound to usbip-host */

@@ -45,6 +45,14 @@ extern "C" {
 #define PK_MSG_HID_SYNC_REQUEST 0x15u  /* pico -> zero: send back the full state */
 #define PK_MSG_HID_RELEASE_ALL 0x16u   /* zero -> pico: release all controls */
 #define PK_MSG_HID_GAMEPAD 0x17u       /* zero -> pico: [aggregate id][16B HID gamepad] */
+/* bt-pico transport: the pico w's own cyw43439 radios the hid
+ * composite — a separate path from bt-zero (the zero's bcm43438,
+ * throttled by its mini-uart). */
+#define PK_MSG_BT_UP 0x18u         /* zero -> pico: "seed|name|target" — arm the bt service */
+#define PK_MSG_BT_DOWN 0x19u       /* zero -> pico: power the bt service down */
+#define PK_MSG_BT_STATE 0x1au      /* pico -> zero: [connected] host link status */
+#define PK_MSG_BT_HID 0x1bu        /* zero -> pico: [report id][report bytes] */
+#define PK_MSG_BT_PAIR 0x1cu       /* zero -> pico: [seconds] discoverable+pairable window */
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u

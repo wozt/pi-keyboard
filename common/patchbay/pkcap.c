@@ -8,17 +8,17 @@
  * gamepad and specialized hid: logical = planned (extensible profiles
  * not implemented), real = yes (native kept, compat to verify). */
 static const uint8_t fn_matrix[PKFN_COUNT][PKT_COUNT] = {
-    /*                 PICO  UDP   VIRT  BT    REAL */
-    [PKFN_KEYBOARD] = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
-    [PKFN_MOUSE]    = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
-    [PKFN_CONSUMER] = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
+    /*                 PICO  UDP   VIRT  BT    REAL  BTP */
+    [PKFN_KEYBOARD] = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_IMPLEMENTED },
+    [PKFN_MOUSE]    = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_IMPLEMENTED },
+    [PKFN_CONSUMER] = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_IMPLEMENTED },
     /* All logical transports now have a gamepad descriptor/data path.
      * Hardware validation remains a deployment concern, not a reason to
      * silently remove a configured route from the patchbay. */
-    [PKFN_GAMEPAD]  = { PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_TESTED },
-    [PKFN_JOYSTICK] = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED },
-    [PKFN_WHEEL]    = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED },
-    [PKFN_TABLET]   = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED },
+    [PKFN_GAMEPAD]  = { PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_TESTED, PKS_IMPLEMENTED },
+    [PKFN_JOYSTICK] = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED, PKS_PLANNED },
+    [PKFN_WHEEL]    = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED, PKS_PLANNED },
+    [PKFN_TABLET]   = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED, PKS_PLANNED },
 };
 
 /* device class → transport matrix.
@@ -26,27 +26,27 @@ static const uint8_t fn_matrix[PKFN_COUNT][PKT_COUNT] = {
  * their functions routable separately in logical (checked per function).
  * hubs are never exported (their children orphaned). */
 static const uint8_t dev_matrix[][PKT_COUNT] = {
-    /*                 PICO  UDP   VIRT  BT    REAL */
-    [PKDEV_HID]        = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
-    [PKDEV_COMPOSITE]  = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
+    /*                 PICO  UDP   VIRT  BT    REAL  BTP */
+    [PKDEV_HID]        = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_IMPLEMENTED },
+    [PKDEV_COMPOSITE]  = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_IMPLEMENTED },
     [PKDEV_HUB]        = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_UNSUPPORTED },
+                           PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED },
     [PKDEV_STORAGE]    = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL },
+                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL, PKS_UNSUPPORTED },
     [PKDEV_VIDEO]      = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL },
+                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL, PKS_UNSUPPORTED },
     [PKDEV_AUDIO]      = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL },
+                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL, PKS_UNSUPPORTED },
     [PKDEV_PRINTER]    = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL },
+                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL, PKS_UNSUPPORTED },
     [PKDEV_SERIAL]     = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL },
+                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL, PKS_UNSUPPORTED },
     [PKDEV_NET]        = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL },
+                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL, PKS_UNSUPPORTED },
     [PKDEV_PROPRIETARY]= { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_TESTED },
+                           PKS_UNSUPPORTED, PKS_TESTED, PKS_UNSUPPORTED },
     [PKDEV_OTHER]      = { PKS_UNSUPPORTED, PKS_UNSUPPORTED, PKS_UNSUPPORTED,
-                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL },
+                           PKS_UNSUPPORTED, PKS_EXPERIMENTAL, PKS_UNSUPPORTED },
 };
 
 int pkcap_fn_support(int fn_kind, int transport)
@@ -79,6 +79,7 @@ const char *pkt_name(int transport)
 {
     static const char *n[PKT_COUNT] = {
         "usb-pico", "udp-zero", "usbip-virt", "bt-zero", "usbip-real",
+        "bt-pico",
     };
     if (transport < 0 || transport >= PKT_COUNT) return "?";
     return n[transport];

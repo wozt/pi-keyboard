@@ -56,6 +56,7 @@ int pkrt_ep_category(int type) {
         case PKRT_UDP_ZERO: return PKRT_CAT_UDP;
         case PKRT_USBIP: return PKRT_CAT_USBIP;
         case PKRT_BT_ZERO: return PKRT_CAT_BT;
+        case PKRT_BT_PICO: return PKRT_CAT_BT_PICO;
     }
     return 99;
 }

@@ -241,6 +241,8 @@ document.getElementById('sc-save').addEventListener('click', async () => {
     shortcut_tr2: document.getElementById('sc-tr2').value,
     shortcut_tr3: document.getElementById('sc-tr3').value,
     shortcut_tr4: document.getElementById('sc-tr4').value,
+    shortcut_tr5: document.getElementById('sc-tr5').value,
+    shortcut_tr6: document.getElementById('sc-tr6').value,
     shortcut_trauto: document.getElementById('sc-trauto').value,
     shortcut_cycle: document.getElementById('sc-cycle').value,
     shortcut_btpair: document.getElementById('sc-btpair').value,
@@ -254,7 +256,8 @@ document.getElementById('sc-defaults').addEventListener('click', async () => {
     shortcut_pc1: 'pause+f1', shortcut_pc2: 'pause+f2',
     shortcut_pc3: 'pause+f3', shortcut_tr1: 'pause+1',
     shortcut_tr2: 'pause+2', shortcut_tr3: 'pause+3',
-    shortcut_tr4: 'pause+4', shortcut_trauto: 'pause+a',
+    shortcut_tr4: 'pause+4', shortcut_tr5: 'pause+5',
+    shortcut_tr6: 'pause+6', shortcut_trauto: 'pause+a',
     shortcut_cycle: 'pause+0',
   }});
   document.getElementById('sc-result').textContent = 'defaults restored';
@@ -383,7 +386,8 @@ function statePill(state) {
 const CAP_LABEL = {
   'usb-pico':'USB Pico', 'udp-zero':'UDP (pkrecv)',
   'usbip-virt':'USB/IP virtual', 'usbip-real':'USB/IP real',
-  'bt-zero':'Bluetooth', 'companion':'Companion', 'ssh':'SSH',
+  'bt-zero':'Bluetooth', 'bt-pico':'Bluetooth Pico',
+  'companion':'Companion', 'ssh':'SSH',
 };
 const CAP_PILL = {
   unsupported:'pill-dim', 'not-installed':'pill-dim', unconfigured:'pill-warn',
@@ -466,6 +470,7 @@ function renderMachDetail() {
     { t: 'usbip-virt', comp: 'usbip',  unit: null, acts: ['install','uninstall'] },
     { t: 'usbip-real', comp: 'usbip',  unit: null, acts: [] },
     { t: 'bt-zero',    comp: null,     unit: null, acts: [] },
+    { t: 'bt-pico',    comp: null,     unit: null, acts: [] },
     { t: 'usb-pico',   comp: null,     unit: null, acts: ['claim-usb'] },
     { t: 'companion',  comp: 'companion', unit: null, acts: ['uninstall'] },
   ];

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0027">
+<link rel="stylesheet" href="/style.css?v=0028">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -49,12 +49,14 @@
       <button id="pb-add-uvirt" class="action">+ usbip-virt</button>
       <button id="pb-add-ureal" class="action">+ usbip-real</button>
       <button id="pb-add-bt" class="action">+ bt</button>
+      <button id="pb-add-btp" class="action">+ bt-pico</button>
       <button id="pb-fit" class="mini">fit view</button>
       <button id="pb-reset" class="mini">auto-arrange</button>
       <span class="pb-legend">
         <i style="background:#4ecb8d"></i>usb pico
         <i style="background:#6ea8fe"></i>udp
         <i style="background:#b48efe"></i>bluetooth
+        <i style="background:#8fd4e0"></i>bt pico
         <i style="background:#e0a64e"></i>usb/ip virtual
         <i style="background:#e06c6c"></i>usb/ip real
       </span>
@@ -183,8 +185,10 @@
         <tr><td>Cycle PCs</td><td><input id="sc-cycle" size="18"></td></tr>
         <tr><td>Transport USB Pico</td><td><input id="sc-tr1" size="18"></td></tr>
         <tr><td>Transport UDP</td><td><input id="sc-tr2" size="18"></td></tr>
-        <tr><td>Transport USB/IP</td><td><input id="sc-tr3" size="18"></td></tr>
-        <tr><td>Transport Bluetooth</td><td><input id="sc-tr4" size="18"></td></tr>
+        <tr><td>Transport USB/IP virt</td><td><input id="sc-tr3" size="18"></td></tr>
+        <tr><td>Transport USB/IP real</td><td><input id="sc-tr4" size="18"></td></tr>
+        <tr><td>Transport Bluetooth Zero</td><td><input id="sc-tr5" size="18"></td></tr>
+        <tr><td>Transport Bluetooth Pico</td><td><input id="sc-tr6" size="18"></td></tr>
         <tr><td>Transport auto</td><td><input id="sc-trauto" size="18"></td></tr>
         <tr><td>Bluetooth pairing</td><td><input id="sc-btpair" size="18"></td></tr>
         <tr><td>Shortcuts enabled</td><td><select id="sc-enabled"><option value="1">yes</option><option value="0">no</option></select></td></tr>
@@ -216,8 +220,8 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0027"></script>
-<script src="/patchbay.js?v=0028"></script>
+<script src="/app.js?v=0028"></script>
+<script src="/patchbay.js?v=0029"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>

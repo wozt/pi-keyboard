@@ -1,0 +1,27 @@
+#ifndef PK_BT_H
+#define PK_BT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+/* bt-pico transport: serves the composite hid device over the pico w's
+ * cyw43439 (spi-connected — much faster than the zero's mini-uart bt).
+ * armed/disarmed by the zero through PK_MSG_BT_UP/DOWN. reports arrive
+ * as PK_MSG_BT_HID [report id][report bytes] and are forwarded on the
+ * hid interrupt channel. */
+
+void pk_bt_init(void);
+void pk_bt_up(const char *seed, const char *name, const char *target);
+void pk_bt_down(void);
+void pk_bt_pair(uint8_t seconds);
+void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len);
+bool pk_bt_connected(void);
+bool pk_bt_armed(void);
+void pk_bt_poll(void);
+void pk_bt_core1_step(void);   /* core1 only: drain commands + cyw43 poll */
+uint8_t pk_bt_state_diag(void); /* packed diag byte for GET_STATUS */
+uint8_t pk_bt_ring_diag(void);  /* cmd ring head/tail for GET_STATUS */
+void pk_bt_conn_diag(uint8_t out[4]); /* conn diag quad for GET_STATUS */
+
+#endif

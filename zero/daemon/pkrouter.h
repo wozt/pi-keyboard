@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define PKRT_MAX_PCS 8
-#define PKRT_MAX_EPS 4
+#define PKRT_MAX_EPS 6
 #define PKRT_ID_LEN 24
 #define PKRT_NAME_LEN 48
 #define PKRT_TARGET_LEN 96
@@ -26,6 +26,7 @@ enum pkrt_type {
     PKRT_UDP_ZERO = 1,
     PKRT_USBIP = 2,
     PKRT_BT_ZERO = 3,
+    PKRT_BT_PICO = 4,      /* bt served by the pico w's own cyw43439 */
     PKRT_TYPE_COUNT
 };
 
@@ -34,7 +35,8 @@ enum pkrt_category {
     PKRT_CAT_USB = 0,
     PKRT_CAT_UDP = 1,
     PKRT_CAT_USBIP = 2,
-    PKRT_CAT_BT = 3
+    PKRT_CAT_BT = 3,
+    PKRT_CAT_BT_PICO = 4
 };
 
 /* displayable states — never "connected" on the sole basis of a

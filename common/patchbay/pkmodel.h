@@ -253,6 +253,7 @@ struct pkm_env {
     uint8_t usb_healthy;     /* the pico answers / uart healthy */
     uint8_t udp_enabled;     /* udp output administratively enabled */
     uint8_t bt_connected;    /* bluetooth host actually connected */
+    uint8_t btp_connected;   /* bt-pico host attached to the pico's radio */
     uint8_t usbip_virt_ready;/* hidg/usbip-vudc backend operational */
     uint8_t usbip_real_ready;/* usbipd -D + host module loaded */
     int  selected_pc;        /* pc index the user currently controls,
@@ -270,6 +271,7 @@ static inline int pkt_priority(int transport)
     case PKT_USBIP_VIRT: return 2;
     case PKT_USBIP_REAL: return 2;
     case PKT_BT_ZERO:    return 3;
+    case PKT_BT_PICO:    return 3;
     default:             return 9;
     }
 }

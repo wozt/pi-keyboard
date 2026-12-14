@@ -16,6 +16,7 @@
 #include "pk_uart.h"
 #include "pk_boot_control.h"
 #include "pk_status_led.h"
+#include "pk_bt.h"
 
 #ifndef PK_FIRMWARE_VERSION
 #define PK_FIRMWARE_VERSION "PI-KEYBOARD 0001-A"
@@ -106,6 +107,17 @@ static void boot_stage(uint32_t stage);
 
 #define LED_PWM_PERIOD_MS 10u
 
+/* led cadence sleep that still services the bt radio promptly: when the
+ * stack is up we wait on the cyw43 async context (returns early on bt
+ * work) instead of a plain sleep that would add up-to-10ms bt latency */
+static void led_sleep_ms(uint32_t ms) {
+    if (pk_bt_armed()) {
+        cyw43_arch_wait_for_work_until(make_timeout_time_ms(ms));
+    } else {
+        sleep_ms(ms);
+    }
+}
+
 static void led_core1_main(void) {
     /* cyw43 init on core1, for the led only — the radio path
      * (0004-D) was removed: no association, no network traffic.
@@ -117,6 +129,9 @@ static void led_core1_main(void) {
     led_core1_available = cyw_init_rc == 0;
     bool value = false;
     for (;;) {
+        /* bt-pico: btstack work + uart commands — polled on this core
+         * (cyw43 spi ~1ms blocks stay off core0's usb path) */
+        pk_bt_core1_step();
         uint32_t mode = led_mode_shared;
         uint32_t on_ms = 0;
         if (mode == 1u) on_ms = LED_PWM_PERIOD_MS; /* solid: immune to poll blocking */
@@ -133,7 +148,7 @@ static void led_core1_main(void) {
                 cyw43_arch_lwip_end();
                 value = false;
             }
-            sleep_ms(LED_PWM_PERIOD_MS);
+            led_sleep_ms(LED_PWM_PERIOD_MS);
             continue;
         }
         if (!value) {
@@ -144,7 +159,7 @@ static void led_core1_main(void) {
         }
         /* solid led mode: no pwm cadence needed — the cyw43
          * has nothing left to poll, we sleep the bare minimum */
-        sleep_ms(mode == 1u ? LED_PWM_PERIOD_MS : on_ms);
+        led_sleep_ms(mode == 1u ? LED_PWM_PERIOD_MS : on_ms);
         if (on_ms < LED_PWM_PERIOD_MS) {
             if (value) {
                 cyw43_arch_lwip_begin();
@@ -152,7 +167,7 @@ static void led_core1_main(void) {
                 cyw43_arch_lwip_end();
                 value = false;
             }
-            sleep_ms(LED_PWM_PERIOD_MS - on_ms);
+            led_sleep_ms(LED_PWM_PERIOD_MS - on_ms);
         }
     }
 }
@@ -270,7 +285,7 @@ static void send_capabilities(uint16_t sequence) {
 }
 
 static void send_status(uint16_t sequence) {
-    uint8_t payload[32];
+    uint8_t payload[36];
     memset(payload, 0, sizeof(payload));
     payload[0] = tud_mounted() ? 1u : 0u;
     payload[1] = tud_hid_n_ready(HID_INSTANCE_KEYBOARD) ? 1u : 0u;
@@ -286,6 +301,9 @@ static void send_status(uint16_t sequence) {
     payload[26] = consumer_active ? 1u : 0u;
     payload[27] = led_core1_available ? 1u : 0u;
     pk_put_u16le(payload + 28, (uint16_t)cyw_init_rc);
+    payload[30] = pk_bt_state_diag();
+    payload[31] = pk_bt_ring_diag();
+    pk_bt_conn_diag(payload + 32);
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
@@ -493,6 +511,31 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
         case PK_MSG_HID_GAMEPAD:
             handle_gamepad_report(frame);
             break;
+        case PK_MSG_BT_UP: {
+            /* "seed|name|target" — arm the bt service */
+            char pl[192];
+            size_t n = frame->payload_len < sizeof(pl) - 1
+                       ? frame->payload_len : sizeof(pl) - 1;
+            memcpy(pl, frame->payload, n);
+            pl[n] = 0;
+            char *s1 = strchr(pl, '|');
+            char *s2 = s1 ? strchr(s1 + 1, '|') : NULL;
+            if (s1) *s1 = 0;
+            if (s2) *s2 = 0;
+            pk_bt_up(pl, s1 ? s1 + 1 : "", s2 ? s2 + 1 : "");
+            break;
+        }
+        case PK_MSG_BT_DOWN:
+            pk_bt_down();
+            break;
+        case PK_MSG_BT_HID:
+            if (frame->payload_len >= 2)
+                pk_bt_hid(frame->payload[0], frame->payload + 1,
+                          frame->payload_len - 1);
+            break;
+        case PK_MSG_BT_PAIR:
+            pk_bt_pair(frame->payload_len >= 1 ? frame->payload[0] : 60);
+            break;
         case PK_MSG_HID_RELEASE_ALL:
             release_all_controls();
             break;
@@ -641,7 +684,11 @@ int main(void) {
     boot_validated = pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, 0, active_partition, 0);
     boot_stage(PK_STAGE_VALIDATED);
     led_mode_shared = 1u;
-    multicore_launch_core1(led_core1_main);
+    /* core1 gets a real stack in sram — the default .stack1 scratch
+     * region is 2kb, way under btstack's init depth */
+    static uint32_t __attribute__((aligned(8))) core1_stack[16 * 1024 / 4];
+    multicore_launch_core1_with_stack(led_core1_main, core1_stack,
+                                      sizeof(core1_stack));
     boot_stage(PK_STAGE_CORE1_UP);
 
     for (;;) {
@@ -652,6 +699,7 @@ int main(void) {
         uint32_t t1 = time_us_32();
         pk_uart_pump(&parser);
         hid_pump();
+        pk_bt_poll();
         uint32_t usb_cost = t1 - t0;
         if (usb_cost > loop_usb_max_us) loop_usb_max_us = usb_cost;
         uint32_t iter_cost = time_us_32() - t0;

@@ -12,9 +12,9 @@ const PB = {
   cables: [],               /* svg paths {id,segs:[{el,from,to}]} */
   raf: 0, space: false,
 };
-const PB_COLORS = {'usb-pico':'#4ecb8d','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c'};
+const PB_COLORS = {'usb-pico':'#4ecb8d','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c','bt-pico':'#8fd4e0'};
 const PKFN_LABEL = {keyboard:'keyboard',mouse:'mouse',consumer:'multimedia',gamepad:'gamepad',joystick:'joystick',wheel:'wheel',tablet:'tablet'};
-const TR_LABEL = {'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtual','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP real'};
+const TR_LABEL = {'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtual','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP real','bt-pico':'Bluetooth — Pico'};
 const DEV_ICON = {hid:'⌨',composite:'⌨',hub:'⎇',storage:'▣',video:'◉',audio:'♪',printer:'⎙',serial:'⇋',net:'⇄',proprietary:'⚙',other:'?'};
 const LSTATUS = {active:['active','active'],fallback:['active','fallback'],standby:['idle','standby'],unavailable:['down','unavailable'],connecting:['pend','connecting…']};
 
@@ -119,7 +119,7 @@ function pbRender(){
   const seenInst=new Set();
   /* singleton transports (usb-pico cable, bt host link) are unique
    * per pc — the target does not distinguish them */
-  const SINGLE={ 'usb-pico':1,'bt-zero':1 };
+  const SINGLE={ 'usb-pico':1,'bt-zero':1,'bt-pico':1 };
   const addInst=(pc,tr,target,ep)=>{
     const key=pc+'|'+tr+'|'+(target||'');
     if(seenInst.has(key))return;seenInst.add(key);
@@ -142,6 +142,8 @@ function pbRender(){
       addInst(pc.id,'usb-pico','');
     if(ok('bt-zero')&&!PB.instances.some(x=>x.pc===pc.id&&x.tr==='bt-zero'))
       addInst(pc.id,'bt-zero','');
+    if(ok('bt-pico')&&!PB.instances.some(x=>x.pc===pc.id&&x.tr==='bt-pico'))
+      addInst(pc.id,'bt-pico','');
   });
   /* instance lookup for a cable end: exact match, or the pc's only
    * box of a singleton transport (bt eps carry "any"/mac targets
@@ -261,7 +263,7 @@ function pbRender(){
     const linkedTr=new Set((d.links||[]).filter(l=>l.pc===pc.id).map(l=>l.transport));
     const caps=pc.caps||{};
     const rows=[];
-    for(const tr of['usb-pico','udp-zero','usbip-virt','bt-zero','usbip-real']){
+    for(const tr of['usb-pico','udp-zero','usbip-virt','bt-zero','usbip-real','bt-pico']){
       const c=caps[tr]||{s:'unknown',why:''};
       const usable=['unconfigured','disconnected','available','active'].includes(c.s);
       const show=usable||c.s==='error'||linkedTr.has(tr);
@@ -992,6 +994,7 @@ function pbInit(){
   document.getElementById('pb-add-uvirt').onclick=()=>pbEpAdd('usbip-virt');
   document.getElementById('pb-add-ureal').onclick=()=>pbEpAdd('usbip-real');
   document.getElementById('pb-add-bt').onclick=()=>pbEpAdd('bt-zero');
+  document.getElementById('pb-add-btp').onclick=()=>pbEpAdd('bt-pico');
   /* fast selection poll: PCSTATE is a ~60-byte reply. On a shortcut
    * the daemon flips active_pc right away — repaint the selection
    * highlight pending-orange from the cached graph immediately, then

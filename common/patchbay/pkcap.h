@@ -50,6 +50,7 @@ enum pkt_transport {
     PKT_USBIP_VIRT,       /* gadget configfs → vudc → usbipd -e */
     PKT_BT_ZERO,
     PKT_USBIP_REAL,       /* usbipd -D — usb brut, exclusif */
+    PKT_BT_PICO,          /* bt servi par le cyw43439 du pico w (spi, antenne dédiée) */
     PKT_COUNT
 };
 

@@ -571,6 +571,8 @@ static int link_transport_usable(const struct pklink *l, int pc_idx,
         return env->udp_enabled && l->target[0];
     case PKT_BT_ZERO:
         return env->bt_connected;
+    case PKT_BT_PICO:
+        return env->btp_connected;
     case PKT_USBIP_VIRT:
         return env->usbip_virt_ready;
     case PKT_USBIP_REAL:

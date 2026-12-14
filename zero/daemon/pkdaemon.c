@@ -137,8 +137,13 @@ static bool shortcut_enabled = true;
 /* pause+Fn (f1..f9): pc selection — moves the logical selection
  * (active_pc) and the usb cable binding together.
  * pause+N (1..9): protocol selection on the selected pc —
- * 1=usb 2=udp 3=usbip-virt 4=bt 5=usbip-real, 6..9 reserved.
+ * 1=usb 2=udp 3=usbip-virt 4=usbip-real(toggle) 5=bt-zero 6=bt-pico,
+ * 7..9 reserved.
  * pause+a: back to automatic priority. */
+static const int8_t sc_tr_map[9] = {
+    PKT_USB_PICO, PKT_UDP_ZERO, PKT_USBIP_VIRT, PKT_USBIP_REAL,
+    PKT_BT_ZERO, PKT_BT_PICO, -1, -1, -1,
+};
 static char sc_pc[12][64] = {
     "pause+f1", "pause+f2", "pause+f3", "pause+f4", "pause+f5",
     "pause+f6", "pause+f7", "pause+f8", "pause+f9", "pause+f10",
@@ -716,6 +721,11 @@ static void bt_pairing_start(void) {
         uint8_t msg[2] = { 10, 0 };
         send(bt_fd, msg, 2, MSG_DONTWAIT);
     }
+    /* the same gesture opens the pico's discoverable window too */
+    if (wired_healthy) {
+        uint8_t sec = 60;
+        send_frame(PK_MSG_BT_PAIR, &sec, 1);
+    }
 }
 
 /* ---------- bluetooth solicitation ----------
@@ -772,6 +782,64 @@ static void bt_solicit_sync(void) {
         bt_send_report(BT_MSG_UP, (const uint8_t *)pl, (size_t)n);
     } else {
         bt_send_report(BT_MSG_DOWN, NULL, 0);
+    }
+}
+
+/* ---------- bt-pico solicitation ----------
+ * same rule as bt-zero, but the bt service runs on the pico w's
+ * cyw43439: the daemon pushes UP/DOWN as uart frames, the firmware
+ * radioes the composite hid device. host state flows back in
+ * PK_MSG_BT_STATE. */
+static bool btp_host_connected;
+static char btp_solicit_key[192];
+static bool btp_solicited;
+
+static void btp_solicit_sync(void) {
+    int pi = -1;
+    for (int i = 0; i < router.pc_count; i++)
+        if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
+    char seed[PKM_ID_LEN] = "", name[PKM_NAME_LEN] = "", target[18] = "";
+    if (pi >= 0 &&
+        (eng_manual_tr[pi] == -1 || eng_manual_tr[pi] == PKT_BT_PICO)) {
+        struct pkmodel *m = &eng_model;
+        for (int li = 0; li < m->link_count && !seed[0]; li++) {
+            const struct pklink *l = &m->link[li];
+            if (!l->active || l->transport != PKT_BT_PICO) continue;
+            if (strcmp(m->pc[l->pc].id, router.pc[pi].id)) continue;
+            for (int e = 0; e < router.pc[pi].ep_count; e++)
+                if (router.pc[pi].ep[e].type == PKRT_BT_PICO &&
+                    strcmp(router.pc[pi].ep[e].target, "any")) {
+                    snprintf(target, sizeof(target), "%s",
+                             router.pc[pi].ep[e].target);
+                    break;
+                }
+            if (!target[0] && strcmp(l->target, "any"))
+                snprintf(target, sizeof(target), "%s", l->target);
+            if (l->agg >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->agg[l->agg].id);
+                snprintf(name, sizeof(name), "%s", m->agg[l->agg].name);
+            } else if (l->fn >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->fn[l->fn].id);
+                snprintf(name, sizeof(name), "%s", m->fn[l->fn].name);
+            } else if (l->dev >= 0) {
+                snprintf(seed, sizeof(seed), "%s", m->dev[l->dev].id);
+                snprintf(name, sizeof(name), "%s", m->dev[l->dev].name);
+            }
+        }
+    }
+    char key[192];
+    snprintf(key, sizeof(key), "%s|%s|%s|%s",
+             pi >= 0 ? router.pc[pi].id : "", seed, name, target);
+    if (!strcmp(key, btp_solicit_key)) return;
+    snprintf(btp_solicit_key, sizeof(btp_solicit_key), "%s", key);
+    btp_solicited = seed[0] != 0;
+    if (!wired_healthy) return;      /* resent when the uart comes back */
+    if (seed[0]) {
+        char pl[192];
+        int n = snprintf(pl, sizeof(pl), "%s|%s|%s", seed, name, target);
+        send_frame(PK_MSG_BT_UP, (const uint8_t *)pl, (uint16_t)n);
+    } else {
+        send_frame(PK_MSG_BT_DOWN, NULL, 0);
     }
 }
 
@@ -926,11 +994,41 @@ static int backend_usbip_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t ud
     return uv_emit(kind, payload, len);
 }
 
+/* bt-pico: same composite report ids as bt-zero (kbd 1, consumer 2,
+ * mouse 3, gamepads 4+aggid), but framed over the uart — the pico's
+ * firmware forwards them on the bt interrupt channel. */
+static int backend_btp_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
+                            const uint8_t *payload, size_t len) {
+    (void)pc_index; (void)ep; (void)uart_msg;
+    uint8_t id = 0;
+    if (udp_type == PKR_TYPE_KEYBOARD) id = 1;
+    else if (udp_type == PKR_TYPE_CONSUMER) id = 2;
+    else if (udp_type == PKR_TYPE_MOUSE) id = 3;
+    else if (udp_type == PKR_TYPE_GAMEPAD) {
+        if (len != PKGP_REPORT_LEN + 1) return -1;
+        uint8_t hid[PKGP_REPORT_LEN + 2];
+        struct pkgp_report report;
+        hid[0] = 4 + payload[0];
+        pkgp_decode(&report, payload + 1);
+        pkgp_hid_encode(hid + 1, &report);
+        send_frame(PK_MSG_BT_HID, hid, PKGP_REPORT_LEN + 1);
+        return 0;
+    }
+    else return 0;
+    uint8_t msg[32];
+    if (len > sizeof(msg) - 1) return -1;
+    msg[0] = id;
+    memcpy(msg + 1, payload, len);
+    send_frame(PK_MSG_BT_HID, msg, (uint16_t)(len + 1));
+    return 0;
+}
+
 static const struct pk_backend pk_backends[] = {
     { -2,             "usb",      true,  backend_usb_emit },
     { PKRT_UDP_ZERO,  "udp-zero", true,  backend_udp_emit },
     { PKRT_USBIP,     "usbip",    true,  backend_usbip_emit },
     { PKRT_BT_ZERO,   "bt-zero",  true,  backend_bt_emit },
+    { PKRT_BT_PICO,   "bt-pico",  true,  backend_btp_emit },
 };
 
 static const struct pk_backend *backend_for(int transport_type) {
@@ -972,6 +1070,13 @@ static void backend_health_enforce(void) {
              * configuration alone */
             if (pc->ep[e].type == PKRT_BT_ZERO) {
                 bool healthy = bt_fd >= 0 && bt_host_connected;
+                pkrt_set_ep_health(pc, e, healthy, route_now_ms());
+                if (healthy) pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
+            }
+            /* bt-pico: the uart is the carrier, the firmware reports
+             * host attachment in PK_MSG_BT_STATE */
+            if (pc->ep[e].type == PKRT_BT_PICO) {
+                bool healthy = wired_healthy && btp_host_connected;
                 pkrt_set_ep_health(pc, e, healthy, route_now_ms());
                 if (healthy) pkrt_set_ep_proof(pc, e, PKRT_PROOF_ACKED);
             }
@@ -1253,6 +1358,7 @@ static int pc_cur_transport(int pi) {
     if (e->type == PKRT_USBIP)
         return e->usbip_real ? PKT_USBIP_REAL : PKT_USBIP_VIRT;
     if (e->type == PKRT_BT_ZERO) return PKT_BT_ZERO;
+    if (e->type == PKRT_BT_PICO) return PKT_BT_PICO;
     return -1;
 }
 
@@ -1260,7 +1366,7 @@ static int pc_cur_transport(int pi) {
  * selected pc only — remembered per machine, restored when the pc is
  * selected again; tr<0 returns that pc to auto priority. */
 static void select_transport(int transport, const char *reason) {
-    if (transport >= PKT_COUNT) return;   /* tr6..tr9: reserved slots */
+    if (transport >= PKT_COUNT) return;   /* tr7..tr9: reserved slots */
     int pi = -1;
     for (int i = 0; i < router.pc_count; i++)
         if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
@@ -1291,8 +1397,10 @@ static void fire_combo_action(const char *action) {
     else if (action[0] == 't' && action[1] == 'r' && action[2] >= '0' && action[2] <= '9'
         && !action[3]) {
         int n = action[2] - '1';
-        if (n == PKT_USBIP_REAL) uvr_toggle("shortcut");
-        else select_transport(n, "shortcut");
+        if (n < 0) { select_transport(-1, "shortcut"); return; }
+        int t = sc_tr_map[n];
+        if (t == PKT_USBIP_REAL) uvr_toggle("shortcut");
+        else if (t >= 0) select_transport(t, "shortcut");
     }
     else if (!strcmp(action, "tr-auto"))
         select_transport(-1, "shortcut");
@@ -1310,10 +1418,10 @@ static void fire_combo_action(const char *action) {
 static struct combo c_pc[12], c_tr[9], c_trauto, c_cycle, c_btpair;
 
 static void reload_combos(void) {
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < 12; i++)
         c_pc[i].valid = sc_pc[i][0] ? parse_combo(sc_pc[i], &c_pc[i].mods, &c_pc[i].key) : false;
+    for (int i = 0; i < 9; i++)
         c_tr[i].valid = sc_tr[i][0] ? parse_combo(sc_tr[i], &c_tr[i].mods, &c_tr[i].key) : false;
-    }
     c_trauto.valid = sc_trauto[0] ? parse_combo(sc_trauto, &c_trauto.mods, &c_trauto.key) : false;
     c_cycle.valid = sc_cycle[0] ? parse_combo(sc_cycle, &c_cycle.mods, &c_cycle.key) : false;
     c_btpair.valid = sc_btpair[0] ? parse_combo(sc_btpair, &c_btpair.mods, &c_btpair.key) : false;
@@ -2028,12 +2136,20 @@ static void led_state_restore(void) {
 static char pico_fw_version[48];
 static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
-static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok;
+static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
+static uint8_t pico_bt_ring;
+static uint8_t pico_bt_conn[4];
 static int16_t pico_cyw_rc = -1;
 static uint8_t pico_boot_validated;
 static uint64_t pico_status_ms;   /* last GET_STATUS received */
 
 static void on_frame(void *context, const pk_frame_t *frame) {
+    if (!wired_healthy) {
+        /* uart recovery: the pico rebooted fresh — re-assert the
+         * bt-pico solicitation so it rearms its radio */
+        btp_solicit_key[0] = 0;
+        btp_solicit_sync();
+    }
     wired_healthy = true;
     last_uart_rx_ms = route_now_ms();
     (void)context;
@@ -2054,6 +2170,9 @@ static void on_frame(void *context, const pk_frame_t *frame) {
             pico_led_ok = frame->payload[27];
             pico_cyw_rc = (int16_t)(frame->payload[28] | (frame->payload[29] << 8));
         }
+        if (frame->payload_len >= 31) pico_bt_diag = frame->payload[30];
+        if (frame->payload_len >= 32) pico_bt_ring = frame->payload[31];
+        if (frame->payload_len >= 36) memcpy(pico_bt_conn, frame->payload + 32, 4);
         pico_status_ms = route_now_ms();
     } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
@@ -2071,6 +2190,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         host_led_state = leds;
         host_led_known = true;
         apply_leds_to_keyboards(leds);
+    } else if (frame->type == PK_MSG_BT_STATE && frame->payload_len >= 1) {
+        btp_host_connected = frame->payload[0] != 0;
     } else if (frame->type == PK_MSG_HID_SYNC_REQUEST) {
         /* the pico requests the full state (boot, uart link
          * recovery, usb remount): re-emit all current reports */
@@ -2432,6 +2553,7 @@ static void config_apply(const char *key, const char *val) {
             struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
             int rt = (tr == PKT_UDP_ZERO) ? PKRT_UDP_ZERO :
                      (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO :
+                     (tr == PKT_BT_PICO) ? PKRT_BT_PICO :
                      (tr == PKT_USBIP_VIRT || tr == PKT_USBIP_REAL)
                          ? PKRT_USBIP : -1;
             if (pc && rt >= 0) {
@@ -2439,11 +2561,12 @@ static void config_apply(const char *key, const char *val) {
                 if (rt == PKRT_UDP_ZERO)
                     /* udp needs its target registered to actually emit */
                     e = router_attach_udp(pc, b + 1);
-                else if (rt == PKRT_BT_ZERO) {
-                    /* one bt endpoint per pc — replace the target */
+                else if (rt == PKRT_BT_ZERO || rt == PKRT_BT_PICO) {
+                    /* one bt endpoint per pc and per chip — replace the
+                     * target on a second declaration */
                     e = -1;
                     for (int i = 0; i < pc->ep_count; i++)
-                        if (pc->ep[i].type == PKRT_BT_ZERO) { e = i; break; }
+                        if (pc->ep[i].type == rt) { e = i; break; }
                     if (e >= 0)
                         snprintf(pc->ep[e].target,
                                  sizeof(pc->ep[e].target), "%s", b + 1);
@@ -2611,6 +2734,7 @@ static void config_save(void) {
                 continue;
             int tr = pc->ep[e].type == PKRT_UDP_ZERO ? PKT_UDP_ZERO :
                      pc->ep[e].type == PKRT_BT_ZERO ? PKT_BT_ZERO :
+                     pc->ep[e].type == PKRT_BT_PICO ? PKT_BT_PICO :
                      pc->ep[e].type == PKRT_USBIP
                          ? (pc->ep[e].usbip_real ? PKT_USBIP_REAL
                                                  : PKT_USBIP_VIRT) : -1;
@@ -2692,6 +2816,11 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "pico_boot_validated=%d\n", pico_boot_validated);
     n += snprintf(out + n, cap - n, "pico_status_age_ms=%llu\n",
                   (unsigned long long)(pico_status_ms ? route_now_ms() - pico_status_ms : 999999));
+    n += snprintf(out + n, cap - n,
+                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x btp_host=%d btp_solicit=%d\n",
+                  pico_bt_diag, pico_bt_ring, pico_bt_conn[0], pico_bt_conn[1],
+                  pico_bt_conn[2], pico_bt_conn[3],
+                  btp_host_connected ? 1 : 0, btp_solicited ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);
     for (int di = 0; di < PKD_MAX_INPUTS; di++) {
@@ -2903,16 +3032,52 @@ static void caps_update(void) {
             c->reported[PKT_BT_ZERO] = c->rep_installed[PKT_BT_ZERO];
         }
 
+        /* --- bt-pico: daemon-side facts only — the radio lives on the
+         * pico, the companion on the pc has nothing to report --- */
+        {
+            int ep = -1;
+            for (int e = 0; e < pc->ep_count; e++)
+                if (pc->ep[e].type == PKRT_BT_PICO) { ep = e; break; }
+            if (ep >= 0) {
+                if (!wired_healthy)
+                    caps_set(c, PKT_BT_PICO, PKCS_DISCONNECTED, "uart link down");
+                else if (!btp_host_connected)
+                    caps_set(c, PKT_BT_PICO, PKCS_DISCONNECTED,
+                             btp_solicited ? "bt-pico connecting…"
+                                           : "no bt host on the pico");
+                else if (emitting_ep == ep)
+                    caps_set(c, PKT_BT_PICO, PKCS_ACTIVE, "stream flowing");
+                else
+                    caps_set(c, PKT_BT_PICO, PKCS_AVAILABLE,
+                             "bt-pico host connected");
+            } else {
+                caps_set(c, PKT_BT_PICO, PKCS_UNCONFIGURED,
+                         "wire a link to arm the pico's bt");
+            }
+            c->reported[PKT_BT_PICO] = 0;
+        }
+
         /* --- usbip virtual + real: pc-side facts from the companion ---
          * (PKT_BT_ZERO sits between the two enum values — no range loop) */
         for (int k = 0; k < 2; k++) {
             int t = k ? PKT_USBIP_REAL : PKT_USBIP_VIRT;
+            int want_real = (t == PKT_USBIP_REAL);
+            int ep = -1;
+            for (int e = 0; e < pc->ep_count; e++)
+                if (pc->ep[e].type == PKRT_USBIP &&
+                    !!pc->ep[e].usbip_real == want_real) { ep = e; break; }
             if (c->rep_installed[t]) {
                 if (!c->rep_configured[t])
                     caps_set(c, t, PKCS_UNCONFIGURED,
                              "usbip client installed, not configured");
                 else
                     caps_set(c, t, PKCS_AVAILABLE, "usbip client ready");
+            } else if (ep >= 0) {
+                /* a declared endpoint IS the capability — the companion
+                 * report only refines it. without this floor the row
+                 * flickered out whenever reports were rejected/lost */
+                caps_set(c, t, PKCS_UNCONFIGURED,
+                         "endpoint configured — client state unprobed");
             } else {
                 caps_set(c, t,
                          c->has_report ? PKCS_NOT_INSTALLED : PKCS_UNKNOWN,
@@ -3024,6 +3189,8 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     st->bt_ok = bt_fd >= 0;
     st->bt_solicit = bt_solicited ? 1 : 0;
     st->bt_host = bt_host_connected ? 1 : 0;
+    st->btp_solicit = btp_solicited ? 1 : 0;
+    st->btp_host = btp_host_connected ? 1 : 0;
     st->uv_solicit = uv_owner_pi >= 0 ? 1 : 0;
     st->uv_ready = uv_ready() ? 1 : 0;
     st->uvr_exported = uvr_exported() ? 1 : 0;
@@ -3165,7 +3332,7 @@ static int ep_for_link(struct pkrt_pc *pc, int rt, const char *target) {
         router_attach_udp(pc, target);
         return pc->ep_count > before ? pc->ep_count - 1 : -1;
     }
-    if (rt == PKRT_BT_ZERO)
+    if (rt == PKRT_BT_ZERO || rt == PKRT_BT_PICO)
         return pkrt_ep_add(pc, rt, target[0] ? target : "any");
     if (rt == PKRT_USBIP)
         return pkrt_ep_add(pc, rt, target[0] ? target : "any");
@@ -3193,6 +3360,7 @@ static void engine_recompile(void) {
         .usb_healthy = wired_healthy ? 1 : 0,
         .udp_enabled = udp_enabled ? 1 : 0,
         .bt_connected = bt_host_connected ? 1 : 0,
+        .btp_connected = (wired_healthy && btp_host_connected) ? 1 : 0,
         .usbip_virt_ready = uv_ready() ? 1 : 0,
         .usbip_real_ready = (uint8_t)(st.usbip_host && st.usbip_vudc),
         .selected_pc = -1,
@@ -3232,7 +3400,8 @@ static void engine_recompile(void) {
     pkm_project(m, &env);
 
     static const int pkt_to_rt[PKT_COUNT] = {
-        PKRT_USB, PKRT_UDP_ZERO, PKRT_USBIP, PKRT_BT_ZERO, -1 };
+        PKRT_USB, PKRT_UDP_ZERO, PKRT_USBIP, PKRT_BT_ZERO, -1,
+        PKRT_BT_PICO };
     uint8_t ep_used[PKRT_MAX_PCS][PKRT_MAX_EPS];
     memset(ep_used, 0, sizeof(ep_used));
     eng_out_count = 0;
@@ -3412,6 +3581,7 @@ static void engine_recompile(void) {
     /* the decisions are settled — assert the bt adapter's power:
      * up when a bt link is solicited on the selected pc, off else */
     bt_solicit_sync();
+    btp_solicit_sync();
     uv_solicit_sync();
     /* usbip-real: a wired dev link exports the whole device — the
      * armed busid is bound to usbip-host (reset-surviving retries
@@ -4217,15 +4387,16 @@ static void control_handle_command(int fd, char *line) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
         int rt = (tr == PKT_UDP_ZERO) ? PKRT_UDP_ZERO :
                  (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO :
+                 (tr == PKT_BT_PICO) ? PKRT_BT_PICO :
                  (tr == PKT_USBIP_VIRT || tr == PKT_USBIP_REAL)
                      ? PKRT_USBIP : -1;
-        if (rt < 0) { control_reply(fd, "ERR transport must be udp-zero/bt-zero/usbip-*\n"); return; }
+        if (rt < 0) { control_reply(fd, "ERR transport must be udp-zero/bt-*/usbip-*\n"); return; }
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
-        if (rt == PKRT_BT_ZERO) {
-            /* bt is a single host link: one endpoint per pc — the
-             * active connection follows the selected pc */
+        if (rt == PKRT_BT_ZERO || rt == PKRT_BT_PICO) {
+            /* bt is a single host link: one endpoint per pc per chip —
+             * the active connection follows the selected pc */
             for (int e = 0; e < pc->ep_count; e++)
-                if (pc->ep[e].type == PKRT_BT_ZERO) {
+                if (pc->ep[e].type == rt) {
                     control_reply(fd, "ERR bt is unique per pc\n"); return;
                 }
         }
@@ -4258,7 +4429,8 @@ static void control_handle_command(int fd, char *line) {
             control_reply(fd, "ERR usb-pico is not an endpoint\n"); return;
         }
         int rt = (tr == PKT_UDP_ZERO) ? PKRT_UDP_ZERO :
-                 (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO : PKRT_USBIP;
+                 (tr == PKT_BT_ZERO) ? PKRT_BT_ZERO :
+                 (tr == PKT_BT_PICO) ? PKRT_BT_PICO : PKRT_USBIP;
         int pi = (int)(pc - router.pc), ep = -1;
         for (int e = 0; e < pc->ep_count; e++)
             if (pc->ep[e].type == rt && !strcmp(pc->ep[e].target, b + 1) &&
@@ -4694,11 +4866,12 @@ int main(int argc, char **argv) {
         /* a health transition (usb, udp/bt endpoint) changes the
          * projection: recompile to activate fallbacks */
         {
-            static uint8_t health_sig[PKRT_MAX_PCS * PKRT_MAX_EPS + 2];
+            static uint8_t health_sig[PKRT_MAX_PCS * PKRT_MAX_EPS + 3];
             uint8_t sig[sizeof(health_sig)];
             int n = 0;
             sig[n++] = wired_healthy ? 1 : 0;
             sig[n++] = bt_host_connected ? 1 : 0;
+            sig[n++] = btp_host_connected ? 1 : 0;
             for (int pi = 0; pi < router.pc_count; pi++)
                 for (int e = 0; e < router.pc[pi].ep_count; e++) {
                     sig[n++] = router.pc[pi].ep_healthy[e];
