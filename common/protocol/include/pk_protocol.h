@@ -53,6 +53,8 @@ extern "C" {
 #define PK_MSG_BT_STATE 0x1au      /* pico -> zero: [connected] host link status */
 #define PK_MSG_BT_HID 0x1bu        /* zero -> pico: [report id][report bytes] */
 #define PK_MSG_BT_PAIR 0x1cu       /* zero -> pico: [seconds] discoverable+pairable window */
+#define PK_MSG_BT_LKEY 0x1du       /* zero -> pico: [bd_addr 6][link key 16][type 1] — push a stored key */
+#define PK_MSG_BT_LKEY_RPT 0x1eu   /* pico -> zero: same layout — a newly learned link key to persist */
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u

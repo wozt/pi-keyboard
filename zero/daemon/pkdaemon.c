@@ -792,8 +792,76 @@ static void bt_solicit_sync(void) {
  * PK_MSG_BT_STATE. */
 static bool btp_host_connected;
 static char btp_solicit_key[192];
+static char btp_solicit_target[18];
+static char btp_solicit_payload[192];   /* "seed|name|target" for re-assert */
 static bool btp_solicited;
 
+/* ---------- bt-pico link key persistence ----------
+ * the pico keeps bonds in ram (no writable flash for tlv) and reports
+ * each learned key over uart — we persist them keyed by host mac and
+ * push the key back right after BT_UP so a pico reboot does not cost
+ * a re-pair on the host. */
+#define BTP_LKEY_PATH "/var/lib/pi-keyboard/btkeys"
+#define BTP_LKEY_MAX 8
+static struct { char mac[18]; uint8_t key[16]; uint8_t type; } btp_lkeys[BTP_LKEY_MAX];
+static int btp_lkey_count;
+
+static int btp_lkey_find(const char *mac) {
+    for (int i = 0; i < btp_lkey_count; i++)
+        if (!strcasecmp(btp_lkeys[i].mac, mac)) return i;
+    return -1;
+}
+
+static void btp_lkey_save(void) {
+    mkdir("/var/lib/pi-keyboard", 0755);
+    FILE *f = fopen(BTP_LKEY_PATH ".tmp", "w");
+    if (!f) return;
+    for (int i = 0; i < btp_lkey_count; i++) {
+        fprintf(f, "%s\t", btp_lkeys[i].mac);
+        for (int b = 0; b < 16; b++) fprintf(f, "%02x", btp_lkeys[i].key[b]);
+        fprintf(f, "\t%u\n", btp_lkeys[i].type);
+    }
+    fclose(f);
+    rename(BTP_LKEY_PATH ".tmp", BTP_LKEY_PATH);
+}
+
+static void btp_lkey_load(void) {
+    FILE *f = fopen(BTP_LKEY_PATH, "r");
+    if (!f) return;
+    char mac[18], hex[40];
+    unsigned type;
+    while (btp_lkey_count < BTP_LKEY_MAX &&
+           fscanf(f, "%17s %32s %u", mac, hex, &type) == 3) {
+        int i = btp_lkey_count, ok = strlen(hex) == 32;
+        for (int b = 0; b < 16 && ok; b++)
+            ok = sscanf(hex + 2 * b, "%2hhx", &btp_lkeys[i].key[b]) == 1;
+        if (!ok) continue;
+        snprintf(btp_lkeys[i].mac, sizeof(btp_lkeys[0].mac), "%s", mac);
+        btp_lkeys[i].type = (uint8_t)type;
+        btp_lkey_count++;
+    }
+    fclose(f);
+}
+
+/* report from the pico: [bd_addr msb-first(6)][key(16)][type(1)] */
+static void btp_lkey_store(const uint8_t *addr, const uint8_t *key,
+                           uint8_t type) {
+    char mac[18];
+    snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+             addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+    int i = btp_lkey_find(mac);
+    if (i < 0) {
+        if (btp_lkey_count >= BTP_LKEY_MAX) i = btp_lkey_count - 1;
+        else i = btp_lkey_count++;
+    }
+    snprintf(btp_lkeys[i].mac, sizeof(btp_lkeys[0].mac), "%s", mac);
+    memcpy(btp_lkeys[i].key, key, 16);
+    btp_lkeys[i].type = type;
+    btp_lkey_save();
+    fprintf(stderr, "pkdaemon: bt-pico link key stored for %s\n", mac);
+}
+
+static void btp_push_up(void);
 static void btp_solicit_sync(void) {
     int pi = -1;
     for (int i = 0; i < router.pc_count; i++)
@@ -832,14 +900,42 @@ static void btp_solicit_sync(void) {
              pi >= 0 ? router.pc[pi].id : "", seed, name, target);
     if (!strcmp(key, btp_solicit_key)) return;
     snprintf(btp_solicit_key, sizeof(btp_solicit_key), "%s", key);
+    snprintf(btp_solicit_target, sizeof(btp_solicit_target), "%s", target);
     btp_solicited = seed[0] != 0;
+    snprintf(btp_solicit_payload, sizeof(btp_solicit_payload),
+             "%s|%s|%s", seed, name, target);
     if (!wired_healthy) return;      /* resent when the uart comes back */
-    if (seed[0]) {
-        char pl[192];
-        int n = snprintf(pl, sizeof(pl), "%s|%s|%s", seed, name, target);
-        send_frame(PK_MSG_BT_UP, (const uint8_t *)pl, (uint16_t)n);
-    } else {
+    btp_push_up();
+}
+
+/* pushes BT_UP + the host's bond (or a pairing window when never
+ * bonded). idempotent on the pico — safe to re-assert. */
+static void btp_push_up(void) {
+    if (!btp_solicited) {
         send_frame(PK_MSG_BT_DOWN, NULL, 0);
+        return;
+    }
+    fprintf(stderr, "pkdaemon: bt-pico push_up (%s)\n", btp_solicit_payload);
+    send_frame(PK_MSG_BT_UP, (const uint8_t *)btp_solicit_payload,
+               (uint16_t)strlen(btp_solicit_payload));
+    int li = btp_solicit_target[0] && strcmp(btp_solicit_target, "any")
+                 ? btp_lkey_find(btp_solicit_target) : -1;
+    if (li >= 0) {
+        /* known host → hand back its bond before the first dial.
+         * wire + lk_db addresses are msb-first (bd_addr_t order) */
+        uint8_t kl[23];
+        int ok = sscanf(btp_solicit_target,
+                        "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+                        &kl[0], &kl[1], &kl[2], &kl[3], &kl[4], &kl[5]) == 6;
+        if (ok) {
+            memcpy(kl + 6, btp_lkeys[li].key, 16);
+            kl[22] = btp_lkeys[li].type;
+            send_frame(PK_MSG_BT_LKEY, kl, 23);
+        }
+    } else {
+        /* never bonded → open the pairing window so the host
+         * agent can claim us on first sight */
+        send_frame(PK_MSG_BT_PAIR, &(uint8_t){60}, 1);
     }
 }
 
@@ -2138,7 +2234,7 @@ static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
 static uint8_t pico_bt_ring;
-static uint8_t pico_bt_conn[4];
+static uint8_t pico_bt_conn[6];
 static int16_t pico_cyw_rc = -1;
 static uint8_t pico_boot_validated;
 static uint64_t pico_status_ms;   /* last GET_STATUS received */
@@ -2172,7 +2268,7 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         }
         if (frame->payload_len >= 31) pico_bt_diag = frame->payload[30];
         if (frame->payload_len >= 32) pico_bt_ring = frame->payload[31];
-        if (frame->payload_len >= 36) memcpy(pico_bt_conn, frame->payload + 32, 4);
+        if (frame->payload_len >= 38) memcpy(pico_bt_conn, frame->payload + 32, 6);
         pico_status_ms = route_now_ms();
     } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
@@ -2192,6 +2288,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         apply_leds_to_keyboards(leds);
     } else if (frame->type == PK_MSG_BT_STATE && frame->payload_len >= 1) {
         btp_host_connected = frame->payload[0] != 0;
+    } else if (frame->type == PK_MSG_BT_LKEY_RPT && frame->payload_len >= 23) {
+        btp_lkey_store(frame->payload, frame->payload + 6, frame->payload[22]);
     } else if (frame->type == PK_MSG_HID_SYNC_REQUEST) {
         /* the pico requests the full state (boot, uart link
          * recovery, usb remount): re-emit all current reports */
@@ -2817,9 +2915,10 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "pico_status_age_ms=%llu\n",
                   (unsigned long long)(pico_status_ms ? route_now_ms() - pico_status_ms : 999999));
     n += snprintf(out + n, cap - n,
-                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x btp_host=%d btp_solicit=%d\n",
+                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u btp_host=%d btp_solicit=%d\n",
                   pico_bt_diag, pico_bt_ring, pico_bt_conn[0], pico_bt_conn[1],
-                  pico_bt_conn[2], pico_bt_conn[3],
+                  pico_bt_conn[2], pico_bt_conn[3], pico_bt_conn[4],
+                  pico_bt_conn[5],
                   btp_host_connected ? 1 : 0, btp_solicited ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);
@@ -4636,6 +4735,7 @@ int main(int argc, char **argv) {
         for (int e = 0; e < PKRT_MAX_EPS; e++) ep_udp_slot[i][e] = -1;
     config_load(PKD_CONFIG_PATH);
     config_load(PKD_CONFIG_FALLBACK);
+    btp_lkey_load();
     /* legacy migration: with no PC definition at all, everything relies on
      * the default usb pc — behavior strictly identical to pre-0004 */
     if (!router.pc_count) {
@@ -4859,6 +4959,25 @@ int main(int argc, char **argv) {
             if (now_ms_q - last_pico_status_ms > 5000) {
                 last_pico_status_ms = now_ms_q;
                 send_frame(PK_MSG_GET_STATUS, NULL, 0);
+            }
+            /* the pico answers GET_STATUS — a silent uart means it
+             * rebooted or wedged: drop the flag so the first frame
+             * back re-asserts solicitations (bt-pico rearm + lkey) */
+            if (wired_healthy && last_uart_rx_ms &&
+                now_ms_q - last_uart_rx_ms > 15000) {
+                fprintf(stderr, "pkdaemon: pico uart silent — marked dead\n");
+                wired_healthy = false;
+            }
+            /* a solicited-but-unconnected bt-pico link re-asserts
+             * BT_UP + bond/pairing every 15 s — covers frames lost
+             * during baud negotiation, pico reboots and host drops */
+            {
+                static uint64_t last_btp_up_ms;
+                if (btp_solicited && wired_healthy && !btp_host_connected &&
+                    now_ms_q - last_btp_up_ms > 15000) {
+                    last_btp_up_ms = now_ms_q;
+                    btp_push_up();
+                }
             }
         }
         udp_health_evaluate();

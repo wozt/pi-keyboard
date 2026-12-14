@@ -11,7 +11,9 @@ covers the host side with zero interaction:
   - polls the zero's /api/graph: a bt link "connecting"/"active" for
     our pc_id means the zero wants us — bounded discovery, then
     Pair + Trusted automatically (trusted is what lets the second hid
-    channel in without a prompt)
+    channel in without a prompt). covers both transports: "bt-zero"
+    advertises the aggregator name, "bt-pico" the same with a -pico
+    suffix (its own bdaddr, different OUI)
   - keeps the local adapter powered (survives reboots, no AutoEnable)
   - a usbip-virt link "connecting"/"active" for our pc_id means the
     zero exports a virtual device for us: usbip attach --tcp-port
@@ -112,16 +114,26 @@ def graph(cfg):
 
 
 def bt_wanted(g, cfg):
-    """solicited bt link for our pc? returns the advertised agg name."""
+    """solicited bt links for our pc → {advertised name: transport}.
+    None = graph unreachable (keep current state), {} = nothing wanted."""
     pc = cfg.get("pc_id")
     if g is None or not pc:
         return None
     names = {a["id"]: a.get("name", "") for a in g.get("aggregators", [])}
+    for k in ("fns", "functions", "devices"):
+        for a in g.get(k, []):
+            names.setdefault(a["id"], a.get("name", ""))
+    out = {}
     for l in g.get("links", []):
-        if (l.get("transport") == "bt-zero" and l.get("pc") == pc
-                and l.get("status") in ("connecting", "active")):
-            return names.get(l.get("src"), "")
-    return None
+        tr, status = l.get("transport"), l.get("status")
+        if l.get("pc") != pc or status not in ("connecting", "active"):
+            continue
+        base = names.get(l.get("src"), "")
+        if tr == "bt-zero" and base:
+            out[base] = tr
+        elif tr == "bt-pico" and base:
+            out[base + "-pico"] = tr
+    return out
 
 
 def uv_wanted(g, cfg):
@@ -163,12 +175,16 @@ class Bt:
         # the adapter stays powered unconditionally — a solicited
         # zero's outbound dial must find it listening at all times
         self.adapter_set("Powered", True)
-        name = bt_wanted(g, conf())
-        if name is None:
-            self.stop_discovery()
-            return True
-        dev = self.find(name)
-        if dev:
+        wanted = bt_wanted(g, conf())
+        if wanted is None:
+            return True                    # graph down — keep state
+        missing = False
+        for name in wanted:
+            dev = self.find(name)
+            if not dev:
+                missing = True
+                self.start_discovery(name)
+                continue
             path, props = dev
             if not props.get("Paired"):
                 print(f"pk-agent: pairing {path} ({name})", flush=True)
@@ -177,7 +193,7 @@ class Bt:
                                    "org.bluez.Device1").Pair()
                     print(f"pk-agent: paired {path}", flush=True)
                 except dbus.DBusException as e:
-                    # stale host-side key vs a reborn zero — forget and
+                    # stale host-side key vs a reborn device — forget and
                     # let the next tick rediscover + pair cleanly
                     print(f"pk-agent: pair failed ({e}) — forgetting", flush=True)
                     try:
@@ -185,23 +201,37 @@ class Bt:
                             .RemoveDevice(dbus.ObjectPath(path))
                     except dbus.DBusException:
                         pass
-            elif not props.get("Trusted"):
+                    missing = True
+                continue
+            if not props.get("Trusted"):
                 self.props(path).Set("org.bluez.Device1", "Trusted",
                                      dbus.Boolean(True))
                 print(f"pk-agent: trusted {path}", flush=True)
+            if not props.get("Connected"):
+                # the devices dial us, but a host-side connect nudge
+                # heals links stuck after a device/power bounce
+                try:
+                    dbus.Interface(self.bus.get_object("org.bluez", path),
+                                   "org.bluez.Device1").Connect()
+                except dbus.DBusException:
+                    pass
+        if not missing:
             self.stop_discovery()
-        else:
-            self.start_discovery(name)
         return True
 
     def find(self, name):
         om = dbus.Interface(self.bluez, "org.freedesktop.DBus.ObjectManager")
+        # the oui shortcut only applies to the zero's own radio — the
+        # pico advertises on its own bdaddr (different oui), matched
+        # purely by name
+        oui_ok = not name.endswith("-pico")
         for path, ifaces in om.GetManagedObjects().items():
             props = ifaces.get("org.bluez.Device1")
             if not props or "/hci0/" not in str(path):
                 continue
             if (props.get("Name") == name or props.get("Alias") == name
-                    or str(props.get("Address", "")).startswith(RPI_OUI)):
+                    or (oui_ok and str(props.get("Address", ""))
+                        .startswith(RPI_OUI))):
                 return str(path), props
         return None
 

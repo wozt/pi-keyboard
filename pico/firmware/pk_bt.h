@@ -15,6 +15,7 @@ void pk_bt_init(void);
 void pk_bt_up(const char *seed, const char *name, const char *target);
 void pk_bt_down(void);
 void pk_bt_pair(uint8_t seconds);
+void pk_bt_lkey(const uint8_t *addr_key_type, size_t len);  /* [6][16][1] push */
 void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len);
 bool pk_bt_connected(void);
 bool pk_bt_armed(void);
@@ -22,6 +23,6 @@ void pk_bt_poll(void);
 void pk_bt_core1_step(void);   /* core1 only: drain commands + cyw43 poll */
 uint8_t pk_bt_state_diag(void); /* packed diag byte for GET_STATUS */
 uint8_t pk_bt_ring_diag(void);  /* cmd ring head/tail for GET_STATUS */
-void pk_bt_conn_diag(uint8_t out[4]); /* conn diag quad for GET_STATUS */
+void pk_bt_conn_diag(uint8_t out[6]); /* conn diag for GET_STATUS */
 
 #endif

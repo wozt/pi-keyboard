@@ -285,7 +285,7 @@ static void send_capabilities(uint16_t sequence) {
 }
 
 static void send_status(uint16_t sequence) {
-    uint8_t payload[36];
+    uint8_t payload[40];
     memset(payload, 0, sizeof(payload));
     payload[0] = tud_mounted() ? 1u : 0u;
     payload[1] = tud_hid_n_ready(HID_INSTANCE_KEYBOARD) ? 1u : 0u;
@@ -535,6 +535,9 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             break;
         case PK_MSG_BT_PAIR:
             pk_bt_pair(frame->payload_len >= 1 ? frame->payload[0] : 60);
+            break;
+        case PK_MSG_BT_LKEY:
+            pk_bt_lkey(frame->payload, frame->payload_len);
             break;
         case PK_MSG_HID_RELEASE_ALL:
             release_all_controls();

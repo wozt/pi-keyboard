@@ -9,10 +9,12 @@
  * over through an spsc ring. core0 never touches the chip while
  * emitting hid over usb.
  *
- * flash: no tlv/link-key persistence — the flash bank writes via
- * flash_safe_execute (multicore lockout) which deadlocks against
- * core1's cyw43 traffic (see PK_UPDATE_SCRATCH_MAGIC history). a pico
- * reboot costs one re-pair on the host; session keys are in memory. */
+ * flash: no tlv — the flash bank writes via flash_safe_execute
+ * (multicore lockout) which deadlocks against core1's cyw43 traffic
+ * (see PK_UPDATE_SCRATCH_MAGIC history). persistence lives on the
+ * zero instead: learned keys go up as PK_MSG_BT_LKEY_RPT and come back
+ * down as PK_MSG_BT_LKEY on the next arm — a pico reboot keeps the
+ * host bond intact. */
 
 #include "pk_bt.h"
 #include "pk_protocol.h"
@@ -56,6 +58,15 @@ static bd_addr_t want_host;
 static volatile bool have_want_host;
 static volatile bool host_secured;   /* auth+encrypt done on the live acl */
 static uint32_t next_dial_ms;
+static const btstack_link_key_db_t *lk_db;
+/* pairing window: PK_MSG_BT_PAIR opens discoverable for N seconds, a
+ * hid open or the deadline closes it — the zero owns the radio's
+ * discoverable policy and re-opens windows as needed */
+static uint32_t disc_until_ms;
+static volatile bool bond_known;     /* a link key was pushed or learned */
+/* newly learned link key, core1 -> core0 single slot for uart report */
+static volatile bool rpt_pending;
+static volatile uint8_t rpt[23];     /* [bd_addr 6][key 16][type 1] */
 
 static uint16_t hid_cid;
 /* connection diagnostics exported via GET_STATUS[32..35] */
@@ -63,6 +74,10 @@ static volatile uint8_t diag_hid_subevent;   /* last hid meta subevent */
 static volatile uint8_t diag_hid_status;     /* last opened/closed status */
 static volatile uint8_t diag_disconnect;     /* last hci disconnect reason */
 static volatile uint8_t diag_hci_event;      /* last non-hid hci event */
+static volatile uint8_t diag_lkey_cmds;      /* BT_LKEY cmds seen on core1 */
+static volatile uint8_t diag_lkey_set;       /* keys actually put into lk_db */
+static volatile uint8_t diag_scan_enable;    /* chip-readback of scan_enable */
+static uint32_t next_scan_probe_ms;
 static uint8_t sdp_buffer[1600];
 static uint8_t device_id_buffer[200];
 static char bt_name[48];
@@ -99,6 +114,10 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
     (void)channel; (void)packet_size;
     if (packet_type != HCI_EVENT_PACKET) return;
     diag_hci_event = hci_event_packet_get_type(packet);
+    if (diag_hci_event == HCI_EVENT_COMMAND_COMPLETE &&
+        packet_size >= 7 &&
+        little_endian_read_16(packet, 3) == 0x0c19)   /* Read_Scan_Enable */
+        diag_scan_enable = packet[6];
     switch (diag_hci_event) {
         case BTSTACK_EVENT_STATE:
             hci_working = btstack_event_state_get_state(packet) == HCI_STATE_WORKING;
@@ -114,6 +133,20 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
             if (hci_event_authentication_complete_get_status(packet) == 0)
                 host_secured = true;
             next_dial_ms = 0;
+            break;
+        case HCI_EVENT_LINK_KEY_NOTIFICATION:
+            /* no generated getter in this btstack — classic layout is
+             * [evt,len,bd_addr(6),link_key(16),key_type(1)]; the wire
+             * address is lsb-first, bd_addr_t is msb-first */
+            if (packet_size >= 25 && !rpt_pending) {
+                uint8_t tmp[23];
+                reverse_bd_addr(packet + 2, tmp);
+                memcpy(tmp + 6, packet + 8, 17);
+                memcpy((void *)rpt, tmp, 23);
+                __dmb();
+                rpt_pending = true;
+            }
+            bond_known = true;
             break;
         case HCI_EVENT_USER_CONFIRMATION_REQUEST: {
             bd_addr_t addr;
@@ -141,6 +174,8 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
                     }
                     hid_cid = hid_subevent_connection_opened_get_hid_cid(packet);
                     host_connected = true;
+                    disc_until_ms = 0;
+                    gap_discoverable_control(0);
                     break;
                 case HID_SUBEVENT_CONNECTION_CLOSED:
                     host_connected = false;
@@ -176,8 +211,11 @@ static void pk_bt_stack_init(void) {
     watchdog_hw->scratch[3] = 4;
     /* in-memory link key db — required for classic bonding (ssp stores
      * the session link key; without a db the host's l2cap auth fails
-     * and it drops the link right after acl up). reboot = re-pair. */
-    hci_set_link_key_db(btstack_link_key_db_memory_instance());
+     * and it drops the link right after acl up). keys are mirrored to
+     * the zero over uart (PK_MSG_BT_LKEY_RPT) and pushed back in on
+     * the next BT_UP (PK_MSG_BT_LKEY) — persistence lives daemon-side */
+    lk_db = btstack_link_key_db_memory_instance();
+    hci_set_link_key_db(lk_db);
     hci_set_chipset(btstack_chipset_cyw43_instance());
     watchdog_hw->scratch[3] = 5;
 
@@ -193,6 +231,11 @@ static void pk_bt_stack_init(void) {
      * compare a pin */
     gap_set_security_level(LEVEL_2);
     hci_set_inquiry_mode(INQUIRY_MODE_RSSI_AND_EIR);
+    /* bondable: without it hci.c caches the negotiated link key in
+     * conn but NEVER stores it to the link key db — every later
+     * authentication would redo full ssp and hosts refuse duplicate
+     * pairings (observed: negative user-confirmation reply) */
+    gap_set_bondable_mode(1);
     gap_ssp_set_io_capability(SSP_IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
     gap_ssp_set_authentication_requirement(
         SSP_IO_AUTHREQ_MITM_PROTECTION_NOT_REQUIRED_GENERAL_BONDING);
@@ -289,7 +332,28 @@ void pk_bt_core1_step(void) {
                 }
                 break;
             case PK_MSG_BT_PAIR:
-                if (bt_inited && bt_armed) gap_discoverable_control(1);
+                diag_lkey_cmds |= 0x80;   /* pair cmd seen */
+                if (bt_inited && bt_armed && !host_connected) {
+                    gap_discoverable_control(1);
+                    disc_until_ms = to_ms_since_boot(get_absolute_time()) +
+                                    (c.len >= 1 && c.data[0] ? c.data[0] : 60) * 1000u;
+                }
+                break;
+            case PK_MSG_BT_LKEY:
+                /* the zero hands back a previously reported link key so
+                 * a host re-bond survives a pico reboot */
+                diag_lkey_cmds++;
+                if (bt_inited && lk_db && c.len >= 23) {
+                    bd_addr_t a;
+                    link_key_t k;
+                    memcpy(a, (const void *)c.data, 6);
+                    memcpy(k, (const void *)c.data + 6, 16);
+                    lk_db->put_link_key(a, k, (link_key_type_t)c.data[22]);
+                    bond_known = true;
+                    diag_lkey_set++;
+                    gap_discoverable_control(0);
+                    disc_until_ms = 0;
+                }
                 break;
             case PK_MSG_BT_HID:
                 if (bt_inited && host_connected && hid_cid && c.len >= 2 &&
@@ -310,14 +374,36 @@ void pk_bt_core1_step(void) {
         cmd_tail = (cmd_tail + 1) % BT_CMD_RING;
     }
     if (bt_inited) cyw43_arch_poll();
-    /* re-dial the known host until the hid link is up: secure the acl
-     * first (bluez refuses hid psm on an unauthenticated link), then
-     * open the hid channels */
+    /* probe the controller's real scan_enable every ~3s — tells us the
+     * write actually landed (readback is the only truth on-air) */
+    if (bt_inited && hci_working) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if ((int32_t)(now - next_scan_probe_ms) >= 0) {
+            next_scan_probe_ms = now + 3000;
+            /* force-wanted value, then read it back next tick */
+            static const uint8_t wr_scan[] = {0x1a, 0x0c, 0x01, 0x03};
+            static const uint8_t rd_scan[] = {0x19, 0x0c, 0x00};
+            if (disc_until_ms || bt_armed)
+                hci_send_cmd_packet((uint8_t *)wr_scan, sizeof(wr_scan));
+            hci_send_cmd_packet((uint8_t *)rd_scan, sizeof(rd_scan));
+        }
+    }
+    /* close the pairing window at its deadline */
+    if (disc_until_ms &&
+        (int32_t)(to_ms_since_boot(get_absolute_time()) - disc_until_ms) >= 0) {
+        disc_until_ms = 0;
+        gap_discoverable_control(0);
+    }
+    /* re-dial the host until the hid link is up: secure the acl first
+     * (bluez refuses hid psm on an unauthenticated link), then open the
+     * hid channels. also doubles as the pairing path — an incoming hid
+     * connect makes bluez start bonding, which the companion agent
+     * auto-accepts. */
     if (bt_inited && hci_working && want_armed && have_want_host &&
         !host_connected && !hid_cid) {
         uint32_t now = to_ms_since_boot(get_absolute_time());
         if ((int32_t)(now - next_dial_ms) >= 0) {
-            next_dial_ms = now + 2000;
+            next_dial_ms = now + 4000;
             hci_connection_t *conn =
                 hci_connection_for_bd_addr_and_type(want_host, BD_ADDR_TYPE_ACL);
             if (conn && !host_secured) {
@@ -356,8 +442,12 @@ void pk_bt_down(void) {
 }
 
 void pk_bt_pair(uint8_t seconds) {
-    (void)seconds;
-    pk_bt_post(PK_MSG_BT_PAIR, NULL, 0);
+    pk_bt_post(PK_MSG_BT_PAIR, &seconds, 1);
+}
+
+void pk_bt_lkey(const uint8_t *addr_key_type, size_t len) {
+    if (addr_key_type && len >= 23)
+        pk_bt_post(PK_MSG_BT_LKEY, addr_key_type, 23);
 }
 
 void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len) {
@@ -376,6 +466,13 @@ void pk_bt_poll(void) {
         state_sent = cur;
         uint8_t b = cur ? 1 : 0;
         pk_uart_send(PK_MSG_BT_STATE, 0, &b, 1);
+    }
+    if (rpt_pending) {
+        uint8_t b[23];
+        memcpy(b, (const void *)rpt, 23);
+        __dmb();
+        rpt_pending = false;
+        pk_uart_send(PK_MSG_BT_LKEY_RPT, 0, b, 23);
     }
 }
 
@@ -399,10 +496,21 @@ uint8_t pk_bt_ring_diag(void) {
                ? (uint8_t)watchdog_hw->scratch[3]
                                         : (uint8_t)((cmd_head & 0x0f) | ((cmd_tail & 0x0f) << 4));
 }
-/* connection diag quad for GET_STATUS[32..35] */
-void pk_bt_conn_diag(uint8_t out[4]) {
+/* connection diag for GET_STATUS[32..37] */
+void pk_bt_conn_diag(uint8_t out[6]) {
     out[0] = diag_hci_event;
     out[1] = diag_hid_subevent;
     out[2] = diag_hid_status;
     out[3] = diag_disconnect;
+    out[4] = diag_lkey_cmds;
+    /* lk lookup for the wanted host: tells whether the pushed key is
+     * actually retrievable (addr-order bugs would show here) */
+    out[5] = diag_lkey_set ? 2 : 0;
+    if (disc_until_ms) out[5] |= 4;
+    if (bond_known) out[5] |= 8;
+    out[5] |= diag_scan_enable << 4;
+    if (lk_db && have_want_host) {
+        link_key_t k; link_key_type_t t;
+        if (lk_db->get_link_key(want_host, k, &t)) out[5] |= 1;
+    }
 }
