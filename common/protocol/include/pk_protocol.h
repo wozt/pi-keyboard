@@ -44,6 +44,7 @@ extern "C" {
  * loss/recovery, and the daemon can order a voluntary release-all */
 #define PK_MSG_HID_SYNC_REQUEST 0x15u  /* pico -> zero: send back the full state */
 #define PK_MSG_HID_RELEASE_ALL 0x16u   /* zero -> pico: release all controls */
+#define PK_MSG_HID_GAMEPAD 0x17u       /* zero -> pico: [aggregate id][16B HID gamepad] */
 #define PK_MSG_UPDATE_BEGIN 0x20u
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u

@@ -850,8 +850,14 @@ struct pk_backend {
 
 static int backend_usb_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
                             const uint8_t *payload, size_t len) {
-    (void)pc_index; (void)ep; (void)udp_type;
-    if (udp_type == PKR_TYPE_GAMEPAD) return -1; /* Pico protocol untouched */
+    (void)pc_index; (void)ep;
+    /* The Pico owns eight HID gamepad interfaces, indexed by the logical
+     * aggregator id carried as the first byte. */
+    if (udp_type == PKR_TYPE_GAMEPAD) {
+        if (len != PKGP_REPORT_LEN + 1) return -1;
+        send_frame(PK_MSG_HID_GAMEPAD, payload, (uint16_t)len);
+        return 0;
+    }
     send_frame(uart_msg, payload, (uint16_t)len);
     return 0;
 }
@@ -871,6 +877,11 @@ static int backend_bt_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_t
     if (udp_type == PKR_TYPE_KEYBOARD) btype = 1;
     else if (udp_type == PKR_TYPE_CONSUMER) btype = 2;
     else if (udp_type == PKR_TYPE_MOUSE) btype = 3;
+    /* [aggregate id][16B report]; pkbt turns the id into HID report-id 4..11. */
+    else if (udp_type == PKR_TYPE_GAMEPAD) {
+        if (len != PKGP_REPORT_LEN + 1) return -1;
+        btype = 4;
+    }
     else return 0;
     bt_send_report(btype, payload, len);
     return 0;
@@ -3193,6 +3204,11 @@ static void engine_recompile(void) {
             for (int j = 0; j < m->pc_count; j++)
                 if (m->pc[j].active && !strcmp(m->pc[j].id, router.pc[i].id))
                     env.usb_owner_pc = j;
+    /* A virtual gadget is a local resource: arm it from the persisted link
+     * before projecting health, otherwise a cold boot deadlocks with
+     * "not ready" preventing the very link that would create it. */
+    uv_solicit_sync();
+    env.usbip_virt_ready = uv_ready() ? 1 : 0;
     pkm_project(m, &env);
 
     static const int pkt_to_rt[PKT_COUNT] = {
@@ -3278,11 +3294,16 @@ static void engine_recompile(void) {
         }
     }
 
-    /* endpoints not referenced by a link → disabled: no
-     * invisible route may exist */
+    /* Endpoints not referenced by a link are disabled.  usbip-real is a
+     * deliberate exception: it is a persistent, passive export socket, not
+     * a HID stream, so hiding it on every routing recompute made its graph
+     * point flicker/disappear. */
     for (int pi = 0; pi < router.pc_count; pi++)
         for (int e = 0; e < router.pc[pi].ep_count; e++)
-            router.pc[pi].ep[e].enabled = ep_used[pi][e] ? 1 : 0;
+            router.pc[pi].ep[e].enabled =
+                (ep_used[pi][e] ||
+                 (router.pc[pi].ep[e].type == PKRT_USBIP &&
+                  router.pc[pi].ep[e].usbip_real)) ? 1 : 0;
 
     /* evdev inputs → aggregators: an event only feeds
      * aggregators whose corresponding function is an input */

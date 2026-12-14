@@ -74,23 +74,64 @@ static uint8_t const desc_hid_report_mouse[] = {
     TUD_HID_REPORT_DESC_MOUSE()
 };
 
+/* 32 buttons, four signed sticks and two unsigned triggers.  The wire
+ * representation is shared with pkgp_report: 4 + 4*2 + 2*2 = 16 bytes. */
+static uint8_t const desc_hid_report_gamepad[] = {
+    HID_USAGE_PAGE(HID_USAGE_PAGE_DESKTOP),
+    HID_USAGE(HID_USAGE_DESKTOP_GAMEPAD),
+    HID_COLLECTION(HID_COLLECTION_APPLICATION),
+        HID_USAGE_PAGE(HID_USAGE_PAGE_BUTTON),
+        HID_USAGE_MIN(1), HID_USAGE_MAX(32),
+        HID_LOGICAL_MIN(0), HID_LOGICAL_MAX(1),
+        HID_REPORT_COUNT(32), HID_REPORT_SIZE(1),
+        HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+        HID_USAGE_PAGE(HID_USAGE_PAGE_DESKTOP),
+        HID_USAGE(HID_USAGE_DESKTOP_X), HID_USAGE(HID_USAGE_DESKTOP_Y),
+        HID_USAGE(HID_USAGE_DESKTOP_RX), HID_USAGE(HID_USAGE_DESKTOP_RY),
+        HID_LOGICAL_MIN_N(0x8001, 2), HID_LOGICAL_MAX_N(0x7fff, 2),
+        HID_REPORT_COUNT(4), HID_REPORT_SIZE(16),
+        HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+        HID_USAGE(HID_USAGE_DESKTOP_Z), HID_USAGE(HID_USAGE_DESKTOP_RZ),
+        HID_LOGICAL_MIN(0), HID_LOGICAL_MAX_N(0xffff, 2),
+        HID_REPORT_COUNT(2), HID_REPORT_SIZE(16),
+        HID_INPUT(HID_DATA | HID_VARIABLE | HID_ABSOLUTE),
+    HID_COLLECTION_END
+};
+
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
     if (instance == 0) return desc_hid_report_keyboard;
     if (instance == 1) return desc_hid_report_consumer;
-    return desc_hid_report_mouse;
+    if (instance == 2) return desc_hid_report_mouse;
+    return desc_hid_report_gamepad;
 }
 
 enum {
     ITF_NUM_HID_KEYBOARD,
     ITF_NUM_HID_CONSUMER,
     ITF_NUM_HID_MOUSE,
+    ITF_NUM_HID_GAMEPAD0,
+    ITF_NUM_HID_GAMEPAD1,
+    ITF_NUM_HID_GAMEPAD2,
+    ITF_NUM_HID_GAMEPAD3,
+    ITF_NUM_HID_GAMEPAD4,
+    ITF_NUM_HID_GAMEPAD5,
+    ITF_NUM_HID_GAMEPAD6,
+    ITF_NUM_HID_GAMEPAD7,
     ITF_NUM_TOTAL
 };
 
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 3 * TUD_HID_DESC_LEN)
+#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 11 * TUD_HID_DESC_LEN)
 #define EPNUM_HID_KEYBOARD 0x81u
 #define EPNUM_HID_CONSUMER 0x82u
 #define EPNUM_HID_MOUSE 0x83u
+#define EPNUM_HID_GAMEPAD0 0x84u
+#define EPNUM_HID_GAMEPAD1 0x85u
+#define EPNUM_HID_GAMEPAD2 0x86u
+#define EPNUM_HID_GAMEPAD3 0x87u
+#define EPNUM_HID_GAMEPAD4 0x88u
+#define EPNUM_HID_GAMEPAD5 0x89u
+#define EPNUM_HID_GAMEPAD6 0x8au
+#define EPNUM_HID_GAMEPAD7 0x8bu
 
 static uint8_t const desc_configuration[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
@@ -99,7 +140,23 @@ static uint8_t const desc_configuration[] = {
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_CONSUMER, 0, HID_ITF_PROTOCOL_NONE,
                        sizeof(desc_hid_report_consumer), EPNUM_HID_CONSUMER, CFG_TUD_HID_EP_BUFSIZE, 1),
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_MOUSE, 0, HID_ITF_PROTOCOL_MOUSE,
-                       sizeof(desc_hid_report_mouse), EPNUM_HID_MOUSE, CFG_TUD_HID_EP_BUFSIZE, 1)
+                       sizeof(desc_hid_report_mouse), EPNUM_HID_MOUSE, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD0, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD0, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD1, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD1, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD2, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD2, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD3, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD3, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD4, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD4, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD5, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD5, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD6, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD6, CFG_TUD_HID_EP_BUFSIZE, 1),
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD7, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD7, CFG_TUD_HID_EP_BUFSIZE, 1)
 };
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {

@@ -99,4 +99,4 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
 endfunction()
 
 add_pk_firmware(pk_firmware_0001a "PI-KEYBOARD 0001-A" 1 0 FALSE)
-add_pk_firmware(pk_firmware_0001b "PI-KEYBOARD 0001-B" 1 4 TRUE)
+add_pk_firmware(pk_firmware_0001b "PI-KEYBOARD 0001-C" 1 5 TRUE)

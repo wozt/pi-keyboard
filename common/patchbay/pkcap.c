@@ -12,10 +12,10 @@ static const uint8_t fn_matrix[PKFN_COUNT][PKT_COUNT] = {
     [PKFN_KEYBOARD] = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
     [PKFN_MOUSE]    = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
     [PKFN_CONSUMER] = { PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED, PKS_TESTED },
-    /* Pico and Bluetooth descriptors are intentionally not extended here.
-     * UDP is a real uinput gamepad receiver; virtual USB/IP has an HID
-     * gamepad function.  Hardware confirmation remains separate. */
-    [PKFN_GAMEPAD]  = { PKS_PLANNED, PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_PLANNED, PKS_TESTED },
+    /* All logical transports now have a gamepad descriptor/data path.
+     * Hardware validation remains a deployment concern, not a reason to
+     * silently remove a configured route from the patchbay. */
+    [PKFN_GAMEPAD]  = { PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_IMPLEMENTED, PKS_TESTED },
     [PKFN_JOYSTICK] = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED },
     [PKFN_WHEEL]    = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED },
     [PKFN_TABLET]   = { PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_PLANNED, PKS_TESTED },

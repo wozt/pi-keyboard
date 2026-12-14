@@ -30,6 +30,9 @@
 #define HID_INSTANCE_KEYBOARD 0u
 #define HID_INSTANCE_CONSUMER 1u
 #define HID_INSTANCE_MOUSE 2u
+#define HID_INSTANCE_GAMEPAD0 3u
+#define HID_GAMEPADS 8u
+#define PK_GAMEPAD_REPORT_LEN 16u
 /* no hold timeout: the absence of uart traffic is never a
  * release instruction — a valid hid state stays stable
  * indefinitely. state resync is explicit:
@@ -61,6 +64,8 @@ static uint8_t mouse_report[4];   /* buttons, dx, dy, wheel - boot mouse */
 static bool mouse_dirty;
 static bool mouse_active;
 static bool consumer_dirty;
+static uint8_t gamepad_report[HID_GAMEPADS][PK_GAMEPAD_REPORT_LEN];
+static bool gamepad_dirty[HID_GAMEPADS];
 static uint32_t last_hid_rx_us;
 static uint32_t last_link_rx_us;    /* any valid uart frame received */
 static bool peer_seen;
@@ -177,6 +182,10 @@ static void release_all_controls(void) {
     memset(mouse_report, 0, sizeof(mouse_report));
     mouse_dirty = true;
     mouse_active = false;
+    for (unsigned i = 0; i < HID_GAMEPADS; i++) {
+        memset(gamepad_report[i], 0, sizeof(gamepad_report[i]));
+        gamepad_dirty[i] = true;
+    }
     hid_timeouts++;
 }
 
@@ -227,6 +236,12 @@ static void hid_pump(void) {
                                    (int8_t)mouse_report[3], 0)) {
             mouse_dirty = false;
         }
+    }
+    for (unsigned i = 0; i < HID_GAMEPADS; i++) {
+        uint8_t instance = HID_INSTANCE_GAMEPAD0 + i;
+        if (gamepad_dirty[i] && tud_hid_n_ready(instance) &&
+            tud_hid_n_report(instance, 0, gamepad_report[i], PK_GAMEPAD_REPORT_LEN))
+            gamepad_dirty[i] = false;
     }
 }
 
@@ -391,6 +406,19 @@ static void handle_consumer_report(const pk_frame_t *frame) {
     consumer_active = pk_get_u16le(frame->payload) != 0;
 }
 
+static void handle_gamepad_report(const pk_frame_t *frame) {
+    if (frame->payload_len != PK_GAMEPAD_REPORT_LEN + 1 ||
+        frame->payload[0] >= HID_GAMEPADS) {
+        rx_errors++;
+        return;
+    }
+    uint8_t id = frame->payload[0];
+    hid_reports++;
+    last_hid_rx_us = time_us_32();
+    memcpy(gamepad_report[id], frame->payload + 1, PK_GAMEPAD_REPORT_LEN);
+    gamepad_dirty[id] = true;
+}
+
 static uint8_t keyboard_leds;
 
 static void handle_frame(void *context, const pk_frame_t *frame) {
@@ -461,6 +489,9 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             break;
         case PK_MSG_HID_MOUSE:
             handle_mouse_report(frame);
+            break;
+        case PK_MSG_HID_GAMEPAD:
+            handle_gamepad_report(frame);
             break;
         case PK_MSG_HID_RELEASE_ALL:
             release_all_controls();

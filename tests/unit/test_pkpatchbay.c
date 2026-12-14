@@ -172,7 +172,7 @@ int main(void)
                           "192.168.2.50:7210", 1, reason, sizeof(reason));
     CK(rc >= 0, "gamepad aggregator→udp accepted");
     rc = pkm_agg_link_validate(&m, pads_i, PKT_USB_PICO, pc2, 0, "", reason, sizeof(reason));
-    CK(rc == PKL_ERR_PLANNED, "gamepad aggregator→Pico refused (firmware unchanged)");
+    CK(rc == PKL_OK, "gamepad aggregator→Pico accepted");
 
     /* --- projection: the graph decides real routes --- */
     struct pkmodel m2;
@@ -229,12 +229,11 @@ int main(void)
                            .selected_pc = p2a };
     memset(env.agg_manual_tr, -1, sizeof(env.agg_manual_tr));
     pkm_project(&m2, &env);
-    /* USB owns kbd/mouse; the gamepad simultaneously uses UDP because
-     * Pico deliberately has no gamepad protocol. */
+    /* Pico owns every supported composite function, including gamepad. */
     CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico→pc1 active (best priority)");
-    CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp→pc1 active for gamepad");
-    CK((m2.link[0].route_kinds & (1u << PKFN_GAMEPAD)) == 0, "Pico excludes gamepad");
-    CK(m2.link[1].route_kinds == (1u << PKFN_GAMEPAD), "UDP carries gamepad only");
+    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp→pc1 standby behind Pico");
+    CK(m2.link[0].route_kinds & (1u << PKFN_GAMEPAD), "Pico carries gamepad");
+    CK(m2.link[1].route_kinds == 0, "UDP is not duplicated in auto mode");
     CK(m2.link[2].pstatus == PKLS_UNAVAILABLE, "bt→pc1 unavailable (not connected)");
     /* the non-selected pc's link waits — no emission to pc2 */
     CK(m2.link[3].pstatus == PKLS_STANDBY, "agg2→pc2 waits (pc not selected)");
@@ -248,7 +247,7 @@ int main(void)
     env.usb_healthy = 1;
     pkm_project(&m2, &env);
     CK(m2.link[0].pstatus == PKLS_ACTIVE, "pico back = active (failback)");
-    CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp remains active for gamepad");
+    CK(m2.link[1].pstatus == PKLS_STANDBY, "udp returns to standby behind Pico");
 
     /* usb plugged to the other pc: pc1's pico link drops, udp replaces */
     env.usb_owner_pc = p2b;
