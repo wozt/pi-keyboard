@@ -263,7 +263,7 @@ function pbRender(){
     const linkedTr=new Set((d.links||[]).filter(l=>l.pc===pc.id).map(l=>l.transport));
     const caps=pc.caps||{};
     const rows=[];
-    for(const tr of['usb-pico','udp-zero','usbip-virt','bt-zero','usbip-real','bt-pico']){
+    for(const tr of['usb-pico','udp-zero','usbip-virt','bt-zero','bt-pico','usbip-real']){
       const c=caps[tr]||{s:'unknown',why:''};
       const usable=['unconfigured','disconnected','available','active'].includes(c.s);
       const show=usable||c.s==='error'||linkedTr.has(tr);

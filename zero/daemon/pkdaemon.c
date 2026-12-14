@@ -137,12 +137,12 @@ static bool shortcut_enabled = true;
 /* pause+Fn (f1..f9): pc selection — moves the logical selection
  * (active_pc) and the usb cable binding together.
  * pause+N (1..9): protocol selection on the selected pc —
- * 1=usb 2=udp 3=usbip-virt 4=usbip-real(toggle) 5=bt-zero 6=bt-pico,
+ * 1=usb 2=udp 3=usbip-virt 4=bt-zero 5=bt-pico 6=usbip-real(toggle),
  * 7..9 reserved.
  * pause+a: back to automatic priority. */
 static const int8_t sc_tr_map[9] = {
-    PKT_USB_PICO, PKT_UDP_ZERO, PKT_USBIP_VIRT, PKT_USBIP_REAL,
-    PKT_BT_ZERO, PKT_BT_PICO, -1, -1, -1,
+    PKT_USB_PICO, PKT_UDP_ZERO, PKT_USBIP_VIRT, PKT_BT_ZERO,
+    PKT_BT_PICO, PKT_USBIP_REAL, -1, -1, -1,
 };
 static char sc_pc[12][64] = {
     "pause+f1", "pause+f2", "pause+f3", "pause+f4", "pause+f5",
