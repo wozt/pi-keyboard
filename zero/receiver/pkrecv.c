@@ -107,9 +107,14 @@ static int create_gamepad_uinput(int id) {
 static void apply_gamepad(int id, const uint8_t *wire) {
     if (id < 0 || id >= PKRECV_MAX_GAMEPADS) return;
     struct recv_gamepad *g = &gamepads[id];
-    if (g->fd < 0 && (g->fd = create_gamepad_uinput(id)) < 0) { perror("create gamepad uinput"); return; }
     struct pkgp_report next;
     pkgp_decode(&next, wire);
+    /* Neutralization is broadcast to every possible logical id during a
+     * topology change.  It must release an existing virtual pad, but must
+     * not materialize eight phantom controllers on a fresh receiver. */
+    if (g->fd < 0 && !next.buttons && !next.lx && !next.ly && !next.rx &&
+        !next.ry && !next.lt && !next.rt) return;
+    if (g->fd < 0 && (g->fd = create_gamepad_uinput(id)) < 0) { perror("create gamepad uinput"); return; }
     static const uint16_t buttons[] = { BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST,
         BTN_TL, BTN_TR, BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_MODE,
         BTN_THUMBL, BTN_THUMBR, BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT };
