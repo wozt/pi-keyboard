@@ -21,7 +21,7 @@ void uv_wanted(bool want, const char *prod_name);
 /* armed and writable: gadget bound + hidg channels open */
 bool uv_ready(void);
 
-/* kind: 0 keyboard, 1 consumer, 2 mouse, 3..10 independent gamepads.
+/* kind: 0 keyboard, 1 consumer, 2 mouse, 3 gamepad.
  * Returns 0 on write, -1 if not armed/write failed. */
 int uv_emit(int kind, const uint8_t *payload, size_t len);
 

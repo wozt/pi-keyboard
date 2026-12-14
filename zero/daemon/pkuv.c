@@ -72,20 +72,17 @@ struct uv_fn {                    /* one /dev/hidgN channel per kind */
     int            protocol, subclass, report_length;
     const uint8_t *desc; size_t   desc_len;
 };
-#define UV_GAMEPADS 8
+#define UV_GAMEPADS 1
 #define UV_FN_COUNT (3 + UV_GAMEPADS)
 static const struct uv_fn UV_FNS[UV_FN_COUNT] = {
     { "hid.usb0", 1, 1, 17, UV_DESC_KBD,   sizeof(UV_DESC_KBD)   },
     { "hid.usb1", 0, 0,  2, UV_DESC_CONS,  sizeof(UV_DESC_CONS)  },
     { "hid.usb2", 2, 0,  4, UV_DESC_MOUSE, sizeof(UV_DESC_MOUSE) },
+    /* f_hid exposes only four instances on the Zero kernel.  A composite
+     * virtual device therefore has one logical gamepad function; the
+     * patchbay's normal one-PC route guarantees it is not mixed with an
+     * unrelated active gamepad aggregate. */
     { "hid.usb3", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
-    { "hid.usb4", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
-    { "hid.usb5", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
-    { "hid.usb6", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
-    { "hid.usb7", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
-    { "hid.usb8", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
-    { "hid.usb9", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
-    { "hid.usb10",0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
 };
 
 static struct {

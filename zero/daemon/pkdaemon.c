@@ -893,14 +893,16 @@ static int backend_usbip_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t ud
     struct pkrt_pc *pc = &router.pc[pc_index];
     if (ep < 0 || ep >= pc->ep_count) return -1;
     if (pc->ep[ep].usbip_real) return -1;     /* usbip-real: step E */
-    /* virt: gamepad payload starts with its logical aggregator id. */
+    /* The Zero's f_hid kernel has four function slots, so the virtual
+     * composite exposes one gamepad function.  The aggregate id remains in
+     * the daemon/UDP protocol but is not part of the HID report. */
     int kind;
     if (udp_type == PKR_TYPE_KEYBOARD)       kind = 0;
     else if (udp_type == PKR_TYPE_CONSUMER)  kind = 1;
     else if (udp_type == PKR_TYPE_MOUSE)     kind = 2;
     else if (udp_type == PKR_TYPE_GAMEPAD) {
         if (len != PKGP_REPORT_LEN + 1) return -1;
-        return uv_emit(3 + payload[0], payload + 1, len - 1);
+        return uv_emit(3, payload + 1, len - 1);
     }
     else return 0;
     return uv_emit(kind, payload, len);
