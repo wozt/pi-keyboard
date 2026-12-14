@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "pkrecv_core.h"
+#include "../../common/gamepad/pkgamepad.h"
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -72,6 +73,62 @@ static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     ev.code = code;
     ev.value = val;
     if (write(fd, &ev, sizeof(ev)) != sizeof(ev)) perror("write event");
+}
+
+#define PKRECV_MAX_GAMEPADS 8
+struct recv_gamepad { int fd; struct pkgp_report state; };
+static struct recv_gamepad gamepads[PKRECV_MAX_GAMEPADS];
+
+static int create_gamepad_uinput(int id) {
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) fd = open("/dev/input/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    static const uint16_t buttons[] = { BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST,
+        BTN_TL, BTN_TR, BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_MODE,
+        BTN_THUMBL, BTN_THUMBR, BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT };
+    static const uint16_t axes[] = { ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ };
+    ioctl(fd, UI_SET_EVBIT, EV_KEY); ioctl(fd, UI_SET_EVBIT, EV_ABS); ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) ioctl(fd, UI_SET_KEYBIT, buttons[i]);
+    for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) ioctl(fd, UI_SET_ABSBIT, axes[i]);
+    struct uinput_setup us = {0};
+    snprintf(us.name, sizeof(us.name), "PK Gamepad %d", id + 1);
+    us.id.bustype = BUS_VIRTUAL; us.id.vendor = 0x1209; us.id.product = (uint16_t)(0x0006 + id); us.id.version = 1;
+    if (ioctl(fd, UI_DEV_SETUP, &us) < 0) { close(fd); return -1; }
+    for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) {
+        struct uinput_abs_setup abs = { .code = axes[i] };
+        abs.absinfo.minimum = i < 4 ? -32767 : 0;
+        abs.absinfo.maximum = i < 4 ? 32767 : 65535;
+        if (ioctl(fd, UI_ABS_SETUP, &abs) < 0) { close(fd); return -1; }
+    }
+    if (ioctl(fd, UI_DEV_CREATE) < 0) { close(fd); return -1; }
+    return fd;
+}
+
+static void apply_gamepad(int id, const uint8_t *wire) {
+    if (id < 0 || id >= PKRECV_MAX_GAMEPADS) return;
+    struct recv_gamepad *g = &gamepads[id];
+    if (g->fd < 0 && (g->fd = create_gamepad_uinput(id)) < 0) { perror("create gamepad uinput"); return; }
+    struct pkgp_report next;
+    pkgp_decode(&next, wire);
+    static const uint16_t buttons[] = { BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST,
+        BTN_TL, BTN_TR, BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_MODE,
+        BTN_THUMBL, BTN_THUMBR, BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT };
+    for (int b = 0; b < (int)(sizeof(buttons) / sizeof(buttons[0])); b++) {
+        uint32_t change = g->state.buttons ^ next.buttons;
+        if (change & (1u << b)) emit(g->fd, EV_KEY, buttons[b], (next.buttons >> b) & 1);
+    }
+    const int16_t *old_axes = &g->state.lx, *new_axes = &next.lx;
+    static const uint16_t axes[] = { ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ };
+    for (int a = 0; a < 4; a++) if (old_axes[a] != new_axes[a]) emit(g->fd, EV_ABS, axes[a], new_axes[a]);
+    if (g->state.lt != next.lt) emit(g->fd, EV_ABS, ABS_Z, next.lt);
+    if (g->state.rt != next.rt) emit(g->fd, EV_ABS, ABS_RZ, next.rt);
+    g->state = next;
+    emit(g->fd, EV_SYN, SYN_REPORT, 0);
+}
+
+static void release_gamepads(void) {
+    uint8_t zero[PKGP_REPORT_LEN] = {0};
+    for (int i = 0; i < PKRECV_MAX_GAMEPADS; i++) if (gamepads[i].fd >= 0) apply_gamepad(i, zero);
 }
 
 /* currently-pressed state as reported by the wire */
@@ -168,6 +225,7 @@ static void release_all_local(int ufd) {
         cur_consumer = 0;
         emit(ufd, EV_SYN, SYN_REPORT, 0);
     }
+    release_gamepads();
 }
 
 /* 'PKA2' + emitter + generation + last applied seq — 1/s max, only
@@ -201,6 +259,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
     }
     int ufd = create_uinput();
+    for (int i = 0; i < PKRECV_MAX_GAMEPADS; i++) gamepads[i].fd = -1;
     int sfd = socket(AF_INET, SOCK_DGRAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
     struct sockaddr_in sin = {0};
@@ -298,6 +357,8 @@ int main(int argc, char **argv) {
             emit(ufd, EV_SYN, SYN_REPORT, 0);
         } else if (type == PKR_TYPE_MOUSE && payload_len >= 4) {
             apply_mouse(ufd, payload);
+        } else if (type == PKR_TYPE_GAMEPAD && payload_len == PKGP_REPORT_LEN + 1) {
+            apply_gamepad(payload[0], payload + 1);
         } else if (type == PKR_TYPE_RELEASE_ALL) {
             release_all_local(ufd);
         }

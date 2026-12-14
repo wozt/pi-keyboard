@@ -155,12 +155,14 @@ install)
             cp "$SRC/zero/receiver/pkrecv.c" "$SRC/zero/receiver/pkrecv_core.c" \
                "$SRC/zero/receiver/pkrecv_core.h" "$SRC/zero/receiver/pk_hid_to_linux.h" \
                "$SRC/zero/receiver/pkrecv.service" "$tmpd/" 2>/dev/null || true
+            mkdir -p "$tmpd/common/gamepad"
+            cp "$SRC/common/gamepad/pkgamepad.c" "$SRC/common/gamepad/pkgamepad.h" "$tmpd/common/gamepad/"
             tar -cz -C "$tmpd" . | ssh -o ConnectTimeout=8 -o BatchMode=yes \
                 -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes \
                 -i "$KEY" -p "$port" "$target" \
                 "rm -rf /tmp/pk-recv-inst && mkdir -p /tmp/pk-recv-inst && \
                  tar -xz -C /tmp/pk-recv-inst && cd /tmp/pk-recv-inst && \
-                 gcc -O2 -o pkrecv pkrecv.c pkrecv_core.c 2>&1 && \
+                 gcc -O2 -Icommon/gamepad -o pkrecv pkrecv.c pkrecv_core.c common/gamepad/pkgamepad.c 2>&1 && \
                  sudo -n install -m755 pkrecv /usr/local/bin/pkrecv && \
                  sudo -n cp pkrecv.service /etc/systemd/system/ && \
                  sudo -n systemctl daemon-reload && \

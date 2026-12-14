@@ -56,23 +56,43 @@ static const uint8_t UV_DESC_MOUSE[] = {
     0x15,0x81, 0x25,0x7f, 0x75,0x08, 0x95,0x03, 0x81,0x06,
     0xc0, 0xc0
 };
+/* 32 buttons, four signed sticks and two unsigned triggers: 16 bytes. */
+static const uint8_t UV_DESC_GAMEPAD[] = {
+    0x05,0x01, 0x09,0x05, 0xa1,0x01,
+    0x05,0x09, 0x19,0x01, 0x29,0x20, 0x15,0x00, 0x25,0x01,
+    0x95,0x20, 0x75,0x01, 0x81,0x02,
+    0x05,0x01, 0x09,0x30, 0x09,0x31, 0x09,0x33, 0x09,0x34,
+    0x16,0x01,0x80, 0x26,0xff,0x7f, 0x75,0x10, 0x95,0x04, 0x81,0x02,
+    0x09,0x32, 0x09,0x35, 0x15,0x00, 0x26,0xff,0xff,
+    0x75,0x10, 0x95,0x02, 0x81,0x02, 0xc0
+};
 
 struct uv_fn {                    /* one /dev/hidgN channel per kind */
     const char    *cfg;           /* function dir name */
     int            protocol, subclass, report_length;
     const uint8_t *desc; size_t   desc_len;
 };
-static const struct uv_fn UV_FNS[3] = {
+#define UV_GAMEPADS 8
+#define UV_FN_COUNT (3 + UV_GAMEPADS)
+static const struct uv_fn UV_FNS[UV_FN_COUNT] = {
     { "hid.usb0", 1, 1, 17, UV_DESC_KBD,   sizeof(UV_DESC_KBD)   },
     { "hid.usb1", 0, 0,  2, UV_DESC_CONS,  sizeof(UV_DESC_CONS)  },
     { "hid.usb2", 2, 0,  4, UV_DESC_MOUSE, sizeof(UV_DESC_MOUSE) },
+    { "hid.usb3", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
+    { "hid.usb4", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
+    { "hid.usb5", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
+    { "hid.usb6", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
+    { "hid.usb7", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
+    { "hid.usb8", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
+    { "hid.usb9", 0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
+    { "hid.usb10",0, 0, 16, UV_DESC_GAMEPAD, sizeof(UV_DESC_GAMEPAD) },
 };
 
 static struct {
     bool built, bound;
     char prod[64];            /* product string actually armed */
-    int  hidg[3];             /* kind-indexed fds, -1 closed */
-} uv = { .hidg = { -1, -1, -1 } };
+    int  hidg[UV_FN_COUNT];   /* kind-indexed fds, -1 closed */
+} uv = { .hidg = { [0 ... UV_FN_COUNT - 1] = -1 } };
 
 static int wtext(const char *path, const char *val) {
     int fd = open(path, O_WRONLY);
@@ -99,7 +119,7 @@ static int wnum(const char *path, unsigned fmt, unsigned v) {
 static void mkp(const char *path) { mkdir(path, 0755); }
 
 static void hidg_close_all(void) {
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < UV_FN_COUNT; k++) {
         if (uv.hidg[k] >= 0) close(uv.hidg[k]);
         uv.hidg[k] = -1;
     }
@@ -165,7 +185,7 @@ static void uv_destroy(void) {
     struct stat st;
     if (stat(p, &st)) { uv.built = false; return; }
     uv_unbind();
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < UV_FN_COUNT; k++) {
         pathg(sub, sizeof(sub), "/configs/c.1/");
         strncat(sub, UV_FNS[k].cfg, sizeof(sub) - strlen(sub) - 1);
         remove(sub);                       /* symlink */
@@ -174,7 +194,7 @@ static void uv_destroy(void) {
     rmdir(sub);
     pathg(sub, sizeof(sub), "/configs/c.1");
     rmdir(sub);
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < UV_FN_COUNT; k++) {
         pathg(sub, sizeof(sub), "/functions/");
         strncat(sub, UV_FNS[k].cfg, sizeof(sub) - strlen(sub) - 1);
         rmdir(sub);
@@ -211,7 +231,7 @@ static bool uv_build(const char *prod_name) {
     wtext(sub, "pi-keyboard project");
     pathg(sub, sizeof(sub), "/strings/0x409/product");
     wtext(sub, prod_name && prod_name[0] ? prod_name : "pi-keyboard");
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < UV_FN_COUNT; k++) {
         pathg(sub, sizeof(sub), "/functions/");
         strncat(sub, UV_FNS[k].cfg, sizeof(sub) - strlen(sub) - 1);
         mkp(sub);
@@ -231,7 +251,7 @@ static bool uv_build(const char *prod_name) {
     wtext(sub, "pk composite");
     pathg(sub, sizeof(sub), "/configs/c.1/MaxPower");
     wnum(sub, 'u', UV_MAXP);
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < UV_FN_COUNT; k++) {
         char tgt[PATH_MAX], lnk[PATH_MAX];
         pathg(tgt, sizeof(tgt), "/functions/");
         strncat(tgt, UV_FNS[k].cfg, sizeof(tgt) - strlen(tgt) - 1);
@@ -258,7 +278,7 @@ static bool uv_bind(void) {
         fprintf(stderr, "pkuv: UDC bind write failed: %s\n", strerror(errno));
         return false;
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < UV_FN_COUNT; k++) {
         uv.hidg[k] = hidg_open_fn(UV_FNS[k].cfg);
         if (uv.hidg[k] < 0) {
             fprintf(stderr, "pkuv: %s — no hidg node, unbinding\n",
@@ -293,11 +313,13 @@ void uv_wanted(bool want, const char *prod_name) {
 }
 
 bool uv_ready(void) {
-    return uv.bound && uv.hidg[0] >= 0 && uv.hidg[1] >= 0 && uv.hidg[2] >= 0;
+    if (!uv.bound) return false;
+    for (int k = 0; k < UV_FN_COUNT; k++) if (uv.hidg[k] < 0) return false;
+    return true;
 }
 
 int uv_emit(int kind, const uint8_t *payload, size_t len) {
-    if (kind < 0 || kind > 2 || !uv.bound || uv.hidg[kind] < 0) return -1;
+    if (kind < 0 || kind >= UV_FN_COUNT || !uv.bound || uv.hidg[kind] < 0) return -1;
     ssize_t w = write(uv.hidg[kind], payload, len);
     return w == (ssize_t)len ? 0 : -1;
 }

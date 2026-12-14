@@ -41,7 +41,7 @@ enum pkagg_profile {
     PKAGG_HID_COMPOSITE = 0,  /* keyboard + mouse + consumer */
     PKAGG_KEYBOARD,
     PKAGG_MOUSE,
-    PKAGG_GAMEPAD,            /* planned, not routable yet */
+    PKAGG_GAMEPAD,
     PKAGG_PROFILE_COUNT
 };
 

@@ -50,7 +50,8 @@ int main(void)
     CK(PKCAP_FN_OK(PKFN_KEYBOARD, PKT_BT_ZERO), "kbd→bt ok");
     CK(PKCAP_FN_OK(PKFN_KEYBOARD, PKT_USBIP_VIRT), "kbd→usbip-virt ok");
     CK(pkcap_fn_support(PKFN_KEYBOARD, PKT_USBIP_REAL) == PKS_TESTED, "kbd→real ok");
-    CK(pkcap_fn_support(PKFN_GAMEPAD, PKT_UDP_ZERO) == PKS_PLANNED, "pad→udp planned");
+    CK(pkcap_fn_support(PKFN_GAMEPAD, PKT_UDP_ZERO) == PKS_IMPLEMENTED, "pad→udp implemented");
+    CK(pkcap_fn_support(PKFN_GAMEPAD, PKT_USBIP_VIRT) == PKS_IMPLEMENTED, "pad→usbip-virt implemented");
     CK(pkcap_fn_support(PKFN_GAMEPAD, PKT_USBIP_REAL) == PKS_TESTED, "pad→real ok");
     CK(pkcap_dev_support(PKDEV_STORAGE, PKT_UDP_ZERO) == PKS_UNSUPPORTED, "key→udp no");
     CK(pkcap_dev_support(PKDEV_STORAGE, PKT_USBIP_REAL) == PKS_EXPERIMENTAL, "key→real exp");
@@ -79,7 +80,7 @@ int main(void)
     rc = pkm_link_validate(&m, evis, -1, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_BADARG, "dev→logical refused");
     rc = pkm_link_validate(&m, -1, pad_fn, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
-    CK(rc == PKL_ERR_PLANNED, "pad→udp refused (planned)");
+    CK(rc == PKL_OK, "pad→udp accepted");
     rc = pkm_link_validate(&m, hub, -1, PKT_USBIP_REAL, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_HUB, "hub→real refused");
 
@@ -161,6 +162,17 @@ int main(void)
     rc = pkm_agg_link_validate(&m, desk_i, PKT_USBIP_REAL, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_UNSUPPORTED, "aggregator→real usbip refused");
     CK(pkm_agg_del(&m, "desk") == 0, "aggregator deletion neutralizes its links");
+
+    struct pkagg *pads = pkm_agg_add(&m, "pads", "Manettes", PKAGG_GAMEPAD, 1, 1);
+    CK(pads != NULL, "gamepad aggregator created");
+    int pads_i = (int)(pads - m.agg);
+    rc = pkm_agg_input_add(&m, pads_i, pad_fn, reason, sizeof(reason));
+    CK(rc >= 0, "gamepad input accepted by gamepad aggregator");
+    rc = pkm_agg_link_add(&m, pads_i, PKT_UDP_ZERO, pc2, 0,
+                          "192.168.2.50:7210", 1, reason, sizeof(reason));
+    CK(rc >= 0, "gamepad aggregator→udp accepted");
+    rc = pkm_agg_link_validate(&m, pads_i, PKT_USB_PICO, pc2, 0, "", reason, sizeof(reason));
+    CK(rc == PKL_ERR_PLANNED, "gamepad aggregator→Pico refused (firmware unchanged)");
 
     /* --- projection: the graph decides real routes --- */
     struct pkmodel m2;

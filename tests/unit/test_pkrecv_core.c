@@ -74,6 +74,9 @@ int main(void) {
     CHECK(pkrecv_process(&c, pkt, n, &type, &pl, &pll, &em, &gen, &sq) == PKRECV_APPLY);
     n = mkpkt(pkt, PKR_TYPE_KEYBOARD, 22, 0xaa, 100);
     CHECK(pkrecv_process(&c, pkt, n, &type, &pl, &pll, &em, &gen, &sq) == PKRECV_APPLY);
+    n = mkpkt(pkt, PKR_TYPE_GAMEPAD, 23, 0xaa, 100);
+    CHECK(pkrecv_process(&c, pkt, n, &type, &pl, &pll, &em, &gen, &sq) == PKRECV_APPLY);
+    CHECK(type == PKR_TYPE_GAMEPAD && pll == 17);
     /* stale keyboard doesn't restore a dead state */
     n = mkpkt(pkt, PKR_TYPE_KEYBOARD, 20, 0xaa, 100);
     CHECK(pkrecv_process(&c, pkt, n, &type, &pl, &pll, &em, &gen, &sq) == PKRECV_DROP_DUP);

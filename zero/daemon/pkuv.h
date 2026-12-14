@@ -21,8 +21,8 @@ void uv_wanted(bool want, const char *prod_name);
 /* armed and writable: gadget bound + hidg channels open */
 bool uv_ready(void);
 
-/* kind: 0 keyboard, 1 consumer, 2 mouse — same order as the gadget
- * functions. returns 0 on write, -1 if not armed/write failed. */
+/* kind: 0 keyboard, 1 consumer, 2 mouse, 3..10 independent gamepads.
+ * Returns 0 on write, -1 if not armed/write failed. */
 int uv_emit(int kind, const uint8_t *payload, size_t len);
 
 /* the device name a remote client attaches (e.g. "usbip-vudc.0") */

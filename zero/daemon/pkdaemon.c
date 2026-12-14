@@ -44,6 +44,7 @@
 #include "pkrouter.h"
 #include "pkgraph.h"
 #include "../../common/patchbay/pkcap.h"
+#include "../../common/gamepad/pkgamepad.h"
 
 #define PKD_MAX_INPUTS 8
 #define PKD_UART_TXBUF 2048
@@ -73,6 +74,7 @@
 #define PKR_TYPE_RELEASE_ALL 3
 #define PKR_TYPE_MOUSE 4
 #define PKR_TYPE_PROBE 5
+#define PKR_TYPE_GAMEPAD 6
 
 /* the legacy mode (wired/wireless/both) is kept only to read the old
  * configuration and migrate it into links — it no longer drives any
@@ -93,6 +95,9 @@ struct input_dev {
     uint16_t held_consumer;  /* consumer usage pressed (0 = none) */
     uint8_t held_buttons;    /* mouse buttons pressed */
     bool    held_pending;    /* EVIOCGKEY state awaiting routing */
+    struct pkgp_report gamepad;
+    struct input_absinfo gamepad_abs[ABS_MAX + 1];
+    uint8_t gamepad_abs_valid[ABS_MAX + 1];
     unsigned long ev_count;
     unsigned long rel_count;
 };
@@ -210,7 +215,8 @@ struct agg_rt {
     uint8_t  mod_counts[8];
     uint8_t  btn_counts[8];
     int      mouse_dx, mouse_dy, mouse_wheel;
-    bool     d_kbd, d_cons, d_mouse;
+    struct pkgp_report gamepad;
+    bool     d_kbd, d_cons, d_mouse, d_gamepad;
 };
 static struct agg_rt agg_st[PKM_MAX_AGGS];
 
@@ -845,6 +851,7 @@ struct pk_backend {
 static int backend_usb_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
                             const uint8_t *payload, size_t len) {
     (void)pc_index; (void)ep; (void)udp_type;
+    if (udp_type == PKR_TYPE_GAMEPAD) return -1; /* Pico protocol untouched */
     send_frame(uart_msg, payload, (uint16_t)len);
     return 0;
 }
@@ -875,11 +882,15 @@ static int backend_usbip_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t ud
     struct pkrt_pc *pc = &router.pc[pc_index];
     if (ep < 0 || ep >= pc->ep_count) return -1;
     if (pc->ep[ep].usbip_real) return -1;     /* usbip-real: step E */
-    /* virt: kind-indexed hidg channel — kbd 0, cons 1, mouse 2 */
+    /* virt: gamepad payload starts with its logical aggregator id. */
     int kind;
     if (udp_type == PKR_TYPE_KEYBOARD)       kind = 0;
     else if (udp_type == PKR_TYPE_CONSUMER)  kind = 1;
     else if (udp_type == PKR_TYPE_MOUSE)     kind = 2;
+    else if (udp_type == PKR_TYPE_GAMEPAD) {
+        if (len != PKGP_REPORT_LEN + 1) return -1;
+        return uv_emit(3 + payload[0], payload + 1, len - 1);
+    }
     else return 0;
     return uv_emit(kind, payload, len);
 }
@@ -950,6 +961,7 @@ static void emit_neutral_kind(int pc_index, int transport, int kind) {
     static const uint8_t kbd_zero[PKD_KBD_REPORT_LEN] = {0};
     static const uint8_t mouse_zero[4] = {0};
     static const uint8_t consumer_zero[2] = {0};
+    uint8_t gamepad_zero[PKGP_REPORT_LEN + 1] = {0};
     switch (kind) {
     case PKFN_KEYBOARD:
         backend_emit(pc_index, transport, PK_MSG_HID_REPORT, PKR_TYPE_KEYBOARD,
@@ -962,6 +974,13 @@ static void emit_neutral_kind(int pc_index, int transport, int kind) {
     case PKFN_CONSUMER:
         backend_emit(pc_index, transport, PK_MSG_HID_CONSUMER, PKR_TYPE_CONSUMER,
                      consumer_zero, sizeof(consumer_zero));
+        break;
+    case PKFN_GAMEPAD:
+        for (int a = 0; a < PKM_MAX_AGGS; a++) {
+            gamepad_zero[0] = (uint8_t)a;
+            backend_emit(pc_index, transport, 0, PKR_TYPE_GAMEPAD,
+                         gamepad_zero, sizeof(gamepad_zero));
+        }
         break;
     }
 }
@@ -994,6 +1013,7 @@ static void flush_reports(void) {
     engine_flush_kind(PKFN_KEYBOARD);
     engine_flush_kind(PKFN_CONSUMER);
     engine_flush_kind(PKFN_MOUSE);
+    engine_flush_kind(PKFN_GAMEPAD);
     kbd_dirty = false;
     consumer_dirty = false;
 }
@@ -1485,6 +1505,90 @@ static void agg_feed_key(int idx, uint8_t hid, uint8_t modbit, uint16_t consumer
     }
 }
 
+static uint32_t gamepad_button_bit(uint16_t code) {
+    switch (code) {
+    case BTN_SOUTH: return 1u << PKGP_SOUTH; case BTN_EAST: return 1u << PKGP_EAST;
+    case BTN_NORTH: return 1u << PKGP_NORTH; case BTN_WEST: return 1u << PKGP_WEST;
+    case BTN_TL: return 1u << PKGP_TL; case BTN_TR: return 1u << PKGP_TR;
+    case BTN_TL2: return 1u << PKGP_TL2; case BTN_TR2: return 1u << PKGP_TR2;
+    case BTN_SELECT: return 1u << PKGP_SELECT; case BTN_START: return 1u << PKGP_START;
+    case BTN_MODE: return 1u << PKGP_MODE; case BTN_THUMBL: return 1u << PKGP_THUMBL;
+    case BTN_THUMBR: return 1u << PKGP_THUMBR;
+    case BTN_DPAD_UP: return 1u << PKGP_DPAD_UP; case BTN_DPAD_DOWN: return 1u << PKGP_DPAD_DOWN;
+    case BTN_DPAD_LEFT: return 1u << PKGP_DPAD_LEFT; case BTN_DPAD_RIGHT: return 1u << PKGP_DPAD_RIGHT;
+    default: return 0;
+    }
+}
+
+static int16_t gamepad_axis(struct input_dev *d, uint16_t code, int value) {
+    if (code > ABS_MAX || !d->gamepad_abs_valid[code]) return 0;
+    struct input_absinfo *a = &d->gamepad_abs[code];
+    return pkgp_normalize_signed(value, a->minimum, a->maximum, a->flat);
+}
+
+static uint16_t gamepad_trigger(struct input_dev *d, uint16_t code, int value) {
+    if (code > ABS_MAX || !d->gamepad_abs_valid[code]) return 0;
+    struct input_absinfo *a = &d->gamepad_abs[code];
+    return pkgp_normalize_trigger(value, a->minimum, a->maximum, a->flat);
+}
+
+/* Deterministic fusion: buttons OR; triggers maximum; the stick with the
+ * greatest absolute amplitude wins (ties keep the earlier input slot). */
+static void gamepad_rebuild_agg(int a) {
+    struct pkgp_report r = {0};
+    for (int i = 0; i < PKD_MAX_INPUTS; i++) {
+        if (inputs[i].fd < 0 || !(eng_in_agg[i][PKFN_GAMEPAD] & (1u << a))) continue;
+        const struct pkgp_report *s = &inputs[i].gamepad;
+        r.buttons |= s->buttons;
+        if (abs(s->lx) > abs(r.lx)) r.lx = s->lx;
+        if (abs(s->ly) > abs(r.ly)) r.ly = s->ly;
+        if (abs(s->rx) > abs(r.rx)) r.rx = s->rx;
+        if (abs(s->ry) > abs(r.ry)) r.ry = s->ry;
+        if (s->lt > r.lt) r.lt = s->lt;
+        if (s->rt > r.rt) r.rt = s->rt;
+    }
+    if (memcmp(&r, &agg_st[a].gamepad, sizeof(r))) {
+        agg_st[a].gamepad = r;
+        agg_st[a].d_gamepad = true;
+    }
+}
+
+static void gamepad_changed(int idx) {
+    if (!eng_valid) return;
+    uint8_t am = eng_in_agg[idx][PKFN_GAMEPAD];
+    for (int a = 0; a < PKM_MAX_AGGS; a++) if (am & (1u << a)) gamepad_rebuild_agg(a);
+}
+
+static void gamepad_key_event(int idx, uint16_t code, int32_t value) {
+    uint32_t bit = gamepad_button_bit(code);
+    if (!bit || value == 2) return;
+    if (value) inputs[idx].gamepad.buttons |= bit;
+    else inputs[idx].gamepad.buttons &= ~bit;
+    gamepad_changed(idx);
+}
+
+static void gamepad_abs_event(int idx, uint16_t code, int32_t value) {
+    struct pkgp_report *r = &inputs[idx].gamepad;
+    switch (code) {
+    case ABS_X: r->lx = gamepad_axis(&inputs[idx], code, value); break;
+    case ABS_Y: r->ly = gamepad_axis(&inputs[idx], code, value); break;
+    case ABS_RX: r->rx = gamepad_axis(&inputs[idx], code, value); break;
+    case ABS_RY: r->ry = gamepad_axis(&inputs[idx], code, value); break;
+    case ABS_Z: r->lt = gamepad_trigger(&inputs[idx], code, value); break;
+    case ABS_RZ: r->rt = gamepad_trigger(&inputs[idx], code, value); break;
+    case ABS_HAT0X:
+        if (value < 0) r->buttons |= 1u << PKGP_DPAD_LEFT; else r->buttons &= ~(1u << PKGP_DPAD_LEFT);
+        if (value > 0) r->buttons |= 1u << PKGP_DPAD_RIGHT; else r->buttons &= ~(1u << PKGP_DPAD_RIGHT);
+        break;
+    case ABS_HAT0Y:
+        if (value < 0) r->buttons |= 1u << PKGP_DPAD_UP; else r->buttons &= ~(1u << PKGP_DPAD_UP);
+        if (value > 0) r->buttons |= 1u << PKGP_DPAD_DOWN; else r->buttons &= ~(1u << PKGP_DPAD_DOWN);
+        break;
+    default: return;
+    }
+    gamepad_changed(idx);
+}
+
 static void handle_key_event(int idx, uint16_t code, int32_t value) {
     /* Pause/Break is the special modifier key replacing Fn: totally
      * intercepted, never forwarded to any recipient */
@@ -1648,6 +1752,19 @@ static int try_grab_device(const char *path, const char *match_substring) {
     #undef PKD_HAS_KEY
     inputs[slot].fns = fns;
     inputs[slot].fns_primary = fns_primary;
+    if (fns_primary & (1u << PKFN_GAMEPAD)) {
+        static const uint16_t axes[] = { ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ,
+                                         ABS_HAT0X, ABS_HAT0Y };
+        for (size_t ai = 0; ai < sizeof(axes) / sizeof(axes[0]); ai++)
+            if (ioctl(fd, EVIOCGABS(axes[ai]), &inputs[slot].gamepad_abs[axes[ai]]) == 0)
+                inputs[slot].gamepad_abs_valid[axes[ai]] = 1;
+        inputs[slot].gamepad.lx = gamepad_axis(&inputs[slot], ABS_X, inputs[slot].gamepad_abs[ABS_X].value);
+        inputs[slot].gamepad.ly = gamepad_axis(&inputs[slot], ABS_Y, inputs[slot].gamepad_abs[ABS_Y].value);
+        inputs[slot].gamepad.rx = gamepad_axis(&inputs[slot], ABS_RX, inputs[slot].gamepad_abs[ABS_RX].value);
+        inputs[slot].gamepad.ry = gamepad_axis(&inputs[slot], ABS_RY, inputs[slot].gamepad_abs[ABS_RY].value);
+        inputs[slot].gamepad.lt = gamepad_trigger(&inputs[slot], ABS_Z, inputs[slot].gamepad_abs[ABS_Z].value);
+        inputs[slot].gamepad.rt = gamepad_trigger(&inputs[slot], ABS_RZ, inputs[slot].gamepad_abs[ABS_RZ].value);
+    }
     /* stable identity: physical usb path via sysfs (never eventN) */
     {
         const char *ev = strrchr(path, '/');
@@ -1710,6 +1827,11 @@ static int try_grab_device(const char *path, const char *match_substring) {
                 uint8_t bbit = mouse_button_bit((uint16_t)c);
                 if (bbit) {
                     inputs[slot].held_buttons |= bbit;
+                    any = true;
+                }
+                uint32_t gbit = gamepad_button_bit((uint16_t)c);
+                if (gbit) {
+                    inputs[slot].gamepad.buttons |= gbit;
                     any = true;
                 }
             }
@@ -1794,6 +1916,8 @@ static void input_forget(int epfd, int idx) {
     for (int b = 0; b < 8; b++)
         if (inputs[idx].held_buttons & (1u << b))
             agg_feed_mouse_button(idx, (uint8_t)(1u << b), false);
+    memset(&inputs[idx].gamepad, 0, sizeof(inputs[idx].gamepad));
+    gamepad_changed(idx);
     memset(inputs[idx].held, 0, sizeof(inputs[idx].held));
     inputs[idx].held_mod = 0;
     inputs[idx].held_consumer = 0;
@@ -1938,6 +2062,7 @@ static void engine_sync(void) {
         agg_st[a].d_kbd = true;
         agg_st[a].d_cons = true;
         agg_st[a].d_mouse = true;
+        agg_st[a].d_gamepad = true;
     }
     flush_reports();
 }
@@ -3011,7 +3136,9 @@ static int ep_for_link(struct pkrt_pc *pc, int rt, const char *target) {
     }
     if (rt == PKRT_BT_ZERO)
         return pkrt_ep_add(pc, rt, target[0] ? target : "any");
-    return -1;   /* logical usbip: no backend yet (step E) */
+    if (rt == PKRT_USBIP)
+        return pkrt_ep_add(pc, rt, target[0] ? target : "any");
+    return -1;
 }
 
 /* recompiles the routing table from the graph: call after any
@@ -3035,7 +3162,7 @@ static void engine_recompile(void) {
         .usb_healthy = wired_healthy ? 1 : 0,
         .udp_enabled = udp_enabled ? 1 : 0,
         .bt_connected = bt_host_connected ? 1 : 0,
-        .usbip_virt_ready = 0,
+        .usbip_virt_ready = uv_ready() ? 1 : 0,
         .usbip_real_ready = (uint8_t)(st.usbip_host && st.usbip_vudc),
         .selected_pc = -1,
     };
@@ -3224,6 +3351,7 @@ static void engine_recompile(void) {
             if (inputs[i].held_buttons & (1u << b))
                 agg_feed_mouse_button(i, (uint8_t)(1u << b), true);
     }
+    for (int a = 0; a < PKM_MAX_AGGS; a++) gamepad_rebuild_agg(a);
 
     /* resync only if the output topology changed:
      * a newly fed endpoint gets the full current state on
@@ -3236,6 +3364,7 @@ static void engine_recompile(void) {
             agg_st[a].d_kbd = true;
             agg_st[a].d_cons = true;
             agg_st[a].d_mouse = true;
+            agg_st[a].d_gamepad = true;
         }
     }
 
@@ -3274,6 +3403,22 @@ static void engine_recompile(void) {
  * emits — called by engine_flush_kind for each dirty kind */
 static void engine_flush_kind(int kind) {
     if (!eng_valid) return;
+    if (kind == PKFN_GAMEPAD) {
+        for (int oi = 0; oi < eng_out_count; oi++) {
+            struct eng_out *o = &eng_out[oi];
+            if (!(o->kinds & (1u << kind))) continue;
+            for (int a = 0; a < PKM_MAX_AGGS; a++) {
+                if (!(o->aggs & (1u << a)) || !agg_st[a].d_gamepad) continue;
+                uint8_t payload[PKGP_REPORT_LEN + 1];
+                payload[0] = (uint8_t)a;
+                pkgp_encode(payload + 1, &agg_st[a].gamepad);
+                backend_emit(o->pc, o->ep, 0, PKR_TYPE_GAMEPAD, payload, sizeof(payload));
+                eng_emitted[o->pc][o->ep == -2 ? 0 : o->ep + 1] |= (uint8_t)(1u << kind);
+            }
+        }
+        for (int a = 0; a < PKM_MAX_AGGS; a++) agg_st[a].d_gamepad = false;
+        return;
+    }
     for (int oi = 0; oi < eng_out_count; oi++) {
         struct eng_out *o = &eng_out[oi];
         if (!(o->kinds & (1u << kind))) continue;
@@ -4461,6 +4606,7 @@ int main(int argc, char **argv) {
                 if (rn < (ssize_t)sizeof(struct input_event)) break;
                 int count = (int)(rn / (ssize_t)sizeof(struct input_event));
                 bool is_mouse = inputs[idx].is_mouse;
+                bool is_gamepad = (inputs[idx].fns_primary & (1u << PKFN_GAMEPAD)) != 0;
                 uint64_t read_now = now_us();
                 for (int e = 0; e < count; e++) {
                     uint64_t ev_us = (uint64_t)iev[e].time.tv_sec * 1000000ull + (uint64_t)iev[e].time.tv_usec;
@@ -4473,9 +4619,13 @@ int main(int argc, char **argv) {
                         inputs[idx].rel_count++;
                         mouse_rel_event(idx, (uint16_t)iev[e].code, iev[e].value);
                         stat_events++;
+                    } else if (is_gamepad && iev[e].type == EV_ABS) {
+                        gamepad_abs_event(idx, (uint16_t)iev[e].code, iev[e].value);
+                        stat_events++;
                     } else if (iev[e].type == EV_KEY) {
                         uint64_t t0 = now_us();
-                        if (is_mouse) mouse_button_event(idx, (uint16_t)iev[e].code, iev[e].value);
+                        if (is_gamepad) gamepad_key_event(idx, (uint16_t)iev[e].code, iev[e].value);
+                        else if (is_mouse) mouse_button_event(idx, (uint16_t)iev[e].code, iev[e].value);
                         else handle_key_event(idx, (uint16_t)iev[e].code, iev[e].value);
                         stat_events++;
                         uint64_t t1 = now_us();

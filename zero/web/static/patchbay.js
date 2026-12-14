@@ -835,7 +835,7 @@ function pbShowAddPc(){
 function pbSlug(s){return s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,45)||'agregateur'}
 function pbShowAddAgg(){
   const e=document.getElementById('pb-inspector');
-  e.innerHTML='<h3>Add a HID aggregator</h3><p class="hint">Once inputs and an output are wired, its reports are merged in the engine.</p><input id="pb-agg-name" placeholder="name, e.g. Desk"><select id="pb-agg-profile"><option value="hid-composite">HID composite (keyboard, mouse, multimedia)</option><option value="keyboard">keyboard + multimedia</option><option value="mouse">mouse</option></select><button class="action" id="pb-agg-save">Add</button>';
+  e.innerHTML='<h3>Add a HID aggregator</h3><p class="hint">Once inputs and an output are wired, its reports are merged in the engine.</p><input id="pb-agg-name" placeholder="name, e.g. Desk"><select id="pb-agg-profile"><option value="hid-composite">HID composite (keyboard, mouse, multimedia)</option><option value="keyboard">keyboard + multimedia</option><option value="mouse">mouse</option><option value="gamepad">gamepad (buttons, sticks, triggers)</option></select><button class="action" id="pb-agg-save">Add</button>';
   e.querySelector('#pb-agg-save').onclick=async()=>{
     const name=e.querySelector('#pb-agg-name').value.trim();if(!name)return;
     const r=await api('/api/aggregator',{json:{op:'add',id:pbSlug(name),name,profile:e.querySelector('#pb-agg-profile').value}});

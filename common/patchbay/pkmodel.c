@@ -408,9 +408,20 @@ int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
                    "a HID aggregator cannot be exported over real usb/ip", 0, 0, 0);
         return PKL_ERR_UNSUPPORTED;
     }
-    if (a->profile == PKAGG_GAMEPAD) {
-        set_reason(reason, reason_len, "gamepad profile: planned but not implemented", 0, 0, 0);
-        return PKL_ERR_PLANNED;
+    uint32_t kinds = pkm_agg_kinds(m, agg_idx);
+    for (int k = 0; k < PKFN_COUNT; k++) {
+        if (!(kinds & (1u << k))) continue;
+        int support = pkcap_fn_support(k, transport);
+        if (support == PKS_PLANNED) {
+            set_reason(reason, reason_len, "%s to %s: planned but not implemented",
+                       pkfn_name(k), pkt_name(transport), 0);
+            return PKL_ERR_PLANNED;
+        }
+        if (support == PKS_UNSUPPORTED) {
+            set_reason(reason, reason_len, "%s cannot use %s", pkfn_name(k),
+                       pkt_name(transport), 0);
+            return PKL_ERR_UNSUPPORTED;
+        }
     }
     if (!(pc->transports_mask & (1u << transport))) {
         set_reason(reason, reason_len, "pc %s does not provide %s", pc->name,
