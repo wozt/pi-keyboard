@@ -876,6 +876,40 @@ static void adv_register(void) {
         NULL, G_DBUS_CALL_FLAGS_NONE, 10000, NULL, adv_reg_done, NULL);
 }
 
+static gboolean adapter_powered(void) {
+    GVariant *r = g_dbus_connection_call_sync(bus, "org.bluez", ADAPTER,
+        "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", "org.bluez.Adapter1", "Powered"),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+    if (!r) return FALSE;
+    GVariant *v = g_variant_get_child_value(r, 0);
+    GVariant *b = g_variant_get_variant(v);
+    gboolean on = b && g_variant_get_boolean(b);
+    if (b) g_variant_unref(b);
+    g_variant_unref(v); g_variant_unref(r);
+    return on;
+}
+
+/* RegisterAdvertisement accepted while the adapter is still powering on
+ * gets silently dropped by bluetoothd (registered on D-Bus, never
+ * on-air — zero adv instances).  Wait for Powered before registering. */
+static guint adv_retry_timer;
+static int adv_retry_n;
+static gboolean adv_retry(gpointer data) {
+    (void)data;
+    if (!solicited || adv_registered) { adv_retry_timer = 0; return G_SOURCE_REMOVE; }
+    if (!adapter_powered()) {
+        if (++adv_retry_n > 40) {
+            fprintf(stderr, "pkbt: adapter still unpowered — adv register deferred\n");
+            adv_retry_n = 0;
+        }
+        return G_SOURCE_CONTINUE;
+    }
+    adv_retry_timer = 0; adv_retry_n = 0;
+    adv_register();
+    return G_SOURCE_REMOVE;
+}
+
 /* ---------- pairing window ---------- */
 static gboolean pairing_expire(gpointer data) {
     (void)data;
@@ -927,7 +961,8 @@ static void solicit_up(const uint8_t *pl, int len) {
     fprintf(stderr, "pkbt: sollicite (%s, %s, %s)\n", dev_seed, dev_name,
             dev_target[0] ? dev_target : "any");
     if (adv_registered && renamed) adv_unregister();
-    if (!adv_registered) adv_register();
+    if (!adv_registered && !adv_retry_timer)
+        adv_retry_timer = g_timeout_add(500, adv_retry, NULL);
 }
 
 static void solicit_down(void) {
@@ -937,6 +972,7 @@ static void solicit_down(void) {
     dev_seed[0] = dev_target[0] = 0;
     have_target = FALSE;
     pairing_stop();
+    if (adv_retry_timer) { g_source_remove(adv_retry_timer); adv_retry_timer = 0; }
     adv_unregister();
     drop_peer();
     peer_gone();
@@ -1101,8 +1137,11 @@ static void gatt_reg_done(GObject *src, GAsyncResult *res, gpointer data) {
     }
     bluez_up = TRUE;
     fprintf(stderr, "pkbt: gatt hid application registered\n");
-    /* re-arm the advertisement if a solicitation was already active */
-    if (solicited) adv_register();
+    /* re-arm the advertisement if a solicitation was already active —
+     * through the powered-gate so a mid-power-on register can't be
+     * dropped by bluetoothd */
+    if (solicited && !adv_registered && !adv_retry_timer)
+        adv_retry_timer = g_timeout_add(500, adv_retry, NULL);
 }
 
 /* async: bluez calls GetManagedObjects on our object manager during

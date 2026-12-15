@@ -266,7 +266,7 @@ function pbRender(){
         :(liveInst.has(k)||realInstFar.has(k))?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
       const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
       const lnk=(d.links||[]).find(l=>l.pc===t.pc&&l.transport===t.tr);
-      const lk=trSecure(t.tr,t.pc,lnk&&(lnk.status==='active'||lnk.status==='connecting'||lnk.status==='fallback'))?PB_LOCK:'';
+      const lk=trSecure(t.tr,t.pc,lnk&&(lnk.status==='active'||lnk.status==='fallback'))?PB_LOCK:'';
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
         `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}${lk}</div>`+
         `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${t.ep&&!t.epOk?' · disabled':''}</div>`+

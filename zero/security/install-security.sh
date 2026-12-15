@@ -19,6 +19,7 @@ install -m 700 "$DIR/../../pc/security/pk-wg-peer" /usr/local/share/pi-keyboard/
 install -m 755 "$DIR/../../pc/agent/pk-agent.c" /usr/local/share/pi-keyboard/provision/pk-agent.c
 install -m 755 "$DIR/../../pc/agent/build.sh" /usr/local/share/pi-keyboard/provision/pk-agent-build.sh
 install -m 644 "$DIR/../../pc/agent/pk-agent.service" /usr/local/share/pi-keyboard/provision/pk-agent.service
+install -m 644 "$DIR/../../pc/companion/50-pi-keyboard-pkrecv.rules" /usr/local/share/pi-keyboard/provision/50-pi-keyboard-pkrecv.rules
 if [ ! -e /etc/pi-keyboard/security.env ]; then
   cat > /etc/pi-keyboard/security.env <<'EOF'
 # Private pi-keyboard overlay. Change before provisioning peers if it clashes.

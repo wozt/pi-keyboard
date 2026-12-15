@@ -32,7 +32,11 @@ fi
 cd "$PICO_SDK_DIR"
 git fetch --tags origin
 git checkout -q "$PICO_SDK_VERSION"
-git submodule update --init lib/tinyusb lib/cyw43-driver lib/mbedtls
+# lib/lwip is required even though firmware builds with CYW43_LWIP=0:
+# the SDK only defines pico_cyw43_arch_poll when TARGET pico_lwip exists,
+# and without it pico/cyw43_arch.h is not on the include path.  lib/btstack
+# provides the BLE stack used by pk_bt.c (pico_btstack_ble/cyw43).
+git submodule update --init lib/tinyusb lib/cyw43-driver lib/mbedtls lib/lwip lib/btstack
 
 arch=$(uname -m)
 case "$arch" in

@@ -4433,6 +4433,20 @@ static void control_handle_command(int fd, char *line) {
         char out[80];
         snprintf(out, sizeof(out), "%s\n", s ? s : "ERR no secret");
         control_reply(fd, out);
+    } else if (!strncmp(line, "PCAUTH ", 7)) {
+        /* PCAUTH <token> → OK when the token is a known pc pairing
+         * secret.  Lets pkweb authorize agent API reads without
+         * shipping the web password to every provisioned peer. */
+        char *tok = line + 7;
+        tok[strcspn(tok, "\r\n ")] = 0;
+        int ok = 0;
+        for (int i = 0; i < graph_cfg.pc_meta_count && !ok; i++)
+            if (graph_cfg.pc_meta[i].secret[0] &&
+                !strcmp(graph_cfg.pc_meta[i].secret, tok)) ok = 1;
+        for (int i = 0; i < PKRT_MAX_PCS && !ok; i++)
+            if (pc_caps[i].in_use && pc_caps[i].secret[0] &&
+                !strcmp(pc_caps[i].secret, tok)) ok = 1;
+        control_reply(fd, ok ? "OK\n" : "ERR\n");
     } else if (!strncmp(line, "PCCAP ", 6)) {
         /* PCCAP <id>|<k=v;k=v;…> — capability facts discovered by the
          * provisioning flow (ssh probe), same field parser as PKCAP1;

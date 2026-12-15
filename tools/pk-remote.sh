@@ -75,6 +75,28 @@ raise SystemExit("error=pc-secret-unavailable")
 PY
 }
 
+pcwg() {
+    # PCWG <id>|<overlay-ip> registers the peer's WireGuard address with the
+    # daemon — required before it accepts PKCAP1 from that peer.
+    python3 - "$1" "$2" <<'PY'
+import socket, sys
+for path in ("/run/pi-keyboard/control.sock", "/tmp/pi-keyboard-control.sock"):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(path)
+        s.sendall(("PCWG " + sys.argv[1] + "|" + sys.argv[2] + "\n").encode())
+        value = s.recv(256).decode().strip()
+        s.close()
+        if value == "OK":
+            raise SystemExit(0)
+        print("error=" + value)
+        raise SystemExit(1)
+    except OSError:
+        pass
+raise SystemExit("error=control-socket-unavailable")
+PY
+}
+
 # read-only discovery script pushed on stdin — fixed content, runs
 # unprivileged; prints key=value facts consumed by the machines api.
 probe_script() {
@@ -217,7 +239,7 @@ install)
 svc)
     target=${1:?user@host required}; unit=${2:?unit}; act=${3:?action}; port=${4:-22}
     case "$unit" in
-        pkrecv|pi-keyboard-companion|usbipd) ;;
+        pkrecv|pi-keyboard-companion|usbipd|pk-agent) ;;
         *) echo "error=unit-not-allowed"; exit 2 ;;
     esac
     case "$act" in
@@ -250,6 +272,11 @@ secure)
         cp "$SRC/pc/agent/pk-agent.c" "$SRC/pc/agent/pk-agent.service" "$tmpd/"
         cp "$SRC/pc/agent/build.sh" "$tmpd/pk-agent-build.sh"
     fi
+    if [ -r "$PAYLOAD/50-pi-keyboard-pkrecv.rules" ]; then
+        cp "$PAYLOAD/50-pi-keyboard-pkrecv.rules" "$tmpd/"
+    elif [ -r "$SRC/pc/companion/50-pi-keyboard-pkrecv.rules" ]; then
+        cp "$SRC/pc/companion/50-pi-keyboard-pkrecv.rules" "$tmpd/"
+    fi
     tar -cz -C "$tmpd" . | ssh -o ConnectTimeout=8 -o BatchMode=yes \
         -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
         "rm -rf /tmp/pk-security-inst && mkdir -p /tmp/pk-security-inst && tar -xz -C /tmp/pk-security-inst && \
@@ -260,6 +287,8 @@ secure)
              \$(pkg-config --cflags --libs gio-2.0 gio-unix-2.0 libcurl) && \
          sudo -n install -m755 /tmp/pk-security-inst/pk-agent /usr/local/bin/pk-agent && \
          sudo -n install -m644 /tmp/pk-security-inst/pk-agent.service /etc/systemd/system/pk-agent.service && \
+         sudo -n install -d -m755 /etc/polkit-1/rules.d 2>/dev/null; \
+         sudo -n install -m644 /tmp/pk-security-inst/50-pi-keyboard-pkrecv.rules /etc/polkit-1/rules.d/ 2>/dev/null; \
          sudo -n systemctl daemon-reload && sudo -n systemctl enable pk-agent && \
          sudo -n /usr/local/lib/pi-keyboard/pk-wg-peer prepare"
     rc=$?; rm -rf "$tmpd"; [ $rc -eq 0 ] || exit $rc
@@ -272,6 +301,7 @@ secure)
     /usr/local/lib/pi-keyboard/pk-wg-zero init >/dev/null
     zero_pub=$(/usr/local/lib/pi-keyboard/pk-wg-zero add-peer "$pcid" "$peer_pub" "$peer_ip" | sed -n 's/^zero_public_key=//p' | head -n1)
     zero_ip=$(/usr/local/lib/pi-keyboard/pk-wg-zero status | awk -F= '/^zero_address=/{print $2; exit}')
+    pcwg "$pcid" "$peer_ip" || exit 1
     # The endpoint is only the WireGuard outer UDP carrier. The protected
     # transports themselves use zero_ip and never the LAN address.
     zero_lan=$(ip route get "${target#*@}" 2>/dev/null | awk '/src/{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1);exit}}')

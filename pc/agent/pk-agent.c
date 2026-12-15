@@ -104,7 +104,11 @@ static char *graph_fetch(void) {
     snprintf(url, sizeof(url), "https://%s:%s/api/graph", host,
              cfg_get("https_port")[0] ? cfg_get("https_port") : "8443");
     char auth[256];
-    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", cfg_get("pass"));
+    /* prefer web password when configured; else the pairing secret —
+     * pkweb accepts either (PCAUTH) */
+    const char *tok = cfg_get("pass");
+    if (!tok[0]) tok = cfg_get("secret");
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", tok);
     GString *body = g_string_new(NULL);
     struct curl_slist *hdr = curl_slist_append(NULL, auth);
     curl_easy_setopt(c, CURLOPT_URL, url);
@@ -365,7 +369,7 @@ static int find_dev(const char *want_name, struct dev_info *out) {
     gchar *path; GVariant *ifaces;
     int found = 0;
     while (!found && g_variant_iter_next(it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
-        if (!strstr(path, "/hci0/")) { g_free(path); g_variant_unref(ifaces); continue; }
+        if (!strstr(path, "/hci0/")) { g_variant_unref(ifaces); continue; }
         GVariant *props = g_variant_lookup_value(ifaces, "org.bluez.Device1", NULL);
         if (props) {
             prop_str(props, "Name", out->name, sizeof(out->name));
@@ -384,7 +388,6 @@ static int find_dev(const char *want_name, struct dev_info *out) {
             }
             g_variant_unref(props);
         }
-        g_free(path);
         g_variant_unref(ifaces);
     }
     g_variant_iter_free(it);

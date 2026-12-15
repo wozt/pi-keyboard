@@ -37,10 +37,12 @@ EOF
 write_conf(){ tmp=$(mktemp "$CONF.XXXXXX"); base_conf >"$tmp"; for peer in "$STATE"/peers/*.conf; do [ -r "$peer" ] && cat "$peer" >>"$tmp"; done; install -m 600 "$tmp" "$CONF"; rm -f "$tmp"; }
 up(){
   write_conf
-  if command -v systemctl >/dev/null 2>&1; then
+  if ip link show "$IFACE" >/dev/null 2>&1; then
+    strip=$(mktemp); wg-quick strip "$IFACE" >"$strip"
+    wg syncconf "$IFACE" "$strip"; rm -f "$strip"
+  elif command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now "wg-quick@$IFACE" >/dev/null
   else
-    if ip link show "$IFACE" >/dev/null 2>&1; then wg-quick down "$IFACE" || true; fi
     wg-quick up "$IFACE"
   fi
 }

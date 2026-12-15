@@ -489,7 +489,13 @@ static void serve_static(int fd, const char *path) {
 }
 
 static bool authorized(request_t *r) {
-    return r->auth[0] && check_password(r->auth);
+    if (!r->auth[0]) return false;
+    if (check_password(r->auth)) return true;
+    /* also accept a pc pairing secret — lets remote pk-agent read the
+     * graph without holding the web password */
+    char out[32], cmd[160];
+    snprintf(cmd, sizeof(cmd), "PCAUTH %s", r->auth);
+    return daemon_cmd(cmd, out, sizeof(out)) > 0 && !strncmp(out, "OK", 2);
 }
 
 static void route_api(request_t *r) {
