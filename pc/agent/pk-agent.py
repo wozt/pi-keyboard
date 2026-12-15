@@ -162,6 +162,7 @@ class Bt:
         self.bluez = bus.get_object("org.bluez", "/")
         self.adap = bus.get_object("org.bluez", ADAPTER)
         self.discovering = False
+        self.strikes = {}              # path -> ticks paired but not working
         self.props = lambda path: dbus.Interface(
             bus.get_object("org.bluez", path), "org.freedesktop.DBus.Properties")
 
@@ -207,6 +208,27 @@ class Bt:
                 self.props(path).Set("org.bluez.Device1", "Trusted",
                                      dbus.Boolean(True))
                 print(f"pk-agent: trusted {path}", flush=True)
+            if props.get("Connected") and props.get("ServicesResolved"):
+                self.strikes.pop(path, None)
+                continue
+            # solicited but never streaming: a reborn device (pico
+            # reboot drops its ram bonds) wedges as a connect/encrypt/
+            # disconnect flap the host bond alone cannot heal. forget it
+            # after a few strikes so the next tick re-pairs cleanly —
+            # the pico's pair window stays open while solicited.
+            self.strikes[path] = self.strikes.get(path, 0) + 1
+            if self.strikes[path] >= 8:
+                print(f"pk-agent: {name} paired but never resolves "
+                      f"({self.strikes[path]} ticks) — forgetting",
+                      flush=True)
+                try:
+                    dbus.Interface(self.adap, "org.bluez.Adapter1") \
+                        .RemoveDevice(dbus.ObjectPath(path))
+                except dbus.DBusException:
+                    pass
+                self.strikes.pop(path, None)
+                missing = True
+                continue
             if not props.get("Connected"):
                 # the devices dial us, but a host-side connect nudge
                 # heals links stuck after a device/power bounce

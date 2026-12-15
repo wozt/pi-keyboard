@@ -90,9 +90,12 @@ and initiates connections — the Pico never dials.
 ## Known limitations / TODO
 
 - Bond persistence is RAM-only: reflashing or rebooting the Pico
-  invalidates the bond; the host must re-pair (RemoveDevice + pair).
-  A reserved flash sector for `le_device_db_tlv` is the documented
-  future step — must not overlap bootloader/A-B partitions.
+  invalidates the bond. pk-agent self-heals: a solicited device that
+  stays paired-but-never-resolved for ~8 polls (~32 s) is forgotten
+  and re-paired (the pair window is re-asserted by the daemon every
+  15 s while the link is solicited and unconnected). A reserved flash
+  sector for `le_device_db_tlv` is the documented future step — must
+  not overlap bootloader/A-B partitions.
 - BlueZ's `ReadValue` D-Bus API returns only the first MTU chunk and
   can poison the gatt cache with a truncated map — hog-lib then feeds
   the kernel the cached partial value. A `bluetoothctl` restart clears it.
