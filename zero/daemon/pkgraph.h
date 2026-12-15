@@ -33,6 +33,9 @@ struct pkg_caps {
     uint8_t usb_owner;                /* router-declared pico attachment */
     uint8_t uart_ok;                  /* copy for cap derivation display */
     uint8_t ssh_ok;                   /* key-based ssh verified */
+    uint8_t wg_installed;
+    uint8_t wg_configured;
+    uint8_t wg_active;                /* report arrived via the overlay */
 };
 
 /* backend state observed by the daemon (uart, bt, usbip) */
@@ -93,6 +96,7 @@ struct pkg_pc_meta {
     char ssh_user[32];            /* remote access provisioning */
     uint16_t ssh_port;
     char secret[24];              /* PKCAP1 pairing token */
+    char wg_ip[16];               /* WireGuard peer address; never a key */
 };
 /* learned display name for a vid:pid — flaky devices enumerate with
  * unreadable strings; the last good name keeps the label stable */

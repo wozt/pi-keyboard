@@ -6,8 +6,9 @@ toward this pc is armed (discoverable + pairable, agent auto-accepts),
 then dials our mac every few seconds like a real keyboard. This agent
 covers the host side with zero interaction:
 
-  - NoInputNoOutput agent on org.bluez: ssp confirmations and service
-    authorizations are auto-accepted in both directions
+  - NoInputNoOutput agent on org.bluez: confirmations and service
+    authorizations are automatic only for the currently solicited Zero/Pico;
+    unsolicited devices are rejected
   - polls the zero's /api/graph: a bt link "connecting"/"active" for
     our pc_id means the zero wants us — bounded discovery, then
     Pair + Trusted automatically (trusted is what lets the second hid
@@ -22,14 +23,15 @@ covers the host side with zero interaction:
     unit.
 
 conf: /etc/pi-keyboard-agent.conf (root) or
-~/.config/pi-keyboard-companion.conf — host=, pass=, pc_id=,
-usbip_port= (default 3250). pc_id must match the zero's model.
+~/.config/pi-keyboard-companion.conf — wg_zero_ip=, api_host=, tls_ca=,
+pass=, pc_id=, usbip_port= (default 3250). pc_id must match the zero's model.
 """
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import urllib.request
 
@@ -47,17 +49,38 @@ RPI_OUI = "B8:27:EB"
 USBIP = "/usr/sbin/usbip"
 USBIP_DEF_PORT = "3250"
 USBIP_DEF_DEV = "usbip-vudc.0"
+BLE_ALLOWED_NAMES = set()
 
 
 class Agent(dbus.service.Object):
-    """NoInputNoOutput: everything is accepted without user input."""
+    """NoInputNoOutput for the currently selected Zero/Pico only."""
+
+    def __init__(self, bus, path):
+        super().__init__(bus, path)
+        self.bus = bus
+
+    def allowed(self, device):
+        try:
+            props = dbus.Interface(self.bus.get_object("org.bluez", device),
+                                   "org.freedesktop.DBus.Properties").GetAll(
+                                       "org.bluez.Device1")
+            return str(props.get("Name", props.get("Alias", ""))) in BLE_ALLOWED_NAMES
+        except dbus.DBusException:
+            return False
+
+    @staticmethod
+    def reject():
+        raise dbus.exceptions.DBusException("org.bluez.Error.Rejected",
+                                            "pi-keyboard device not selected")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
     def RequestPinCode(self, device):
+        if not self.allowed(device): self.reject()
         return "0000"
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
     def RequestPasskey(self, device):
+        if not self.allowed(device): self.reject()
         return dbus.UInt32(0)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
@@ -70,15 +93,15 @@ class Agent(dbus.service.Object):
 
     @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
     def RequestConfirmation(self, device, passkey):
-        pass
+        if not self.allowed(device): self.reject()
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
     def RequestAuthorization(self, device):
-        pass
+        if not self.allowed(device): self.reject()
 
     @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
     def AuthorizeService(self, device, uuid):
-        pass
+        if not self.allowed(device): self.reject()
 
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Release(self):
@@ -100,15 +123,32 @@ def conf():
     return out
 
 
-def graph(cfg):
-    host, token = cfg.get("host"), cfg.get("pass", "")
-    if not host:
+def secure_endpoint(cfg):
+    """The agent never falls back to the LAN API address.
+
+    api_host is normally the Zero's WireGuard address.  A CA file is
+    mandatory: accepting an unknown local certificate would defeat TLS.
+    """
+    host = cfg.get("api_host") or cfg.get("wg_zero_ip")
+    ca = cfg.get("tls_ca", "/etc/pi-keyboard/ca.crt")
+    if not host or not os.path.isfile(ca):
         return None
+    return host, ca
+
+
+def graph(cfg):
+    endpoint = secure_endpoint(cfg)
+    token = cfg.get("pass", "")
+    if not endpoint:
+        return None
+    host, ca = endpoint
+    port = cfg.get("https_port", "8443")
     req = urllib.request.Request(
-        f"http://{host}:8080/api/graph",
+        f"https://{host}:{port}/api/graph",
         headers={"Authorization": f"Bearer {token}"})
     try:
-        return json.loads(urllib.request.urlopen(req, timeout=3).read())
+        ctx = ssl.create_default_context(cafile=ca)
+        return json.loads(urllib.request.urlopen(req, timeout=3, context=ctx).read())
     except Exception:
         return None
 
@@ -177,8 +217,11 @@ class Bt:
         # zero's outbound dial must find it listening at all times
         self.adapter_set("Powered", True)
         wanted = bt_wanted(g, conf())
+        global BLE_ALLOWED_NAMES
         if wanted is None:
+            BLE_ALLOWED_NAMES = set()
             return True                    # graph down — keep state
+        BLE_ALLOWED_NAMES = set(wanted)
         missing = False
         for name in wanted:
             dev = self.find(name)
@@ -313,7 +356,11 @@ class Uv:
         want = uv_wanted(g, cfg)
         if want is None:               # graph unreadable — keep state
             return True
-        host = cfg.get("host", "")
+        # USB/IP is deliberately pinned to the overlay.  A missing tunnel
+        # means no attach, never a transparent fallback to cfg['host'].
+        host = cfg.get("wg_zero_ip", "")
+        if not host or not wg_healthy():
+            return True
         known = self.ports()
         # the server may drop our attach (unbind, device reset or a
         # hardware mode change): a port that vanished must be
@@ -348,13 +395,22 @@ class Uv:
         return True
 
 
+def wg_healthy():
+    try:
+        out = subprocess.run(["wg", "show", "pk0", "latest-handshakes"],
+                             capture_output=True, text=True, timeout=3).stdout.split()
+        return bool(out and any(int(v) > 0 for v in out[1::2]))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 def caps_report(cfg, ux):
     """PKCAP1|<pc_id>|<secret>|<fields> on udp/7214 — the daemon never
     probes pcs itself; the agent reports what it actually sees:
     usbip installed / vhci_hcd loaded / an attach held."""
-    host, pcid = cfg.get("host"), cfg.get("pc_id")
+    host, pcid = cfg.get("wg_zero_ip"), cfg.get("pc_id")
     secret = cfg.get("secret", "")
-    if not host or not pcid:
+    if not host or not pcid or not wg_healthy():
         return
     # systemd's default PATH omits /usr/sbin on Debian, even though usbip
     # is installed there.  Probe the configured absolute path first so the
@@ -365,7 +421,7 @@ def caps_report(cfg, ux):
     except OSError:
         c = 0
     a = 1 if ux.attached else 0
-    fields = f"agent=pk;usbipv={i},{c},{a};usbipr={i},{c},{a}"
+    fields = f"agent=pk;wg=1,1,1;usbipv={i},{c},{a};usbipr={i},{c},{a}"
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.sendto(f"PKCAP1|{pcid}|{secret}|{fields}".encode(), (host, 7214))

@@ -3,7 +3,7 @@
  * - reads the pkrecv receiver status (/run/pi-keyboard-recv/status)
  * - controls the local systemd service
  * - discovers Zeros on the lan (udp/7213 broadcast)
- * - controls multi-PC routing via the Zero's http api (same api as the
+ * - controls multi-PC routing via the Zero's verified HTTPS api (same api as the
  *   web site — a single control path, no parallel protocol)
  * - persistent id of this pc (machine-id), proposed as pc id
  *
@@ -81,14 +81,20 @@ static void conf_save(ui_t *ui) {
     char dir[512];
     snprintf(dir, sizeof(dir), "%s/.config", getenv("HOME") ? getenv("HOME") : "/tmp");
     mkdir(dir, 0755);
+    /* Preserve provisioning fields before truncating the file. */
+    char pcid[128] = {0}, secret[128] = {0}, wgip[128] = {0}, ca[256] = {0};
+    read_key(path, "pc_id", pcid, sizeof(pcid));
+    read_key(path, "secret", secret, sizeof(secret));
+    read_key(path, "wg_zero_ip", wgip, sizeof(wgip));
+    read_key(path, "tls_ca", ca, sizeof(ca));
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "host=%s\n", gtk_entry_get_text(GTK_ENTRY(ui->entry_host)));
     fprintf(f, "pass=%s\n", gtk_entry_get_text(GTK_ENTRY(ui->entry_pass)));
-    /* pairing fields written by hand or provisioned — keep them */
-    char v[128];
-    if (read_key(path, "pc_id", v, sizeof(v)) && v[0]) fprintf(f, "pc_id=%s\n", v);
-    if (read_key(path, "secret", v, sizeof(v)) && v[0]) fprintf(f, "secret=%s\n", v);
+    if (pcid[0]) fprintf(f, "pc_id=%s\n", pcid);
+    if (secret[0]) fprintf(f, "secret=%s\n", secret);
+    if (wgip[0]) fprintf(f, "wg_zero_ip=%s\n", wgip);
+    if (ca[0]) fprintf(f, "tls_ca=%s\n", ca);
     fclose(f);
 }
 
@@ -152,10 +158,10 @@ static gboolean caps_tick(gpointer data) {
     (void)data;
     char path[512], host[128] = {0}, pcid[64] = {0}, secret[80] = {0};
     conf_path(path, sizeof(path));
-    read_key(path, "host", host, sizeof(host));
+    read_key(path, "wg_zero_ip", host, sizeof(host));
     read_key(path, "pc_id", pcid, sizeof(pcid));
     read_key(path, "secret", secret, sizeof(secret));
-    if (!host[0] || !pcid[0]) return TRUE;   /* not paired yet — nothing to say */
+    if (!host[0] || !pcid[0]) return TRUE;   /* no secure peer — do not leak caps */
 
     char fields[700], tmp[128], *p = fields;
     p += sprintf(p, "comp=%s", COMPANION_VER);
@@ -173,7 +179,12 @@ static gboolean caps_tick(gpointer data) {
     int u_i = sys_probe("command -v pkrecv >/dev/null && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
     int u_c = sys_probe("systemctl cat pkrecv >/dev/null 2>&1 && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
     int u_a = sys_probe("systemctl is-active --quiet pkrecv && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
-    p += sprintf(p, ";udp=%d,%d,%d", u_i, u_c, u_a);
+    char wg[32] = {0};
+    int wg_a = sys_probe("wg show pk0 latest-handshakes 2>/dev/null | awk '$2 > 0 {print 1; exit}'", wg, sizeof(wg)) && wg[0] == '1';
+    int wg_i = sys_probe("command -v wg >/dev/null && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    int wg_c = sys_probe("ip link show pk0 >/dev/null 2>&1 && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
+    if (!wg_a) return TRUE;          /* never send PKCAP outside a live tunnel */
+    p += sprintf(p, ";udp=%d,%d,%d;wg=%d,%d,%d", u_i, u_c, u_a, wg_i, wg_c, wg_a);
     int v_i = sys_probe("test -x /usr/sbin/usbip || command -v usbip >/dev/null; echo $?", tmp, sizeof(tmp)) && tmp[0] == '0';
     int v_c = sys_probe("lsmod | grep -q '^vhci_hcd' && echo 1 || echo 0", tmp, sizeof(tmp)) && tmp[0] == '1';
     p += sprintf(p, ";usbipv=%d,%d,0;usbipr=%d,0,0", v_i, v_c, v_i);
@@ -470,24 +481,35 @@ static gboolean bt_tick(gpointer ud) {
     return G_SOURCE_CONTINUE;
 }
 
-/* ---------- minimal http client to the zero's api ----------
- * http/1.0, short connection, simple json. enough for the local api —
- * no tls on the lan, per spec. */
+/* ---------- minimal HTTPS client to the zero's api ----------
+ * The local CA is mandatory.  There is intentionally no HTTP fallback and
+ * no certificate-validation bypass. */
 static int http_req(const char *host, const char *method, const char *path,
                     const char *token, const char *body, char *out, size_t cap) {
-    struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, "8080", &hints, &res) != 0 || !res) return -1;
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (fd < 0) { freeaddrinfo(res); return -1; }
-    struct timeval tv = { .tv_sec = 3 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
-        close(fd); freeaddrinfo(res); return -1;
+    char conf[512], ca[512] = {0};
+    conf_path(conf, sizeof(conf));
+    read_key(conf, "tls_ca", ca, sizeof(ca));
+    if (!ca[0]) snprintf(ca, sizeof(ca), "%s", "/etc/pi-keyboard/ca.crt");
+    if (!ca[0] || !g_file_test(ca, G_FILE_TEST_IS_REGULAR)) return -1;
+    GError *err = NULL;
+    GSocketClient *client = g_socket_client_new();
+    g_socket_client_set_timeout(client, 3);
+    GSocketConnection *raw = g_socket_client_connect_to_host(client, host, 8443,
+                                                               NULL, &err);
+    if (!raw) { g_clear_error(&err); g_object_unref(client); return -1; }
+    GSocketConnectable *identity = G_SOCKET_CONNECTABLE(g_network_address_new(host, 8443));
+    GTlsClientConnection *tls = G_TLS_CLIENT_CONNECTION(
+        g_tls_client_connection_new(G_IO_STREAM(raw), identity, &err));
+    g_object_unref(identity);
+    g_object_unref(raw);
+    if (!tls) { g_clear_error(&err); g_object_unref(client); return -1; }
+    GTlsDatabase *db = g_tls_file_database_new(ca, &err);
+    if (!db) { g_clear_error(&err); g_object_unref(tls); g_object_unref(client); return -1; }
+    g_tls_connection_set_database(G_TLS_CONNECTION(tls), db);
+    g_object_unref(db);
+    if (!g_tls_connection_handshake(G_TLS_CONNECTION(tls), NULL, &err)) {
+        g_clear_error(&err); g_object_unref(tls); g_object_unref(client); return -1;
     }
-    freeaddrinfo(res);
     char req[2048];
     int blen = body ? (int)strlen(body) : 0;
     int n = snprintf(req, sizeof(req),
@@ -498,17 +520,26 @@ static int http_req(const char *host, const char *method, const char *path,
                      token && token[0] ? "\r\n" : "",
                      blen ? "Content-Type: application/json\r\n" : "",
                      blen, body ? body : "");
-    if (write(fd, req, (size_t)n) < 0) { close(fd); return -1; }
+    gsize written = 0;
+    if (!g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(tls)),
+                                   req, (gsize)n, &written, NULL, &err)) {
+        g_clear_error(&err); g_object_unref(tls); g_object_unref(client); return -1;
+    }
     /* response: skip headers, keep the body */
     size_t total = 0;
     static char buf[131072];
     for (;;) {
-        ssize_t r = read(fd, buf + total, sizeof(buf) - 1 - total);
+        gssize r = g_input_stream_read(g_io_stream_get_input_stream(G_IO_STREAM(tls)),
+                                        buf + total, sizeof(buf) - 1 - total,
+                                        NULL, &err);
         if (r <= 0) break;
         total += (size_t)r;
         if (total >= sizeof(buf) - 1) break;
     }
-    close(fd);
+    g_clear_error(&err);
+    g_io_stream_close(G_IO_STREAM(tls), NULL, NULL);
+    g_object_unref(tls);
+    g_object_unref(client);
     buf[total] = 0;
     char *sep = strstr(buf, "\r\n\r\n");
     if (!sep) return -1;
@@ -788,7 +819,7 @@ static void open_web(GtkWidget *w, gpointer data) {
     (void)w;
     const char *host = gtk_entry_get_text(GTK_ENTRY(ui->entry_host));
     char cmd[512];
-    snprintf(cmd, sizeof(cmd), "xdg-open 'http://%s:8080' >/dev/null 2>&1 &", host);
+    snprintf(cmd, sizeof(cmd), "xdg-open 'https://%s:8443' >/dev/null 2>&1 &", host);
     if (system(cmd)) { /* best effort */ }
 }
 
@@ -879,7 +910,7 @@ static void activate(GtkApplication *app, gpointer data) {
     int zr = 0;
     gtk_grid_attach(GTK_GRID(zgrid), gtk_label_new("host:"), 0, zr, 1, 1);
     ui->entry_host = gtk_entry_new();
-    gtk_entry_set_text(GTK_ENTRY(ui->entry_host), "192.168.2.62");
+    gtk_entry_set_text(GTK_ENTRY(ui->entry_host), "10.77.0.1");
     gtk_grid_attach(GTK_GRID(zgrid), ui->entry_host, 1, zr, 2, 1);
     zr++;
     GtkWidget *lpass = gtk_label_new("web password:");

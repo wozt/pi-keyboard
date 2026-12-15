@@ -296,6 +296,9 @@ static void attach_pc_caps(struct pkmodel *m, const struct pkg_state *st)
         p->last_seen_ms = c->last_seen_ms;
         p->pico_local = c->pico_local;
         p->ssh_ok = c->ssh_ok;
+        p->wg_installed = c->wg_installed;
+        p->wg_configured = c->wg_configured;
+        p->wg_active = c->wg_active;
         /* the physical usb-pico port exists only where the cable
          * lands (usb_owner); a companion reporting the pico on a
          * non-owner pc = conflicting identities, flagged */
@@ -370,6 +373,8 @@ static void attach_configured_aggregators(struct pkmodel *m,
             snprintf(m->pc[pi].ssh_user, sizeof(m->pc[pi].ssh_user), "%s",
                      cfg->pc_meta[i].ssh_user);
             m->pc[pi].ssh_port = cfg->pc_meta[i].ssh_port;
+            snprintf(m->pc[pi].wg_ip, sizeof(m->pc[pi].wg_ip), "%s",
+                     cfg->pc_meta[i].wg_ip);
         }
     }
     for (int i = 0; i < cfg->output_count; i++) {
@@ -584,6 +589,7 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
         char arch[sizeof(p->arch) * 2];
         char cver[sizeof(p->companion_ver) * 2];
         char su[sizeof(p->ssh_user) * 2];
+        char wgip[sizeof(p->wg_ip) * 2];
         jesc(addr, sizeof(addr), p->addr);
         jesc(os, sizeof(os), p->os);
         jesc(mid, sizeof(mid), p->machine_id);
@@ -591,16 +597,19 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
         jesc(arch, sizeof(arch), p->arch);
         jesc(cver, sizeof(cver), p->companion_ver);
         jesc(su, sizeof(su), p->ssh_user);
+        jesc(wgip, sizeof(wgip), p->wg_ip);
         n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"name\":\"%s\","
                       "\"addr\":\"%s\",\"os\":\"%s\",\"transports\":%u,\"online\":%d,"
                       "\"mid\":\"%s\",\"os_ver\":\"%s\",\"arch\":\"%s\","
                       "\"companion\":\"%s\",\"companion_online\":%d,"
                       "\"seen_ms\":%llu,\"pico_local\":%d,"
-                      "\"ssh_user\":\"%s\",\"ssh_port\":%d,\"ssh_ok\":%d,\"caps\":{",
+                      "\"ssh_user\":\"%s\",\"ssh_port\":%d,\"ssh_ok\":%d,"
+                      "\"wg_ip\":\"%s\",\"wg_installed\":%d,\"wg_configured\":%d,\"wg_active\":%d,\"caps\":{",
                       i ? "," : "", p->id, esc, addr, os, p->transports_mask, p->online,
                       mid, osv, arch, cver, p->companion_online,
                       (unsigned long long)p->last_seen_ms, p->pico_local,
-                      su, p->ssh_port, p->ssh_ok);
+                      su, p->ssh_port, p->ssh_ok, wgip, p->wg_installed,
+                      p->wg_configured, p->wg_active);
         for (int t = 0; t < PKT_COUNT; t++) {
             char why[128];
             jesc(why, sizeof(why), p->cap[t].reason);

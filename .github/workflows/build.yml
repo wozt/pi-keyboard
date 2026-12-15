@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
   pull_request:
 
 jobs:
@@ -44,6 +44,17 @@ jobs:
 
       - name: Build + tests composants Zero (pkflash, pkweb, protocole)
         run: ./tools/build/build-zero.sh
+
+      - name: Security transport syntax and HTTPS loopback build
+        run: |
+          set -e
+          sh -n zero/security/pk-wg-zero zero/security/pk-tls-local zero/security/install-security.sh zero/security/enable-https.sh
+          sh -n pc/security/pk-wg-peer pc/security/install-security.sh tools/pk-remote.sh
+          python3 -m py_compile pc/agent/pk-agent.py
+          cc -Wall -Wextra -O2 -pthread -o /tmp/pkweb \
+            zero/web/pkweb.c common/sha256/sha256.c -Icommon/sha256
+          /tmp/pkweb --bind invalid 2>&1 | grep -q 'invalid bind address'
+          sh tests/unit/test_secure_transports.sh
 
       - uses: actions/upload-artifact@v4
         with:

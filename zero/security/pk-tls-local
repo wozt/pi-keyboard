@@ -1,0 +1,24 @@
+#!/bin/sh
+# Root-only local CA and HTTPS leaf generator. Private keys never leave this host.
+set -eu
+DIR=/etc/pi-keyboard/tls; ENV=/etc/pi-keyboard/security.env
+umask 077; mkdir -p "$DIR"
+PK_TLS_NAME=pi-keyboard.local; PK_TLS_IPS=10.77.0.1
+[ -r "$ENV" ] && . "$ENV"
+command -v openssl >/dev/null 2>&1 || { echo 'error=missing-openssl' >&2; exit 1; }
+[ -s "$DIR/ca.key" ] || { openssl genpkey -algorithm ED25519 -out "$DIR/ca.key"; chmod 600 "$DIR/ca.key"; }
+[ -s "$DIR/ca.crt" ] || { openssl req -x509 -new -key "$DIR/ca.key" -out "$DIR/ca.crt" -days 3650 -subj '/CN=pi-keyboard local CA'; chmod 644 "$DIR/ca.crt"; }
+if [ "${1:-}" = ca ]; then echo "ca_cert=$DIR/ca.crt"; exit 0; fi
+san="DNS:$PK_TLS_NAME"
+# Include every currently configured global IPv4 address as a SAN.  This
+# keeps browser access on the LAN valid while the PC agents deliberately use
+# only the WireGuard address. Duplicates are harmless to OpenSSL.
+for ip in $PK_TLS_IPS $(ip -o -4 addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}'); do
+  case "$ip" in *[!0-9.]*|"") ;; *) san="$san,IP:$ip";; esac
+done
+openssl genpkey -algorithm ED25519 -out "$DIR/server.key"; chmod 600 "$DIR/server.key"
+openssl req -new -key "$DIR/server.key" -out "$DIR/server.csr" -subj "/CN=$PK_TLS_NAME"
+ext=$(mktemp "$DIR/ext.XXXXXX")
+printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth\n' "$san" >"$ext"
+openssl x509 -req -in "$DIR/server.csr" -CA "$DIR/ca.crt" -CAkey "$DIR/ca.key" -CAcreateserial -out "$DIR/server.crt" -days 825 -extfile "$ext"
+rm -f "$DIR/server.csr" "$ext"; chmod 644 "$DIR/server.crt"; echo "certificate=$DIR/server.crt"; echo "ca_cert=$DIR/ca.crt"; echo "san=$san"

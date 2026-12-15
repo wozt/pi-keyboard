@@ -260,8 +260,10 @@ static void send_ack(int sfd, const struct sockaddr_in *src,
 
 int main(int argc, char **argv) {
     int port = 7210;
+    const char *bind_addr = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bind_addr = argv[++i];
     }
     int ufd = create_uinput();
     for (int i = 0; i < PKRECV_MAX_GAMEPADS; i++) gamepads[i].fd = -1;
@@ -270,9 +272,12 @@ int main(int argc, char **argv) {
     struct sockaddr_in sin = {0};
     sin.sin_family = AF_INET;
     sin.sin_port = htons((uint16_t)port);
-    sin.sin_addr.s_addr = INADDR_ANY;
+    if (bind_addr && inet_pton(AF_INET, bind_addr, &sin.sin_addr) != 1) {
+        fprintf(stderr, "invalid --bind address\n"); return 2;
+    }
+    if (!bind_addr) sin.sin_addr.s_addr = INADDR_ANY;
     if (bind(sfd, (struct sockaddr *)&sin, sizeof(sin)) < 0) { perror("bind"); return 1; }
-    fprintf(stderr, "pkrecv listening udp/%d\n", port);
+    fprintf(stderr, "pkrecv listening %s udp/%d\n", bind_addr ? bind_addr : "any", port);
     pkrecv_core_init(&core);
     last_packet_us = now_us();
     last_stats_us = last_packet_us;

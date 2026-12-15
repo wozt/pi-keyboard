@@ -1,0 +1,21 @@
+#!/bin/sh
+# Explicit HTTPS activation for pkweb.  No packet filter is installed or
+# changed: Caddy only terminates TLS and proxies to loopback pkweb.
+set -eu
+ENV=/etc/pi-keyboard/security.env
+[ -r "$ENV" ] && . "$ENV"
+: "${PK_TLS_NAME:=pi-keyboard.local}"
+command -v caddy >/dev/null 2>&1 || {
+  apt-get update && apt-get install -y caddy
+}
+/usr/local/lib/pi-keyboard/pk-tls-local
+install -d -o root -g caddy -m 750 /etc/pi-keyboard/tls
+chown root:caddy /etc/pi-keyboard/tls/server.key /etc/pi-keyboard/tls/server.crt
+chmod 640 /etc/pi-keyboard/tls/server.key
+case "$PK_TLS_NAME" in *[!A-Za-z0-9.-]*|"") echo 'error=invalid-tls-name' >&2; exit 2;; esac
+sed "s/pi-keyboard\.local/$PK_TLS_NAME/g" /etc/pi-keyboard/Caddyfile.template \
+  >/etc/caddy/Caddyfile
+chmod 644 /etc/caddy/Caddyfile
+systemctl enable --now caddy
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+echo "https=https://$PK_TLS_NAME:8443"

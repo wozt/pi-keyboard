@@ -121,6 +121,10 @@ struct pkpc {
     char    ssh_user[32];
     uint16_t ssh_port;
     uint8_t ssh_ok;               /* key-based ssh verified */
+    char    wg_ip[16];            /* configured peer address, no key material */
+    uint8_t wg_installed;
+    uint8_t wg_configured;
+    uint8_t wg_active;            /* last signed capability report used pk0 */
 };
 
 #define PKM_LINK_ID_LEN 160         /* "<src>.<transport>><pc>" */

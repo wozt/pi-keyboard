@@ -1,0 +1,5 @@
+# Public TLS endpoint. pkweb remains reachable only on 127.0.0.1:8080.
+https://pi-keyboard.local:8443 {
+    tls /etc/pi-keyboard/tls/server.crt /etc/pi-keyboard/tls/server.key
+    reverse_proxy 127.0.0.1:8080
+}

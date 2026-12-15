@@ -11,6 +11,7 @@
 #   pk-remote probe <user@host> [port]         (read-only discovery, key auth)
 #   pk-remote install <user@host> <comp> [port]
 #   pk-remote svc <user@host> <unit> <action> [port]
+#   pk-remote secure <user@host> <pc-id> <overlay-ip> [port]
 #
 # security: strict host key checking against a dedicated known_hosts;
 # password auth only via the SSHPASS env var (never on argv/logs);
@@ -49,6 +50,28 @@ gen_key() {
         ssh-keygen -t ed25519 -N "" -f "$KEY" -C "pi-keyboard-zero" >/dev/null
         chmod 600 "$KEY"
     fi
+}
+
+pc_secret() {
+    # The secret is read over the local Unix control socket and is written to
+    # the peer only on SSH stdin. It is never an argv value, API response, or
+    # diagnostic line.
+    python3 - "$1" <<'PY'
+import socket, sys
+for path in ("/run/pi-keyboard/control.sock", "/tmp/pi-keyboard-control.sock"):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(path)
+        s.sendall(("PCSECRET " + sys.argv[1] + "\n").encode())
+        value = s.recv(256).decode().strip()
+        s.close()
+        if value and not value.startswith("ERR"):
+            print(value)
+            raise SystemExit(0)
+    except OSError:
+        pass
+raise SystemExit("error=pc-secret-unavailable")
+PY
 }
 
 # read-only discovery script pushed on stdin — fixed content, runs
@@ -207,6 +230,68 @@ svc)
          echo svc_state=\$(systemctl is-active $unit 2>/dev/null)"
     ;;
 
+secure)
+    # SSH is the authenticated bootstrap channel.  Only public WireGuard
+    # keys cross it; each private key is generated and stays on its own host.
+    target=${1:?user@host required}; pcid=${2:?pc id}; peer_ip=${3:?overlay ip}; port=${4:-22}
+    case "$pcid:$peer_ip" in *[!A-Za-z0-9_.:\-]*|*..*) echo "error=invalid-peer"; exit 2;; esac
+    [ -x /usr/local/lib/pi-keyboard/pk-wg-zero ] || { echo "error=zero-security-not-installed"; exit 2; }
+    tmpd=$(mktemp -d)
+    cp "$SRC/pc/security/pk-wg-peer" "$tmpd/pk-wg-peer"
+    cp "$SRC/pc/agent/pk-agent.py" "$SRC/pc/agent/pk-agent.service" "$tmpd/"
+    tar -cz -C "$tmpd" . | ssh -o ConnectTimeout=8 -o BatchMode=yes \
+        -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
+        "rm -rf /tmp/pk-security-inst && mkdir -p /tmp/pk-security-inst && tar -xz -C /tmp/pk-security-inst && \
+         sudo -n apt-get update -qq && sudo -n apt-get install -y -qq wireguard-tools curl python3-dbus python3-gi && \
+         sudo -n install -d -m700 /etc/pi-keyboard/wireguard && sudo -n install -d -m755 /usr/local/lib/pi-keyboard && \
+         sudo -n install -m700 /tmp/pk-security-inst/pk-wg-peer /usr/local/lib/pi-keyboard/pk-wg-peer && \
+         sudo -n install -m755 /tmp/pk-security-inst/pk-agent.py /usr/local/bin/pk-agent.py && \
+         sudo -n install -m644 /tmp/pk-security-inst/pk-agent.service /etc/systemd/system/pk-agent.service && \
+         sudo -n systemctl daemon-reload && sudo -n systemctl enable pk-agent && \
+         sudo -n /usr/local/lib/pi-keyboard/pk-wg-peer prepare"
+    rc=$?; rm -rf "$tmpd"; [ $rc -eq 0 ] || exit $rc
+    # Repeat a tiny fixed command to read the public key.  Its format is
+    # validated before it reaches the local WireGuard helper.
+    peer_pub=$(ssh -o ConnectTimeout=8 -o BatchMode=yes -o UserKnownHostsFile="$KH" \
+        -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
+        "sudo -n /usr/local/lib/pi-keyboard/pk-wg-peer prepare" | awk -F= '/^public_key=/{print $2; exit}')
+    case "$peer_pub" in [A-Za-z0-9+/]*=) ;; *) echo "error=bad-peer-public-key"; exit 1;; esac
+    /usr/local/lib/pi-keyboard/pk-wg-zero init >/dev/null
+    zero_pub=$(/usr/local/lib/pi-keyboard/pk-wg-zero add-peer "$pcid" "$peer_pub" "$peer_ip" | awk -F= '/^zero_public_key=/{print $2}')
+    zero_ip=$(/usr/local/lib/pi-keyboard/pk-wg-zero status | awk -F= '/^zero_address=/{print $2; exit}')
+    # The endpoint is only the WireGuard outer UDP carrier. The protected
+    # transports themselves use zero_ip and never the LAN address.
+    zero_lan=$(ip route get "${target#*@}" 2>/dev/null | awk '/src/{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1);exit}}')
+    [ -n "$zero_lan" ] || { echo "error=cannot-detect-zero-lan-address"; exit 1; }
+    ssh -o ConnectTimeout=8 -o BatchMode=yes -o UserKnownHostsFile="$KH" \
+        -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
+        "sudo -n /usr/local/lib/pi-keyboard/pk-wg-peer configure '$peer_ip' '$zero_pub' '$zero_ip' '$zero_lan' 51820"
+    # pkrecv only accepts reports on the overlay after provisioning.  This
+    # does not filter LAN ports; it simply prevents this application from
+    # consuming a clear-text report on another local address.
+    ssh -o ConnectTimeout=8 -o BatchMode=yes -o UserKnownHostsFile="$KH" \
+        -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
+        "sudo -n install -d -m755 /etc/pi-keyboard && \
+         printf '%s\\n' 'PKRECV_BIND=--bind $peer_ip' | sudo -n tee /etc/pi-keyboard/receiver.env >/dev/null && \
+         sudo -n systemctl try-restart pkrecv || true"
+    # Trust anchor distribution is authenticated by the same verified SSH
+    # host key. The CA private key is never copied.
+    ssh -o ConnectTimeout=8 -o BatchMode=yes -o UserKnownHostsFile="$KH" \
+        -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
+        "sudo -n install -d -m755 /etc/pi-keyboard && sudo -n tee /etc/pi-keyboard/ca.crt >/dev/null && sudo -n chmod 644 /etc/pi-keyboard/ca.crt" \
+        < /etc/pi-keyboard/tls/ca.crt
+    secret=$(pc_secret "$pcid") || exit 1
+    # Existing web password stays untouched. The pairing secret follows the
+    # verified SSH channel on stdin, never command arguments or JSON.
+    printf '%s\n' "pc_id=$pcid" "secret=$secret" "wg_zero_ip=$zero_ip" "api_host=$zero_ip" "https_port=8443" "tls_ca=/etc/pi-keyboard/ca.crt" | \
+        ssh -o ConnectTimeout=8 -o BatchMode=yes -o UserKnownHostsFile="$KH" \
+            -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
+            "sudo -n tee -a /etc/pi-keyboard-agent.conf >/dev/null && sudo -n chmod 600 /etc/pi-keyboard-agent.conf && \
+             sudo -n systemctl restart pk-agent && \
+             curl --cacert /etc/pi-keyboard/ca.crt -sS -o /dev/null -I https://$zero_ip:8443/"
+    echo "secure=ok"; echo "wg_address=$peer_ip"; echo "zero_wg_address=$zero_ip"
+    ;;
+
 uninstall)
     target=${1:?user@host required}; comp=${2:?component}; port=${3:-22}
     case "$comp" in
@@ -239,5 +324,5 @@ uninstall)
     esac
     ;;
 
-*) echo "usage: pk-remote {pubkey|fingerprint|trust|key-install|probe|install|svc|uninstall} ..." >&2; exit 2 ;;
+*) echo "usage: pk-remote {pubkey|fingerprint|trust|key-install|probe|install|svc|secure|uninstall} ..." >&2; exit 2 ;;
 esac

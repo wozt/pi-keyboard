@@ -759,7 +759,7 @@ static void route_api(request_t *r) {
          * explicit whitelist, nothing else goes through */
         static const char *const allowed[] = {
             "PCADD ", "PCDEL ", "PCRENAME ", "PCUSB ", "BTPAIR",
-            "RELEASEALL", "RESYNC", "PCMETA ", "PCSECRET ", "PCSSHOK ",
+            "RELEASEALL", "RESYNC", "PCMETA ", "PCWG ", "PCSSHOK ",
             "PCSELECT ", "PCTR ", "PCEPADD ", "PCEPDEL ",
             "PCCAP ", "PCSTATE", "DEVRESET ",
             NULL
@@ -793,7 +793,7 @@ static void route_api(request_t *r) {
          * fixed argv; no shell, no arbitrary remote commands */
         static const char *PKREMOTE = "/usr/local/lib/pi-keyboard/pk-remote";
         char op[24] = {0}, pcid[64] = {0}, host[128] = {0}, user[64] = {0};
-        char port[8] = "22", pw[128] = {0}, comp[32] = {0}, unit[48] = {0};
+        char port[8] = "22", pw[128] = {0}, comp[32] = {0}, unit[48] = {0}, wg_ip[32] = {0};
         char act[16] = {0}, target[160] = {0};
         json_get_string(r->body, "op", op, sizeof(op));
         json_get_string(r->body, "pc", pcid, sizeof(pcid));
@@ -804,6 +804,7 @@ static void route_api(request_t *r) {
         json_get_string(r->body, "comp", comp, sizeof(comp));
         json_get_string(r->body, "unit", unit, sizeof(unit));
         json_get_string(r->body, "act", act, sizeof(act));
+        json_get_string(r->body, "wg_ip", wg_ip, sizeof(wg_ip));
         if (user[0] && host[0]) snprintf(target, sizeof(target), "%s@%s", user, host);
 
         char *argv[8];
@@ -847,6 +848,16 @@ static void route_api(request_t *r) {
             argv[n++] = unit;
             argv[n++] = act;
             argv[n++] = port;
+        } else if (!strcmp(op, "secure")) {
+            if (!safe_remote_arg(target) || !safe_remote_arg(pcid) || !safe_remote_arg(wg_ip)) {
+                send_json(r->fd, 400, "{\"error\":\"bad-args\"}"); return;
+            }
+            argv[n++] = "secure";
+            argv[n++] = target;
+            argv[n++] = pcid;
+            argv[n++] = wg_ip;
+            argv[n++] = port;
+            tmo = 180;
         } else {
             send_json(r->fd, 400, "{\"error\":\"bad-op\"}");
             return;
@@ -891,6 +902,12 @@ static void route_api(request_t *r) {
             if ((k = strstr(out, "companion=/")))
                 fp += sprintf(fp, "comp=installed;");
             snprintf(cmd, sizeof(cmd), "PCCAP %s|%s", pcid, fields);
+            daemon_cmd(cmd, rep, sizeof(rep));
+        }
+        if (!strcmp(op, "secure") && pcid[0] && wg_ip[0] &&
+            strstr(out, "secure=ok")) {
+            char cmd[128], rep[512];
+            snprintf(cmd, sizeof(cmd), "PCWG %s|%s", pcid, wg_ip);
             daemon_cmd(cmd, rep, sizeof(rep));
         }
         if ((*comp && (!strcmp(op, "install") || !strcmp(op, "svc") ||
@@ -1106,14 +1123,18 @@ done:
 
 int main(int argc, char **argv) {
     int port = DEFAULT_PORT;
+    const char *bind_addr = "127.0.0.1";
     const char *env_port = getenv("PKWEB_PORT");
     if (env_port) port = atoi(env_port);
+    const char *env_bind = getenv("PKWEB_BIND");
+    if (env_bind) bind_addr = env_bind;
     const char *env_static = getenv("PKWEB_STATIC");
     if (env_static) static_dir = env_static;
     const char *env_flash = getenv("PKWEB_PKFLASH");
     if (env_flash) pkflash_bin = env_flash;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bind_addr = argv[++i];
         else if (!strcmp(argv[i], "--static") && i + 1 < argc) static_dir = argv[++i];
         else if (!strcmp(argv[i], "--pkflash") && i + 1 < argc) pkflash_bin = argv[++i];
     }
@@ -1127,14 +1148,17 @@ int main(int argc, char **argv) {
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1) {
+        fprintf(stderr, "invalid bind address: %s\n", bind_addr);
+        return 2;
+    }
     addr.sin_port = htons((uint16_t)port);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
         return 1;
     }
     if (listen(srv, 16) < 0) { perror("listen"); return 1; }
-    printf("pkweb listening on :%d (static=%s)\n", port, static_dir);
+    printf("pkweb listening on %s:%d (static=%s)\n", bind_addr, port, static_dir);
 
     for (;;) {
         int fd = accept(srv, NULL, NULL);

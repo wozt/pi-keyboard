@@ -15,6 +15,10 @@ if [ -f "$SCRIPT_DIR/../updater/pkflash" ]; then
 fi
 
 cp "$SCRIPT_DIR/pkweb.service" /etc/systemd/system/pkweb.service
+if [ -x "$SCRIPT_DIR/../security/install-security.sh" ]; then
+    "$SCRIPT_DIR/../security/install-security.sh"
+    /usr/local/lib/pi-keyboard/enable-https
+fi
 systemctl daemon-reload
 systemctl enable --now pkweb.service
-echo "pkweb installed and started on port 8080"
+echo "pkweb installed on loopback; HTTPS is served by Caddy on port 8443"
