@@ -12,7 +12,7 @@ PK_WG_NETWORK=10.77.0.0/24; PK_WG_ZERO_IP=10.77.0.1; PK_WG_PORT=51820
 key="$STATE/private.key"; pub="$STATE/public.key"
 ensure_key(){ [ -s "$key" ] || { wg genkey >"$key"; chmod 600 "$key"; }; wg pubkey <"$key" >"$pub"; chmod 644 "$pub"; }
 network_ok(){
-  case "$PK_WG_NETWORK:$PK_WG_ZERO_IP" in *[!0-9./]*) die "invalid-network";; esac
+  case "$PK_WG_NETWORK:$PK_WG_ZERO_IP" in *[!0-9./:]*) die "invalid-network";; esac
   # A route for the chosen overlay that does not belong to pk0 means the
   # requested private subnet is already in use. Do not silently steal it.
   if ip -4 route show table all "$PK_WG_NETWORK" 2>/dev/null | grep -v -E "(^| )dev $IFACE( |$)" | grep -q .; then
