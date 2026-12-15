@@ -1,0 +1,7 @@
+# Public TLS endpoint. pkweb remains reachable only on 127.0.0.1:8080.
+# Filled by enable-https from the configured DNS name plus every certificate
+# SAN IP.  443 is browser-facing; 8443 remains for existing agents.
+{{PK_TLS_SITES}} {
+    tls /etc/pi-keyboard/tls/server.crt /etc/pi-keyboard/tls/server.key
+    reverse_proxy 127.0.0.1:8080
+}

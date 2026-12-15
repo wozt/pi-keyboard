@@ -5,7 +5,9 @@ After=network.target pkdaemon.service
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/local/bin/pkweb
+# The public endpoint is Caddy/TLS.  pkweb carries authenticated API traffic
+# only over loopback, never directly over Wi-Fi.
+ExecStart=/usr/local/bin/pkweb --bind 127.0.0.1 --port 8080
 Restart=always
 RestartSec=2
 

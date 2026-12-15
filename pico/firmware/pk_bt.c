@@ -1,7 +1,9 @@
-/* pk_bt — bt-pico transport: classic bluetooth hid device served by the
- * pico w's cyw43439 (spi bus + dedicated antenna — nothing is shared
- * with the zero's wifi/bt combo chip). armed by the zero over uart;
- * forwards PK_MSG_BT_HID reports as hid interrupt messages.
+/* pk_bt — bt-pico transport: BLE HID over GATT (HOGP) served by the
+ * pico 2 w's cyw43439 (spi bus + dedicated antenna). armed by the zero
+ * over uart; forwards PK_MSG_BT_HID reports as att notifications.
+ *
+ * classic sdp/l2cap was retired: the chip's classic baseband proved
+ * unreliable (docs/incident-0003) — the same radio works fine in LE.
  *
  * threading: cyw43 spi transactions block ~1ms — the reason the led
  * lives on core1. btstack therefore also runs entirely on core1:
@@ -9,18 +11,18 @@
  * over through an spsc ring. core0 never touches the chip while
  * emitting hid over usb.
  *
- * flash: no tlv — the flash bank writes via flash_safe_execute
- * (multicore lockout) which deadlocks against core1's cyw43 traffic
- * (see PK_UPDATE_SCRATCH_MAGIC history). persistence lives on the
- * zero instead: learned keys go up as PK_MSG_BT_LKEY_RPT and come back
- * down as PK_MSG_BT_LKEY on the next arm — a pico reboot keeps the
- * host bond intact. */
+ * bond persistence: le_device_db_memory — ram only. a pico reboot
+ * costs one re-pair on the host side (the ble irk/ltk cannot ride our
+ * uart lkey channel, which speaks classic link keys); tlv flash is
+ * documented but unsafe while core1 owns cyw43 traffic
+ * (flash_safe_execute deadlock — see docs/incident-0003). */
 
 #include "pk_bt.h"
 #include "pk_protocol.h"
 #include "pk_uart.h"
 #include "pk_composite_desc.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include "hardware/sync.h"
@@ -33,7 +35,11 @@
 #include "pico/btstack_run_loop_async_context.h"
 #include "pico/btstack_hci_transport_cyw43.h"
 #include "pico/btstack_chipset_cyw43.h"
-#include "classic/btstack_link_key_db_memory.h"
+#include "ble/att_db.h"
+#include "ble/att_db_util.h"
+#include "ble/le_device_db.h"
+#include "ble/le_device_db_tlv.h"
+#include "ble/sm.h"
 
 /* ---------- core0 -> core1 command ring ---------- */
 struct bt_cmd {
@@ -51,71 +57,327 @@ static volatile bool host_connected;
 static volatile bool hci_working;
 static volatile bool state_sent;   /* BT_STATE mirrored to the zero since last change */
 static volatile char want_name[48];
-/* host re-dial: the daemon hands us the target pc's mac in BT_UP. bluez
- * never pages a hid device back after a link drop — the device has to
- * call. dialed on core1 once hci is working, retried every 2s. */
 static bd_addr_t want_host;
 static volatile bool have_want_host;
-static volatile bool host_secured;   /* auth+encrypt done on the live acl */
-static uint32_t next_dial_ms;
-static const btstack_link_key_db_t *lk_db;
-/* pairing window: PK_MSG_BT_PAIR opens discoverable for N seconds, a
- * hid open or the deadline closes it — the zero owns the radio's
- * discoverable policy and re-opens windows as needed */
-static uint32_t disc_until_ms;
-static volatile bool bond_known;     /* a link key was pushed or learned */
-/* newly learned link key, core1 -> core0 single slot for uart report */
-static volatile bool rpt_pending;
-static volatile uint8_t rpt[23];     /* [bd_addr 6][key 16][type 1] */
+static uint16_t con_handle = HCI_CON_HANDLE_INVALID;
+static volatile bool link_encrypted;
+static bd_addr_t peer_addr;
+static uint8_t peer_addr_type;
+/* pairing window: PK_MSG_BT_PAIR accepts unbonded pairing for N s;
+ * bonded peers always reconnect (selection stays daemon-driven) */
+static uint32_t pair_until_ms;
 
-static uint16_t hid_cid;
-/* connection diagnostics exported via GET_STATUS[32..35] */
-static volatile uint8_t diag_hid_subevent;   /* last hid meta subevent */
-static volatile uint8_t diag_hid_status;     /* last opened/closed status */
-static volatile uint8_t diag_disconnect;     /* last hci disconnect reason */
-static volatile uint8_t diag_hci_event;      /* last non-hid hci event */
-static volatile uint8_t diag_lkey_cmds;      /* BT_LKEY cmds seen on core1 */
-static volatile uint8_t diag_lkey_set;       /* keys actually put into lk_db */
-static volatile uint8_t diag_scan_enable;    /* chip-readback of scan_enable */
-static volatile uint8_t diag_hardware_error; /* last HCI hardware-error code */
-static volatile uint8_t diag_vendor_event;   /* last vendor-specific HCI event */
-static volatile uint8_t diag_reset;          /* 0 idle, 1 pending, 2+status complete */
-static volatile uint8_t diag_recover;        /* 0 idle, 1 running, 2 ok, 0x80|rc fail */
-static volatile bool recover_requested;
-static uint8_t cached_lkey[23];
-static bool cached_lkey_valid;
-static uint32_t next_scan_probe_ms;
-static uint8_t sdp_buffer[1600];
-static uint8_t device_id_buffer[200];
+/* ---------- report queue (core1 local) ---------- */
+#define REPORT_QUEUE_SIZE 16
+#define HID_REPORT_MAX_LEN 33   /* 1 report id + up to 32 bytes */
+typedef struct {
+    uint8_t id;
+    uint8_t len;
+    uint8_t data[32];
+} hid_qitem;
+static volatile hid_qitem report_q[REPORT_QUEUE_SIZE];
+static volatile uint32_t q_head, q_tail;   /* head=writer(tail=reader, same core) */
+static atomic_bool send_pending;
+
+/* led output report, core1 -> core0 single slot (PK_MSG_HID_LED) */
+static volatile bool led_pending;
+static volatile uint8_t led_state_rpt;
+
+/* hid gatt mapping parsed from pk_composite_desc */
+#define MAX_BLE_REPORTS 16
+typedef struct {
+    uint8_t id;
+    uint8_t type;          /* 1 input, 2 output, 3 feature */
+    uint16_t value_handle;
+    uint16_t cccd_handle;  /* auto-added by att_db_util for notify reports */
+    uint16_t cccd_state;   /* live cccd value served via att callbacks */
+} hid_report_info_t;
+static hid_report_info_t ble_reports[MAX_BLE_REPORTS];
+static uint8_t num_ble_reports;
+static uint16_t out_report_handle;           /* keyboard led output char */
+static uint16_t protocol_mode_handle;
+static uint16_t control_point_handle;
+static uint16_t report_map_handle;
+static uint8_t protocol_mode = 1;            /* report protocol mode */
+
+static uint8_t adv_data[64];
+static uint8_t adv_data_len;
 static char bt_name[48];
 
-/* latest-state coalescing: keep the newest report and emit on
- * CAN_SEND_NOW (same model as pkbt) */
-static struct {
-    uint8_t id;
-    uint8_t data[32];
-    uint8_t len;
-    bool valid;
-} pend;
-
-static void flush_pending(void) {
-    if (!host_connected || !hid_cid || !pend.valid) return;
-    uint8_t msg[2 + 32];
-    msg[0] = 0xa1;
-    msg[1] = pend.id;
-    memcpy(msg + 2, pend.data, pend.len);
-    hid_device_send_interrupt_message(hid_cid, msg, 2 + pend.len);
-    pend.valid = false;
-}
-
-/* ---------- core1 side: btstack ---------- */
+/* diagnostics for GET_STATUS[32..41] */
+static volatile uint8_t diag_hci_event;
+static volatile uint8_t diag_sm_event;
+static volatile uint8_t diag_att_status;     /* last att/conn-update status */
+static volatile uint8_t diag_disconnect;
+static volatile uint8_t diag_pair_cmds;      /* pair/adv cmds seen */
+static volatile uint8_t diag_hardware_error;
+static volatile uint8_t diag_vendor_event;
+static volatile uint8_t diag_reset;
+static volatile uint8_t diag_recover;
+static volatile bool recover_requested;
+static uint16_t diag_mtu;
 
 static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
                               uint8_t *packet, uint16_t packet_size);
+static void sm_packet_handler(uint8_t packet_type, uint16_t channel,
+                              uint8_t *packet, uint16_t packet_size);
+static void att_packet_handler(uint8_t packet_type, uint16_t channel,
+                               uint8_t *packet, uint16_t packet_size);
+
 static btstack_packet_callback_registration_t hci_cb = {
     .callback = &bt_packet_handler
 };
+static btstack_packet_callback_registration_t sm_cb = {
+    .callback = &sm_packet_handler
+};
 
+static bool pair_window_open(void) {
+    return pair_until_ms &&
+        (int32_t)(to_ms_since_boot(get_absolute_time()) - pair_until_ms) < 0;
+}
+
+static bool peer_bonded(void) {
+    /* any le_device_db entry for this address means a bond exists */
+    int n = le_device_db_count();
+    for (int i = 0; i < n; i++) {
+        int at; bd_addr_t a;
+        le_device_db_info(i, &at, a, NULL);
+        if (at == peer_addr_type && memcmp(a, peer_addr, 6) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* ---------- gatt ---------- */
+
+/* enumerate report ids/types by walking the descriptor — same logic as
+ * the reference bridge, over our static composite map */
+static void parse_report_map(void) {
+    num_ble_reports = 0;
+    uint8_t current_id = 0;
+    const uint8_t *d = pk_composite_desc;
+    for (uint16_t i = 0; i < sizeof(pk_composite_desc);) {
+        uint8_t item = d[i];
+        uint16_t size = item & 0x03;
+        if (size == 3) size = 4;
+        uint8_t type = item & 0xFC;
+        if (type == 0x84) {                    /* report id */
+            if (i + 1 < sizeof(pk_composite_desc))
+                current_id = d[i + 1];
+        } else if (type == 0x80 || type == 0x90 || type == 0xB0) {
+            uint8_t rtype = (type == 0x80) ? 1 : (type == 0x90) ? 2 : 3;
+            bool found = false;
+            for (int r = 0; r < num_ble_reports; r++)
+                if (ble_reports[r].id == current_id &&
+                    ble_reports[r].type == rtype) { found = true; break; }
+            if (!found && num_ble_reports < MAX_BLE_REPORTS) {
+                ble_reports[num_ble_reports].id = current_id;
+                ble_reports[num_ble_reports].type = rtype;
+                num_ble_reports++;
+            }
+        }
+        i += size + 1;
+    }
+}
+
+static void mark_dynamic(uint16_t handle);
+static void build_gatt(void) {
+    att_db_util_init();
+    /* gap service */
+    att_db_util_add_service_uuid16(0x1800);
+    att_db_util_add_characteristic_uuid16(
+        0x2A00, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+        (uint8_t *)bt_name, (uint16_t)strlen(bt_name));
+    static uint16_t appearance = 0x03C0;       /* generic hid */
+    att_db_util_add_characteristic_uuid16(
+        0x2A01, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+        (uint8_t *)&appearance, 2);
+    static const uint8_t ppcp[] = {0x0A,0x00, 0x0C,0x00, 0x00,0x00, 0x90,0x01};
+    att_db_util_add_characteristic_uuid16(
+        0x2A04, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+        (uint8_t *)ppcp, sizeof(ppcp));
+
+    /* device information */
+    att_db_util_add_service_uuid16(0x180A);
+    att_db_util_add_characteristic_uuid16(
+        0x2A29, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+        (uint8_t *)"pi-keyboard", 11);
+    static uint8_t pnp_id[] = {0x02, 0x8A, 0x2E, 0x55, 0x61, 0x00, 0x01};
+    att_db_util_add_characteristic_uuid16(
+        0x2A50, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+        pnp_id, 7);
+
+    /* hid service 0x1812 */
+    att_db_util_add_service_uuid16(0x1812);
+    static uint8_t hid_info[] = {0x11, 0x01, 0x00, 0x02};
+    att_db_util_add_characteristic_uuid16(
+        0x2A4A, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+        hid_info, 4);
+    protocol_mode_handle = att_db_util_add_characteristic_uuid16(
+        0x2A4E, ATT_PROPERTY_READ | ATT_PROPERTY_WRITE_WITHOUT_RESPONSE,
+        ATT_SECURITY_NONE, ATT_SECURITY_NONE, &protocol_mode, 1);
+    static uint8_t hid_control_point = 0;
+    control_point_handle = att_db_util_add_characteristic_uuid16(
+        0x2A4C, ATT_PROPERTY_WRITE_WITHOUT_RESPONSE, ATT_SECURITY_NONE,
+        ATT_SECURITY_NONE, &hid_control_point, 1);
+    /* report map — plaintext readable so hosts can identify the
+     * composite before pairing */
+    report_map_handle = att_db_util_add_characteristic_uuid16(
+        0x2A4B, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+        (uint8_t *)pk_composite_desc, sizeof(pk_composite_desc));
+
+    static uint8_t empty_report[32];
+    static uint8_t rep_refs[MAX_BLE_REPORTS][2];
+    out_report_handle = 0;
+    for (int i = 0; i < num_ble_reports; i++) {
+        uint16_t props = ATT_PROPERTY_READ;
+        if (ble_reports[i].type == 1)
+            props |= ATT_PROPERTY_NOTIFY;
+        else
+            props |= ATT_PROPERTY_WRITE | ATT_PROPERTY_WRITE_WITHOUT_RESPONSE;
+        /* report values require encryption — subscribing the cccd is
+         * what triggers pairing on a fresh host. att_db_util auto-adds a
+         * DYNAMIC cccd at value_handle+1 — served via att callbacks */
+        ble_reports[i].value_handle = att_db_util_add_characteristic_uuid16(
+            0x2A4D, props, ATT_SECURITY_ENCRYPTED, ATT_SECURITY_ENCRYPTED,
+            empty_report, sizeof(empty_report));
+        ble_reports[i].cccd_handle =
+            (props & ATT_PROPERTY_NOTIFY) ? ble_reports[i].value_handle + 1 : 0;
+        if (ble_reports[i].type == 2 && ble_reports[i].id == 1)
+            out_report_handle = ble_reports[i].value_handle;
+        rep_refs[i][0] = ble_reports[i].id;
+        rep_refs[i][1] = ble_reports[i].type;
+        att_db_util_add_descriptor_uuid16(
+            0x2908, ATT_PROPERTY_READ, ATT_SECURITY_NONE,
+            ATT_SECURITY_NONE, rep_refs[i], 2);
+    }
+
+    /* att_db_util never marks value attributes DYNAMIC, but att_db only
+     * permits writes to DYNAMIC handles — flip the flag on the writable
+     * handles so protocol-mode, control-point and output-report writes
+     * reach att_write_cb */
+    /* att_copy_value's static path ignores the read offset (upstream
+     * btstack bug since 2012) — blob reads of static values return the
+     * data from offset 0. mark the map dynamic so reads go through
+     * att_read_cb which honours the offset */
+    mark_dynamic(report_map_handle);
+    mark_dynamic(protocol_mode_handle);
+    mark_dynamic(control_point_handle);
+    for (int i = 0; i < num_ble_reports; i++) {
+        if (ble_reports[i].type != 1)
+            mark_dynamic(ble_reports[i].value_handle);
+    }
+}
+
+/* walk the att_db_util record stream and set ATT_PROPERTY_DYNAMIC on a
+ * value attribute. record layout: size u16, flags u16, handle u16, uuid,
+ * data; stream ends on a zero size tag */
+static void mark_dynamic(uint16_t handle) {
+    if (!handle) return;
+    uint8_t *db = (uint8_t *)att_db_util_get_address();
+    uint32_t pos = 1; /* skip ATT_DB_VERSION byte */
+    for (;;) {
+        uint16_t size = little_endian_read_16(db, pos);
+        if (size < 8) return;
+        if (little_endian_read_16(db, pos + 4) == handle) {
+            uint16_t flags = little_endian_read_16(db, pos + 2);
+            little_endian_store_16(db, pos + 2, flags | ATT_PROPERTY_DYNAMIC);
+            return;
+        }
+        pos += size;
+    }
+}
+
+/* ---------- advertising ---------- */
+static void build_adv(void) {
+    uint8_t *p = adv_data;
+    *p++ = 0x02; *p++ = BLUETOOTH_DATA_TYPE_FLAGS; *p++ = 0x06;
+    uint8_t nl = (uint8_t)strlen(bt_name);
+    *p++ = nl + 1; *p++ = BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
+    memcpy(p, bt_name, nl); p += nl;
+    *p++ = 0x03; *p++ = BLUETOOTH_DATA_TYPE_COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS;
+    *p++ = ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE & 0xff;
+    *p++ = ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE >> 8;
+    *p++ = 0x03; *p++ = BLUETOOTH_DATA_TYPE_APPEARANCE;
+    *p++ = 0xC0; *p++ = 0x03;
+    adv_data_len = (uint8_t)(p - adv_data);
+}
+
+static void advertisements_on(void) {
+    uint16_t iv = 0x0030;                    /* 30 ms */
+    bd_addr_t null_addr = {0};
+    gap_advertisements_set_params(iv, iv, 0, 0, null_addr, 0x07, 0x00);
+    gap_advertisements_set_data(adv_data_len, adv_data);
+    gap_advertisements_enable(1);
+}
+
+/* ---------- report pump ---------- */
+static void typing_can_send_now(void) {
+    hid_qitem it;
+    while (q_tail != q_head) {
+        memcpy(&it, (const void *)&report_q[q_tail], sizeof(it));
+        uint16_t vh = 0;
+        for (int i = 0; i < num_ble_reports; i++)
+            if (ble_reports[i].id == it.id && ble_reports[i].type == 1) {
+                vh = ble_reports[i].value_handle;
+                break;
+            }
+        if (!vh) { q_tail = (q_tail + 1) % REPORT_QUEUE_SIZE; continue; }
+        uint8_t st = att_server_notify(con_handle, vh, it.data, it.len);
+        if (st == ERROR_CODE_SUCCESS) {
+            q_tail = (q_tail + 1) % REPORT_QUEUE_SIZE;
+        } else {
+            att_server_request_can_send_now_event(con_handle);
+            return;
+        }
+    }
+}
+
+/* ---------- att write (led output report) ---------- */
+static uint16_t att_read_cb(hci_con_handle_t h, uint16_t attr,
+                            uint16_t offset, uint8_t *buf, uint16_t bufsize) {
+    (void)h;
+    for (int i = 0; i < num_ble_reports; i++) {
+        if (ble_reports[i].cccd_handle == attr) {
+            return att_read_callback_handle_little_endian_16(
+                ble_reports[i].cccd_state, offset, buf, bufsize);
+        }
+    }
+    if (attr == report_map_handle) {
+        return att_read_callback_handle_blob(
+            pk_composite_desc, (uint16_t)sizeof(pk_composite_desc),
+            offset, buf, bufsize);
+    }
+    if (attr == protocol_mode_handle && offset == 0) {
+        if (buf && bufsize >= 1) buf[0] = protocol_mode;
+        return 1;
+    }
+    return 0;
+}
+
+static int att_write_cb(hci_con_handle_t h, uint16_t attr, uint16_t mode,
+                        uint16_t offset, uint8_t *buf, uint16_t bufsize) {
+    (void)h; (void)mode; (void)offset;
+    if (attr == out_report_handle && bufsize >= 1) {
+        led_state_rpt = buf[0];
+        __dmb();
+        led_pending = true;
+        return 0;
+    }
+    if (attr == protocol_mode_handle && bufsize >= 1) {
+        protocol_mode = buf[0];
+        return 0;
+    }
+    for (int i = 0; i < num_ble_reports; i++) {
+        if (ble_reports[i].cccd_handle == attr && bufsize == 2) {
+            ble_reports[i].cccd_state = little_endian_read_16(buf, 0);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* ---------- event handlers ---------- */
 static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
                               uint8_t *packet, uint16_t packet_size) {
     (void)channel; (void)packet_size;
@@ -126,84 +388,64 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
     if (diag_hci_event == HCI_EVENT_VENDOR_SPECIFIC && packet_size >= 3)
         diag_vendor_event = packet[2];
     if (diag_hci_event == HCI_EVENT_COMMAND_COMPLETE &&
-        packet_size >= 7 &&
-        little_endian_read_16(packet, 3) == 0x0c19)   /* Read_Scan_Enable */
-        diag_scan_enable = packet[6];
-    if (diag_hci_event == HCI_EVENT_COMMAND_COMPLETE &&
         packet_size >= 6 && little_endian_read_16(packet, 3) == 0x0c03)
         diag_reset = (uint8_t)(2u + packet[5]);
     switch (diag_hci_event) {
         case BTSTACK_EVENT_STATE:
             hci_working = btstack_event_state_get_state(packet) == HCI_STATE_WORKING;
-            if (!hci_working) break;
-            if (bt_armed) gap_connectable_control(1);
+            if (hci_working && bt_armed) advertisements_on();
             break;
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             diag_disconnect = hci_event_disconnection_complete_get_reason(packet);
-            host_secured = false;
+            con_handle = HCI_CON_HANDLE_INVALID;
+            host_connected = false;
+            link_encrypted = false;
+            /* drop queued reports — never send stale input after a
+             * reconnection */
+            q_head = q_tail = 0;
+            if (bt_armed) advertisements_on();
             break;
-        case HCI_EVENT_AUTHENTICATION_COMPLETE:
-            /* security done → let the dial tick fire immediately */
-            if (hci_event_authentication_complete_get_status(packet) == 0)
-                host_secured = true;
-            next_dial_ms = 0;
-            break;
-        case HCI_EVENT_LINK_KEY_NOTIFICATION:
-            /* no generated getter in this btstack — classic layout is
-             * [evt,len,bd_addr(6),link_key(16),key_type(1)]; the wire
-             * address is lsb-first, bd_addr_t is msb-first */
-            if (packet_size >= 25 && !rpt_pending) {
-                uint8_t tmp[23];
-                reverse_bd_addr(packet + 2, tmp);
-                memcpy(tmp + 6, packet + 8, 17);
-                memcpy((void *)rpt, tmp, 23);
-                __dmb();
-                rpt_pending = true;
+        case HCI_EVENT_ENCRYPTION_CHANGE:
+            if (packet[2] == ERROR_CODE_SUCCESS && packet[5] != 0) {
+                link_encrypted = true;
+                host_connected = true;
+                gap_request_connection_parameter_update(
+                    con_handle, 10, 12, 0, 400);
+            } else if (con_handle != HCI_CON_HANDLE_INVALID) {
+                gap_delete_bonding(peer_addr_type, peer_addr);
+                gap_disconnect(con_handle);
             }
-            bond_known = true;
             break;
-        case HCI_EVENT_USER_CONFIRMATION_REQUEST: {
-            bd_addr_t addr;
-            hci_event_user_confirmation_request_get_bd_addr(packet, addr);
-            gap_ssp_confirmation_response(addr);
-            break;
-        }
-        case HCI_EVENT_HID_META:
-            diag_hid_subevent = hci_event_hid_meta_get_subevent_code(packet);
-            switch (diag_hid_subevent) {
-                case HID_SUBEVENT_CONNECTION_OPENED:
-                    diag_hid_status = hid_subevent_connection_opened_get_status(packet);
-                    if (diag_hid_status != ERROR_CODE_SUCCESS) {
-                        hid_cid = 0;
-                        /* host refuses l2cap until the acl is secured —
-                         * escalate, the auth-complete event re-arms the
-                         * dial tick */
-                        if (diag_hid_status ==
-                            L2CAP_CONNECTION_RESPONSE_RESULT_REFUSED_SECURITY) {
-                            gap_request_security_level(
-                                hid_subevent_connection_opened_get_con_handle(packet),
-                                LEVEL_2);
-                        }
-                        break;
-                    }
-                    hid_cid = hid_subevent_connection_opened_get_hid_cid(packet);
-                    host_connected = true;
-                    disc_until_ms = 0;
-                    gap_discoverable_control(0);
+        case HCI_EVENT_LE_META:
+            if (hci_event_le_meta_get_subevent_code(packet) ==
+                    HCI_SUBEVENT_LE_CONNECTION_COMPLETE ||
+                hci_event_le_meta_get_subevent_code(packet) ==
+                    HCI_SUBEVENT_LE_ENHANCED_CONNECTION_COMPLETE_V1) {
+                if (packet[3] != ERROR_CODE_SUCCESS) {
+                    if (bt_armed) advertisements_on();
                     break;
-                case HID_SUBEVENT_CONNECTION_CLOSED:
-                    host_connected = false;
-                    hid_cid = 0;
-                    pend.valid = false;
-                    if (bt_armed) gap_connectable_control(1);
+                }
+                con_handle = packet[4] | (packet[5] << 8);
+                peer_addr_type = packet[7];
+                reverse_bd_addr(&packet[8], peer_addr);
+                link_encrypted = false;
+                q_head = q_tail = 0;
+                /* host selection: only the daemon's target or an
+                 * already-bonded peer may proceed; others get dropped
+                 * before pairing can start */
+                if (have_want_host &&
+                    memcmp(peer_addr, want_host, 6) != 0 &&
+                    !peer_bonded()) {
+                    gap_disconnect(con_handle);
+                    con_handle = HCI_CON_HANDLE_INVALID;
                     break;
-                case HID_SUBEVENT_CAN_SEND_NOW:
-                    flush_pending();
-                    if (pend.valid)
-                        hid_device_request_can_send_now_event(hid_cid);
-                    break;
-                default:
-                    break;
+                }
+                /* bonded hosts restore encryption with their stored
+                 * ltk themselves — a security request would just spam
+                 * "unexpected SMP command 0x0b" on the kernel side.
+                 * for a fresh peer it is the nudge that starts pairing */
+                if (!peer_bonded())
+                    sm_request_pairing(con_handle);
             }
             break;
         default:
@@ -211,7 +453,112 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
     }
 }
 
+static void sm_packet_handler(uint8_t packet_type, uint16_t channel,
+                              uint8_t *packet, uint16_t packet_size) {
+    (void)channel; (void)packet_size;
+    if (packet_type != HCI_EVENT_PACKET) return;
+    diag_sm_event = hci_event_packet_get_type(packet);
+    switch (diag_sm_event) {
+        case SM_EVENT_JUST_WORKS_REQUEST:
+            if (pair_window_open() || peer_bonded())
+                sm_just_works_confirm(
+                    sm_event_just_works_request_get_handle(packet));
+            else
+                gap_disconnect(sm_event_just_works_request_get_handle(packet));
+            break;
+        case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
+            if (pair_window_open() || peer_bonded())
+                sm_numeric_comparison_confirm(
+                    sm_event_numeric_comparison_request_get_handle(packet));
+            else
+                gap_disconnect(
+                    sm_event_numeric_comparison_request_get_handle(packet));
+            break;
+        case SM_EVENT_AUTHORIZATION_REQUEST:
+            if (pair_window_open() || peer_bonded())
+                sm_authorization_grant(
+                    sm_event_authorization_request_get_handle(packet));
+            else
+                sm_authorization_decline(
+                    sm_event_authorization_request_get_handle(packet));
+            break;
+        case SM_EVENT_PAIRING_COMPLETE:
+            diag_att_status = sm_event_pairing_complete_get_status(packet);
+            break;
+        default:
+            break;
+    }
+}
 
+static void att_packet_handler(uint8_t packet_type, uint16_t channel,
+                               uint8_t *packet, uint16_t packet_size) {
+    (void)channel; (void)packet_size;
+    if (packet_type != HCI_EVENT_PACKET) return;
+    uint8_t t = hci_event_packet_get_type(packet);
+    if (t == ATT_EVENT_CAN_SEND_NOW) {
+        atomic_store(&send_pending, false);
+        typing_can_send_now();
+    } else if (t == ATT_EVENT_MTU_EXCHANGE_COMPLETE) {
+        diag_mtu = att_event_mtu_exchange_complete_get_MTU(packet);
+    }
+}
+
+/* ---------- in-ram tlv store for le_device_db_tlv ---------- */
+#define RAM_TLV_MAX_ENTRIES 24
+#define RAM_TLV_VALUE_SIZE  160
+typedef struct {
+    uint32_t tag;
+    uint16_t len;
+    uint8_t  used;
+    uint8_t  data[RAM_TLV_VALUE_SIZE];
+} ram_tlv_entry_t;
+static ram_tlv_entry_t ram_tlv[RAM_TLV_MAX_ENTRIES];
+
+static ram_tlv_entry_t *ram_tlv_slot(uint32_t tag) {
+    ram_tlv_entry_t *free_slot = NULL;
+    for (int i = 0; i < RAM_TLV_MAX_ENTRIES; i++) {
+        if (ram_tlv[i].used && ram_tlv[i].tag == tag) return &ram_tlv[i];
+        if (!ram_tlv[i].used && !free_slot) free_slot = &ram_tlv[i];
+    }
+    return free_slot;
+}
+
+static int ram_tlv_get(void *ctx, uint32_t tag, uint8_t *buffer, uint32_t buffer_size) {
+    (void)ctx;
+    for (int i = 0; i < RAM_TLV_MAX_ENTRIES; i++) {
+        if (ram_tlv[i].used && ram_tlv[i].tag == tag) {
+            uint16_t n = ram_tlv[i].len < buffer_size ? ram_tlv[i].len
+                                                    : (uint16_t)buffer_size;
+            memcpy(buffer, ram_tlv[i].data, n);
+            return n;
+        }
+    }
+    return 0;
+}
+
+static int ram_tlv_store(void *ctx, uint32_t tag, const uint8_t *data, uint32_t size) {
+    (void)ctx;
+    ram_tlv_entry_t *e = ram_tlv_slot(tag);
+    if (!e || size > RAM_TLV_VALUE_SIZE) return -1;
+    e->used = 1;
+    e->tag = tag;
+    e->len = (uint16_t)size;
+    memcpy(e->data, data, size);
+    return 0;
+}
+
+static void ram_tlv_delete(void *ctx, uint32_t tag) {
+    (void)ctx;
+    for (int i = 0; i < RAM_TLV_MAX_ENTRIES; i++) {
+        if (ram_tlv[i].used && ram_tlv[i].tag == tag) ram_tlv[i].used = 0;
+    }
+}
+
+static const btstack_tlv_t ram_tlv_impl = {
+    ram_tlv_get, ram_tlv_store, ram_tlv_delete
+};
+
+/* ---------- stack init ---------- */
 static void pk_bt_stack_init(void) {
     if (bt_inited) return;
     async_context_t *ctx = cyw43_arch_async_context();
@@ -223,73 +570,30 @@ static void pk_bt_stack_init(void) {
     watchdog_hw->scratch[3] = 3;
     hci_init(hci_transport_cyw43_instance(), NULL);
     watchdog_hw->scratch[3] = 4;
-    /* in-memory link key db — required for classic bonding (ssp stores
-     * the session link key; without a db the host's l2cap auth fails
-     * and it drops the link right after acl up). keys are mirrored to
-     * the zero over uart (PK_MSG_BT_LKEY_RPT) and pushed back in on
-     * the next BT_UP (PK_MSG_BT_LKEY) — persistence lives daemon-side */
-    lk_db = btstack_link_key_db_memory_instance();
-    hci_set_link_key_db(lk_db);
     hci_set_chipset(btstack_chipset_cyw43_instance());
     watchdog_hw->scratch[3] = 5;
 
-    gap_discoverable_control(0);
-    gap_connectable_control(0);
-    /* keyboard+mouse class of device */
-    gap_set_class_of_device(0x2580);
-    gap_set_default_link_policy_settings(
-        LM_LINK_POLICY_ENABLE_ROLE_SWITCH | LM_LINK_POLICY_ENABLE_SNIFF_MODE);
-    gap_set_allow_role_switch(true);
-    /* just-works ssp: the zero asks for a pairing window, the host
-     * confirms on its side — the pico has no display/keyboard to
-     * compare a pin */
-    gap_set_security_level(LEVEL_2);
-    hci_set_inquiry_mode(INQUIRY_MODE_RSSI_AND_EIR);
-    /* bondable: without it hci.c caches the negotiated link key in
-     * conn but NEVER stores it to the link key db — every later
-     * authentication would redo full ssp and hosts refuse duplicate
-     * pairings (observed: negative user-confirmation reply) */
-    gap_set_bondable_mode(1);
-    gap_ssp_set_io_capability(SSP_IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
-    gap_ssp_set_authentication_requirement(
-        SSP_IO_AUTHREQ_MITM_PROTECTION_NOT_REQUIRED_GENERAL_BONDING);
-    watchdog_hw->scratch[3] = 6;
     l2cap_init();
-    sdp_init();
-    watchdog_hw->scratch[3] = 7;
-    memset(sdp_buffer, 0, sizeof(sdp_buffer));
-    hid_sdp_record_t hid_params = {
-        .hid_device_subclass = 0x2540,
-        .hid_country_code = 33,
-        .hid_virtual_cable = 0,
-        .hid_remote_wake = 1,
-        .hid_reconnect_initiate = 1,
-        .hid_normally_connectable = 1,
-        .hid_boot_device = 0,
-        /* ask the host to poll tight — bt-zero's lag came from the
-         * 1 s default window */
-        .hid_ssr_host_max_latency = 0x0030,   /* 48 slots = 30 ms */
-        .hid_ssr_host_min_timeout = 0x0030,
-        .hid_supervision_timeout = 3200,
-        .hid_descriptor = pk_composite_desc,
-        .hid_descriptor_size = sizeof(pk_composite_desc),
-        .device_name = "pi-keyboard-pico"
-    };
-    hid_create_sdp_record(sdp_buffer, sdp_create_service_record_handle(),
-                          &hid_params);
-    sdp_register_service(sdp_buffer);
-    device_id_create_sdp_record(device_id_buffer,
-                              sdp_create_service_record_handle(),
-                              DEVICE_ID_VENDOR_ID_SOURCE_BLUETOOTH,
-                              0x1D50, 0x6155, 0x0106);
-    sdp_register_service(device_id_buffer);
-    watchdog_hw->scratch[3] = 8;
+    sm_init();
+    sm_set_io_capabilities(IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
+    sm_set_authentication_requirements(
+        SM_AUTHREQ_SECURE_CONNECTION | SM_AUTHREQ_BONDING);
+    /* ram-backed tlv store for le_device_db — bonds survive
+     * reconnects within this boot; a reboot costs one re-pair.
+     * le_device_db_memory.c is compiled out by NVM_NUM_DEVICE_DB_ENTRIES,
+     * and btstack_tlv_none would blackhole every store — so we provide a
+     * static table here */
+    le_device_db_tlv_configure(&ram_tlv_impl, NULL);
+    le_device_db_init();
 
-    hid_device_init(0, sizeof(pk_composite_desc),
-                    (uint8_t *)pk_composite_desc);
+    parse_report_map();
+    build_gatt();
+    att_server_init(att_db_util_get_address(), att_read_cb, att_write_cb);
+
     hci_add_event_handler(&hci_cb);
-    hid_device_register_packet_handler(&bt_packet_handler);
-    watchdog_hw->scratch[3] = 9;
+    sm_add_event_handler(&sm_cb);
+    att_server_register_packet_handler(att_packet_handler);
+    watchdog_hw->scratch[3] = 8;
 
     hci_power_control(HCI_POWER_ON);
     __dmb();
@@ -299,7 +603,7 @@ static void pk_bt_stack_init(void) {
 
 static void pk_bt_apply_up(const struct bt_cmd *c) {
     /* payload "seed|name|target" */
-    watchdog_hw->scratch[3] = 0xa0;   /* apply_up entered */
+    watchdog_hw->scratch[3] = 0xa0;
     char pl[192];
     memcpy(pl, (const void *)c->data, c->len < sizeof(pl) ? c->len : sizeof(pl) - 1);
     pl[c->len < sizeof(pl) ? c->len : sizeof(pl) - 1] = 0;
@@ -311,22 +615,19 @@ static void pk_bt_apply_up(const struct bt_cmd *c) {
     snprintf((char *)want_name, sizeof(want_name), "%s",
              name[0] ? name : "pi-keyboard");
     want_armed = true;
-    if (!bt_inited) { pk_bt_stack_init(); if (!bt_inited) return; }
+    /* bt_name must exist before the gatt db is built */
     snprintf(bt_name, sizeof(bt_name), "%s-pico", (const char *)want_name);
-    gap_set_local_name(bt_name);
+    if (!bt_inited) { pk_bt_stack_init(); if (!bt_inited) return; }
+    build_adv();
     bt_armed = true;
-    gap_connectable_control(1);
     const char *target = s2 ? s2 + 1 : "";
     have_want_host = strcmp(target, "any") != 0 &&
                      sscanf_bd_addr(target, want_host) != 0;
-    watchdog_hw->scratch[3] = 0xb0;   /* armed — init + arm survived */
+    if (hci_working) advertisements_on();
+    watchdog_hw->scratch[3] = 0xb0;
 }
 
-/* A complete CYW43 recovery has to occur on core1, which owns both the
- * async context and the SPI bus.  cyw43_arch_deinit() drives WL_REG_ON low;
- * the following init pulses it high again and downloads the controller image.
- * Keep the current arm target and link key locally so the daemon does not need
- * to wait for its periodic BT_UP/LKEY reassertion after a recovery. */
+/* ---------- recovery (cyw43 cycle — kept as a diagnostic) ---------- */
 static void pk_bt_recover_cyw43(void) {
     if (!bt_inited) return;
     diag_recover = 1;
@@ -335,9 +636,8 @@ static void pk_bt_recover_cyw43(void) {
     bt_armed = false;
     hci_working = false;
     host_connected = false;
-    host_secured = false;
-    hid_cid = 0;
-    pend.valid = false;
+    link_encrypted = false;
+    con_handle = HCI_CON_HANDLE_INVALID;
     state_sent = false;
     cyw43_arch_deinit();
     watchdog_hw->scratch[3] = 0xc1;
@@ -347,26 +647,13 @@ static void pk_bt_recover_cyw43(void) {
         return;
     }
     pk_bt_stack_init();
-    if (!bt_inited) {
-        diag_recover = 0x80u;
-        return;
-    }
-    if (cached_lkey_valid && lk_db) {
-        bd_addr_t a;
-        link_key_t k;
-        memcpy(a, cached_lkey, 6);
-        memcpy(k, cached_lkey + 6, 16);
-        lk_db->put_link_key(a, k, (link_key_type_t)cached_lkey[22]);
-        bond_known = true;
-        diag_lkey_set++;
-    }
+    if (!bt_inited) { diag_recover = 0x80u; return; }
     if (want_armed) {
         snprintf(bt_name, sizeof(bt_name), "%s-pico", (const char *)want_name);
-        gap_set_local_name(bt_name);
+        build_adv();
         bt_armed = true;
-        gap_connectable_control(1);
+        if (hci_working) advertisements_on();
     }
-    next_dial_ms = 0;
     diag_recover = 2;
     watchdog_hw->scratch[3] = 0xc2;
 }
@@ -378,9 +665,6 @@ void pk_bt_core1_step(void) {
         __dmb();
         switch (c.type) {
             case PK_MSG_BT_UP:
-                /* daemon re-solicits on restart/uart recovery — force the
-                 * next poll to re-mirror host_connected so the zero can
-                 * relearn an already-open link */
                 state_sent = false;
                 pk_bt_apply_up(&c);
                 break;
@@ -388,58 +672,50 @@ void pk_bt_core1_step(void) {
                 want_armed = false;
                 bt_armed = false;
                 if (bt_inited) {
-                    gap_discoverable_control(0);
-                    gap_connectable_control(0);
-                    if (host_connected && hid_cid)
-                        hid_device_disconnect(hid_cid);
+                    gap_advertisements_enable(0);
+                    if (con_handle != HCI_CON_HANDLE_INVALID)
+                        gap_disconnect(con_handle);
                 }
                 break;
             case PK_MSG_BT_PAIR:
-                diag_lkey_cmds |= 0x80;   /* pair cmd seen */
-                if (bt_inited && bt_armed && !host_connected) {
-                    gap_discoverable_control(1);
-                    disc_until_ms = to_ms_since_boot(get_absolute_time()) +
+                diag_pair_cmds++;
+                if (bt_inited && bt_armed) {
+                    pair_until_ms = to_ms_since_boot(get_absolute_time()) +
                                     (c.len >= 1 && c.data[0] ? c.data[0] : 60) * 1000u;
+                    if (!host_connected && hci_working)
+                        advertisements_on();
                 }
                 break;
             case PK_MSG_BT_LKEY:
-                /* the zero hands back a previously reported link key so
-                 * a host re-bond survives a pico reboot */
-                diag_lkey_cmds++;
-                if (bt_inited && lk_db && c.len >= 23) {
-                    bd_addr_t a;
-                    link_key_t k;
-                    memcpy(a, (const void *)c.data, 6);
-                    memcpy(k, (const void *)c.data + 6, 16);
-                    lk_db->put_link_key(a, k, (link_key_type_t)c.data[22]);
-                    bond_known = true;
-                    diag_lkey_set++;
-                    memcpy(cached_lkey, (const void *)c.data, 23);
-                    cached_lkey_valid = true;
-                    gap_discoverable_control(0);
-                    disc_until_ms = 0;
-                }
+                /* classic link keys don't map onto ble bonds — the
+                 * daemon may still push them; consume + ignore */
                 break;
             case PK_MSG_BT_RECOVER:
                 if (c.len && c.data[0] == 1) {
                     recover_requested = true;
                 } else if (bt_inited && hci_working) {
-                    /* Mid-session HCI Reset is deliberately a separate,
-                     * observable probe; a full recovery below is the path
-                     * that re-applies the BTstack configuration afterwards. */
                     diag_reset = 1;
                     hci_send_cmd(&hci_reset);
                 }
                 break;
             case PK_MSG_BT_HID:
-                if (bt_inited && host_connected && hid_cid && c.len >= 2 &&
-                    c.len - 1 <= sizeof(pend.data)) {
-                    pend.id = c.data[0];
-                    memcpy(pend.data, (const void *)c.data + 1, c.len - 1);
-                    pend.len = (uint8_t)(c.len - 1);
-                    if (!pend.valid) {
-                        pend.valid = true;
-                        hid_device_request_can_send_now_event(hid_cid);
+                if (bt_inited && host_connected && link_encrypted &&
+                    con_handle != HCI_CON_HANDLE_INVALID &&
+                    c.len >= 2 && c.len - 1 <= 32) {
+                    uint32_t next = (q_head + 1) % REPORT_QUEUE_SIZE;
+                    if (next == q_tail) {
+                        /* queue full: hid is state-based — drop the
+                         * oldest, keep the newest */
+                        q_tail = (q_tail + 1) % REPORT_QUEUE_SIZE;
+                    }
+                    report_q[q_head].id = c.data[0];
+                    memcpy((void *)report_q[q_head].data,
+                           (const void *)c.data + 1, c.len - 1);
+                    report_q[q_head].len = (uint8_t)(c.len - 1);
+                    __dmb();
+                    q_head = next;
+                    if (!atomic_exchange(&send_pending, true)) {
+                        att_server_request_can_send_now_event(con_handle);
                     }
                 }
                 break;
@@ -454,54 +730,13 @@ void pk_bt_core1_step(void) {
         pk_bt_recover_cyw43();
     }
     if (bt_inited) cyw43_arch_poll();
-    /* probe the controller's real scan_enable every ~3s — tells us the
-     * write actually landed (readback is the only truth on-air) */
-    if (bt_inited && hci_working) {
-        uint32_t now = to_ms_since_boot(get_absolute_time());
-        if ((int32_t)(now - next_scan_probe_ms) >= 0) {
-            next_scan_probe_ms = now + 3000;
-            /* force-wanted value, then read it back next tick */
-            static const uint8_t wr_scan[] = {0x1a, 0x0c, 0x01, 0x03};
-            static const uint8_t rd_scan[] = {0x19, 0x0c, 0x00};
-            if (disc_until_ms || bt_armed)
-                hci_send_cmd_packet((uint8_t *)wr_scan, sizeof(wr_scan));
-            hci_send_cmd_packet((uint8_t *)rd_scan, sizeof(rd_scan));
-        }
-    }
-    /* close the pairing window at its deadline */
-    if (disc_until_ms &&
-        (int32_t)(to_ms_since_boot(get_absolute_time()) - disc_until_ms) >= 0) {
-        disc_until_ms = 0;
-        gap_discoverable_control(0);
-    }
-    /* re-dial the host until the hid link is up: secure the acl first
-     * (bluez refuses hid psm on an unauthenticated link), then open the
-     * hid channels. also doubles as the pairing path — an incoming hid
-     * connect makes bluez start bonding, which the companion agent
-     * auto-accepts. */
-    if (bt_inited && hci_working && want_armed && have_want_host &&
-        !host_connected && !hid_cid) {
-        uint32_t now = to_ms_since_boot(get_absolute_time());
-        if ((int32_t)(now - next_dial_ms) >= 0) {
-            next_dial_ms = now + 4000;
-            hci_connection_t *conn =
-                hci_connection_for_bd_addr_and_type(want_host, BD_ADDR_TYPE_ACL);
-            if (conn && !host_secured) {
-                gap_request_security_level(conn->con_handle, LEVEL_2);
-            } else {
-                uint16_t cid = 0;
-                if (hid_device_connect(want_host, &cid) == ERROR_CODE_SUCCESS)
-                    hid_cid = cid;   /* outgoing cid assigned immediately */
-            }
-        }
-    }
 }
 
 /* ---------- core0 side ---------- */
 
 static void pk_bt_post(uint8_t type, const uint8_t *data, size_t len) {
     uint32_t next = (cmd_head + 1) % BT_CMD_RING;
-    if (next == cmd_tail || len > sizeof(cmd_ring[0].data)) return; /* drop */
+    if (next == cmd_tail || len > sizeof(cmd_ring[0].data)) return;
     cmd_ring[cmd_head].type = type;
     cmd_ring[cmd_head].len = (uint8_t)len;
     memcpy((void *)cmd_ring[cmd_head].data, data, len);
@@ -542,8 +777,8 @@ void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len) {
     pk_bt_post(PK_MSG_BT_HID, msg, len + 1);
 }
 
-/* core0's per-iteration step: only mirrors state back to the zero —
- * never touches the chip */
+/* core0's per-iteration step: mirrors state and the led mailbox back
+ * to the zero — never touches the chip */
 void pk_bt_poll(void) {
     bool cur = host_connected;
     if (cur != state_sent) {
@@ -551,12 +786,11 @@ void pk_bt_poll(void) {
         uint8_t b = cur ? 1 : 0;
         pk_uart_send(PK_MSG_BT_STATE, 0, &b, 1);
     }
-    if (rpt_pending) {
-        uint8_t b[23];
-        memcpy(b, (const void *)rpt, 23);
+    if (led_pending) {
+        uint8_t b = led_state_rpt;
         __dmb();
-        rpt_pending = false;
-        pk_uart_send(PK_MSG_BT_LKEY_RPT, 0, b, 23);
+        led_pending = false;
+        pk_uart_send(PK_MSG_HID_LED, 0, &b, 1);
     }
 }
 
@@ -571,32 +805,22 @@ uint8_t pk_bt_state_diag(void) {
            (hci_working ? 16u : 0u);
 }
 
-/* packed ring diag for GET_STATUS[31]: low nibble cmd_head, high nibble
- * cmd_tail — tells whether uart commands ever landed on core1. the
- * init-stage counter doubles as a crash breadcrumb: if the pico wedges
- * or reboots inside pk_bt_stack_init, the last stage shows where */
 uint8_t pk_bt_ring_diag(void) {
     return watchdog_hw->scratch[3]
                ? (uint8_t)watchdog_hw->scratch[3]
                                         : (uint8_t)((cmd_head & 0x0f) | ((cmd_tail & 0x0f) << 4));
 }
-/* connection/recovery diag for GET_STATUS[32..41] */
+
+/* conn/recovery diag for GET_STATUS[32..41] */
 void pk_bt_conn_diag(uint8_t out[10]) {
     out[0] = diag_hci_event;
-    out[1] = diag_hid_subevent;
-    out[2] = diag_hid_status;
+    out[1] = diag_sm_event;
+    out[2] = diag_att_status;
     out[3] = diag_disconnect;
-    out[4] = diag_lkey_cmds;
-    /* lk lookup for the wanted host: tells whether the pushed key is
-     * actually retrievable (addr-order bugs would show here) */
-    out[5] = diag_lkey_set ? 2 : 0;
-    if (disc_until_ms) out[5] |= 4;
-    if (bond_known) out[5] |= 8;
-    out[5] |= diag_scan_enable << 4;
-    if (lk_db && have_want_host) {
-        link_key_t k; link_key_type_t t;
-        if (lk_db->get_link_key(want_host, k, &t)) out[5] |= 1;
-    }
+    out[4] = diag_pair_cmds;
+    out[5] = (con_handle != HCI_CON_HANDLE_INVALID ? 1 : 0) |
+             (link_encrypted ? 2 : 0) | (pair_window_open() ? 4 : 0) |
+             (peer_bonded() ? 8 : 0);
     out[6] = diag_hardware_error;
     out[7] = diag_vendor_event;
     out[8] = diag_reset;

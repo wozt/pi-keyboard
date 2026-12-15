@@ -463,6 +463,7 @@ function renderMachDetail() {
   if (!det) return;
   if (!pc) { det.innerHTML = '<div class="hint">Select a PC on the left, or add one via SSH.</div>'; return; }
   const caps = pcCaps(pc);
+  const wgState = !pc.wg_configured ? 'not configured' : (pc.wg_active ? 'active' : 'waiting for handshake');
   /* per-service actions — only supported ops are offered */
   const SVC_DEFS = [
     { t: 'udp-zero',   comp: 'pkrecv', unit: 'pkrecv',
@@ -503,6 +504,16 @@ function renderMachDetail() {
       `<span id="det-probe-out" class="hint"></span></div>` +
       `<pre class="probe-out" id="det-probe-log" style="display:none"></pre>` +
     `</div>` +
+    `<div class="mach-sec"><h3>Secure transport</h3>` +
+      `<div class="svc-row"><span class="nm">WireGuard</span><span class="pill ${pc.wg_active ? 'pill-active' : (pc.wg_configured ? 'pill-warn' : 'pill-dim')}">${wgState}</span>` +
+      `<span class="why">${pc.wg_ip || 'no peer address'}</span></div>` +
+      `<div class="svc-row"><span class="nm">Data path</span><span class="why">UDP and USB/IP are overlay-only; no LAN fallback.</span></div>` +
+      `<div class="svc-row"><span class="nm">TLS trust</span><span class="why">Local CA copied through verified SSH during provisioning.</span></div>` +
+      `<div class="svc-row"><span class="nm">WireGuard address</span><input id="det-wg-ip" placeholder="10.77.0.2" value="${pc.wg_ip || ''}">` +
+      `<button id="det-secure" class="mini">Provision WireGuard + TLS</button></div>` +
+      `<div class="hint">Creates peer keys locally, uses verified SSH only for public-key exchange, and pins the agent to HTTPS/WireGuard. No firewall rules are installed.</div>` +
+      `<div id="det-secure-out" class="hint"></div>` +
+    `</div>` +
     `<div class="mach-sec"><h3>Services</h3>${svcRows}</div>` +
     `<div class="mach-sec"><h3>Actions</h3><div class="mach-actions">` +
       `<button class="mini danger" id="det-del">Remove from Zero</button>` +
@@ -537,6 +548,18 @@ function renderMachDetail() {
     const r = await pcRemote({ op: 'probe', pc: pc.id, host: pc.addr, user, port });
     document.getElementById('det-probe-out').textContent = r.out ? 'done' : 'failed';
     if (r.out) { log.style.display = 'block'; log.textContent = r.out; }
+    refreshPcs();
+  });
+  det.querySelector('#det-secure').addEventListener('click', async () => {
+    const wg_ip = document.getElementById('det-wg-ip').value.trim();
+    const user = document.getElementById('det-user').value.trim() || pc.ssh_user;
+    const port = document.getElementById('det-port').value.trim() || '22';
+    const out = document.getElementById('det-secure-out');
+    const octets = wg_ip.split('.').map(Number);
+    if (octets.length !== 4 || octets.some(n => !Number.isInteger(n) || n < 1 || n > 254)) { out.textContent='enter an overlay IPv4 address'; return; }
+    out.textContent = 'provisioning secure transport…';
+    const r = await pcRemote({op:'secure', pc:pc.id, host:pc.addr, user, port, wg_ip});
+    out.textContent = r.out ? r.out.trim().slice(0,400) : 'failed';
     refreshPcs();
   });
   /* per-service buttons */

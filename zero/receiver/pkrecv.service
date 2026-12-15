@@ -4,7 +4,10 @@ After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/pkrecv --port 7210
+# Generated provisioning may set PKRECV_BIND to the host's WireGuard IP.
+# An empty value preserves the legacy local-only installation behavior.
+EnvironmentFile=-/etc/pi-keyboard/receiver.env
+ExecStart=/usr/local/bin/pkrecv --port 7210 $PKRECV_BIND
 Restart=always
 RestartSec=1
 

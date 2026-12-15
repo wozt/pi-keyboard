@@ -285,7 +285,7 @@ static void send_capabilities(uint16_t sequence) {
 }
 
 static void send_status(uint16_t sequence) {
-    uint8_t payload[44];
+    uint8_t payload[45];
     memset(payload, 0, sizeof(payload));
     payload[0] = tud_mounted() ? 1u : 0u;
     payload[1] = tud_hid_n_ready(HID_INSTANCE_KEYBOARD) ? 1u : 0u;
@@ -304,6 +304,9 @@ static void send_status(uint16_t sequence) {
     payload[30] = pk_bt_state_diag();
     payload[31] = pk_bt_ring_diag();
     pk_bt_conn_diag(payload + 32);
+    payload[42] = (uint8_t)watchdog_hw->scratch[4];
+    payload[43] = (uint8_t)watchdog_hw->scratch[5];
+    payload[44] = (uint8_t)watchdog_hw->scratch[6];
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }

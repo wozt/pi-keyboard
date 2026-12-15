@@ -197,6 +197,9 @@ struct pc_capinfo {
     char ssh_user[32];
     uint16_t ssh_port;
     uint8_t ssh_ok;                   /* key access verified */
+    uint8_t wg_installed;
+    uint8_t wg_configured;
+    uint8_t wg_active;
     /* derived — recomputed by caps_update() */
     uint8_t state[PKT_COUNT];         /* enum pkcap_state */
     uint8_t reported[PKT_COUNT];
@@ -204,6 +207,26 @@ struct pc_capinfo {
 };
 static struct pc_capinfo pc_caps[PKRT_MAX_PCS];
 static struct pc_capinfo *caps_slot(const char *id);
+
+/* A metadata entry is the authority for an overlay address.  Keeping this
+ * separate from the LAN address prevents an old endpoint from becoming a
+ * clear-text fallback after a secure peer has been provisioned. */
+static const char *pc_wg_ip(const char *id) {
+    for (int i = 0; i < graph_cfg.pc_meta_count; i++)
+        if (!strcmp(graph_cfg.pc_meta[i].id, id)) return graph_cfg.pc_meta[i].wg_ip;
+    return "";
+}
+
+static bool pc_wg_target_ok(const struct pkrt_pc *pc, const char *hostport) {
+    const char *want = pc_wg_ip(pc->id);
+    char host[64], *colon;
+    struct in_addr addr;
+    if (!want[0] || !hostport || strlen(hostport) >= sizeof(host)) return false;
+    snprintf(host, sizeof(host), "%s", hostport);
+    colon = strrchr(host, ':');
+    if (colon) *colon = 0;
+    return inet_pton(AF_INET, host, &addr) == 1 && !strcmp(host, want);
+}
 
 /* ---------- graph engine ----------
  * per-aggregator composed HID state (each aggregator builds its own
@@ -2234,7 +2257,7 @@ static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
 static uint8_t pico_bt_ring;
-static uint8_t pico_bt_conn[10];
+static uint8_t pico_bt_conn[13];
 static int16_t pico_cyw_rc = -1;
 static uint8_t pico_boot_validated;
 static uint64_t pico_status_ms;   /* last GET_STATUS received */
@@ -2270,6 +2293,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         if (frame->payload_len >= 32) pico_bt_ring = frame->payload[31];
         if (frame->payload_len >= 38) memcpy(pico_bt_conn, frame->payload + 32, 6);
         if (frame->payload_len >= 42) memcpy(pico_bt_conn + 6, frame->payload + 38, 4);
+        if (frame->payload_len >= 44) memcpy(pico_bt_conn + 10, frame->payload + 42, 2);
+        if (frame->payload_len >= 45) pico_bt_conn[12] = frame->payload[44];
         pico_status_ms = route_now_ms();
     } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
@@ -2420,6 +2445,10 @@ static struct pkrt_pc *router_default_pc(void) {
 
 /* attach a udp endpoint to the pc and create its execution slot */
 static int router_attach_udp(struct pkrt_pc *pc, const char *hostport) {
+    if (!pc_wg_target_ok(pc, hostport)) {
+        fprintf(stderr, "pkdaemon: refusing non-WireGuard UDP endpoint for '%s'\n", pc->id);
+        return -1;
+    }
     int pi = (int)(pc - router.pc);
     int ep = pkrt_ep_add(pc, PKRT_UDP_ZERO, hostport);
     if (ep < 0) return -1;
@@ -2571,11 +2600,11 @@ static void config_apply(const char *key, const char *val) {
         if (nf == 5) graph_cfg_add_devout(f[0], f[1], f[2], f[3], atoi(f[4]));
     } else if (!strcmp(key, "pcmeta")) {
         /* pcmeta=<id>|<addr>|<os>[|<ssh_user>[|<ssh_port>[|<secret>]]] */
-        char buf[PKM_ID_LEN + PKM_ADDR_LEN + 96];
-        char *f[6] = {0}; int nf = 0;
+        char buf[PKM_ID_LEN + PKM_ADDR_LEN + 128];
+        char *f[7] = {0}; int nf = 0;
         snprintf(buf, sizeof(buf), "%s", val);
         char *p = buf;
-        while (p && nf < 6) {
+        while (p && nf < 7) {
             f[nf++] = p;
             p = strchr(p, '|');
             if (p) *p++ = 0;
@@ -2588,6 +2617,7 @@ static void config_apply(const char *key, const char *val) {
             if (nf >= 4) snprintf(m->ssh_user, sizeof(m->ssh_user), "%s", f[3]);
             if (nf >= 5) m->ssh_port = (uint16_t)atoi(f[4]);
             if (nf >= 6) snprintf(m->secret, sizeof(m->secret), "%s", f[5]);
+            if (nf >= 7) snprintf(m->wg_ip, sizeof(m->wg_ip), "%s", f[6]);
             /* provision the runtime cap slot with persisted fields */
             struct pc_capinfo *c = caps_slot(m->id);
             if (c) {
@@ -2801,11 +2831,11 @@ static void config_save(void) {
         fprintf(f, "devname=%s:%s|%s\n", graph_cfg.devname[i].vid,
                 graph_cfg.devname[i].pid, graph_cfg.devname[i].name);
     for (int i = 0; i < graph_cfg.pc_meta_count; i++)
-        fprintf(f, "pcmeta=%s|%s|%s|%s|%d|%s\n", graph_cfg.pc_meta[i].id,
+        fprintf(f, "pcmeta=%s|%s|%s|%s|%d|%s|%s\n", graph_cfg.pc_meta[i].id,
                 graph_cfg.pc_meta[i].addr, graph_cfg.pc_meta[i].os,
                 graph_cfg.pc_meta[i].ssh_user,
                 graph_cfg.pc_meta[i].ssh_port,
-                graph_cfg.pc_meta[i].secret);
+                graph_cfg.pc_meta[i].secret, graph_cfg.pc_meta[i].wg_ip);
     fprintf(f, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
     fprintf(f, "match=%s\n", match_cfg);
     fprintf(f, "uart=%s\n", uart_path_cfg);
@@ -2916,11 +2946,12 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "pico_status_age_ms=%llu\n",
                   (unsigned long long)(pico_status_ms ? route_now_ms() - pico_status_ms : 999999));
     n += snprintf(out + n, cap - n,
-                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u hwerr=0x%02x vendor=0x%02x reset=0x%02x recover=0x%02x btp_host=%d btp_solicit=%d\n",
+                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u hwerr=0x%02x vendor=0x%02x reset=0x%02x recover=0x%02x aclrx=0x%02x acltx=0x%02x aclq=0x%02x btp_host=%d btp_solicit=%d\n",
                   pico_bt_diag, pico_bt_ring, pico_bt_conn[0], pico_bt_conn[1],
                   pico_bt_conn[2], pico_bt_conn[3], pico_bt_conn[4],
                   pico_bt_conn[5], pico_bt_conn[6], pico_bt_conn[7],
-                  pico_bt_conn[8], pico_bt_conn[9],
+                  pico_bt_conn[8], pico_bt_conn[9], pico_bt_conn[10],
+                  pico_bt_conn[11], pico_bt_conn[12],
                   btp_host_connected ? 1 : 0, btp_solicited ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);
@@ -3192,7 +3223,7 @@ static void caps_update(void) {
 /* ---------- PKCAP1 capability reports (udp/7214) ----------
  * 'PKCAP1|<pc_id>|<secret>|<k=v;k=v;…>' — fields:
  *   comp=<version> mid=<machine-id> os=<...> arch=<...> pico=<0|1>
- *   udp=<i,c,a> usbipv=<i,c,a> usbipr=<i,c,a> bt=<i,c,a>
+ *   udp=<i,c,a> usbipv=<i,c,a> usbipr=<i,c,a> bt=<i,c,a> wg=<i,c,a>
  * the secret is the pc's pairing token — a wrong secret rejects the
  * whole report. no report → facts stay unprobed, never invented. */
 static int caps_fd = -1;
@@ -3238,6 +3269,11 @@ static void caps_parse_fields(struct pc_capinfo *c, char *fields) {
         else if (!strcmp(kv, "usbipv")) caps_parse_flags(c, PKT_USBIP_VIRT, v);
         else if (!strcmp(kv, "usbipr")) caps_parse_flags(c, PKT_USBIP_REAL, v);
         else if (!strcmp(kv, "bt")) caps_parse_flags(c, PKT_BT_ZERO, v);
+        else if (!strcmp(kv, "wg")) {
+            c->wg_installed = v[0] == '1';
+            c->wg_configured = v[2] == '1';
+            c->wg_active = v[4] == '1';
+        }
     }
 }
 
@@ -3264,6 +3300,16 @@ static void caps_pump(void) {
         }
         if (c->secret[0] && strcmp(c->secret, secret)) {
             fprintf(stderr, "pkdaemon: PKCAP1 bad secret for '%s' — rejected\n", id);
+            continue;
+        }
+        /* PKCAP carries identity/capability metadata.  It is accepted only
+         * from the peer's configured overlay address, never from its LAN
+         * address even if a valid legacy secret is known. */
+        const char *wgip = pc_wg_ip(id);
+        char srcip[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &src.sin_addr, srcip, sizeof(srcip));
+        if (!wgip[0] || strcmp(srcip, wgip)) {
+            fprintf(stderr, "pkdaemon: PKCAP1 outside WireGuard for '%s' — rejected\n", id);
             continue;
         }
         c->has_report = 1;
@@ -3330,6 +3376,9 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
             c->has_report && now_ms - c->report_ms < 30000;
         gc[n_caps].last_seen_ms = c->report_ms;
         gc[n_caps].pico_local = c->rep_pico;
+        gc[n_caps].wg_installed = c->wg_installed;
+        gc[n_caps].wg_configured = c->wg_configured;
+        gc[n_caps].wg_active = c->wg_active;
         gc[n_caps].usb_owner = router.pc[i].usb_owner;
         gc[n_caps].uart_ok = st->uart_ok ? 1 : 0;
         gc[n_caps].ssh_ok = c->ssh_ok;
@@ -4335,9 +4384,43 @@ static void control_handle_command(int fd, char *line) {
         }
         engine_recompile(); config_save();
         control_reply(fd, "OK\n");
+    } else if (!strncmp(line, "PCWG ", 5)) {
+        /* PCWG <id>|<overlay-ip> marks this peer secure and moves its
+         * persisted UDP links to that address. No key material enters the
+         * daemon or this control socket. */
+        char buf[PKM_ID_LEN + 24], *sep;
+        struct in_addr a;
+        snprintf(buf, sizeof(buf), "%s", line + 5);
+        sep = strchr(buf, '|');
+        if (!sep) { control_reply(fd, "ERR syntax\n"); return; }
+        *sep++ = 0;
+        struct pkrt_pc *pc = pkrt_pc_find(&router, buf);
+        if (!pc || inet_pton(AF_INET, sep, &a) != 1) {
+            control_reply(fd, "ERR invalid peer or address\n"); return;
+        }
+        for (int i = 0; i < graph_cfg.pc_meta_count; i++)
+            if (strcmp(graph_cfg.pc_meta[i].id, buf) &&
+                !strcmp(graph_cfg.pc_meta[i].wg_ip, sep)) {
+                control_reply(fd, "ERR overlay address already assigned\n"); return;
+            }
+        for (int i = 0; i < graph_cfg.pc_meta_count; i++)
+            if (strcmp(graph_cfg.pc_meta[i].id, buf) == 0) {
+                snprintf(graph_cfg.pc_meta[i].wg_ip,
+                         sizeof(graph_cfg.pc_meta[i].wg_ip), "%s", sep);
+                for (int j = 0; j < graph_cfg.output_count; j++) {
+                    struct pkg_agg_output_def *o = &graph_cfg.output[j];
+                    if (strcmp(o->pc_id, buf) || strcmp(o->transport, "udp-zero")) continue;
+                    const char *port = strrchr(o->target, ':');
+                    snprintf(o->target, sizeof(o->target), "%s%s", sep,
+                             port && port[1] ? port : ":7210");
+                }
+                engine_recompile(); config_save(); control_reply(fd, "OK\n"); return;
+            }
+        control_reply(fd, "ERR missing metadata\n");
     } else if (!strncmp(line, "PCSECRET ", 9)) {
-        /* returns the pc's PKCAP1 pairing secret — for display in the
-         * Machines panel so it can be entered in the companion */
+        /* returns the PC pairing secret only on the local Unix control
+         * socket, used by the SSH provisioning helper.  pkweb deliberately
+         * does not expose this command through its HTTP API. */
         struct pc_capinfo *c = caps_find(line + 9);
         const char *s = NULL;
         if (c && c->secret[0]) s = c->secret;

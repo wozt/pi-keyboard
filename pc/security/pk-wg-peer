@@ -1,0 +1,33 @@
+#!/bin/sh
+# PC side of the pi-keyboard WireGuard overlay; no firewall configuration.
+set -eu
+STATE=/etc/pi-keyboard/wireguard; CONF=/etc/wireguard/pk0.conf; IFACE=pk0
+umask 077; mkdir -p "$STATE"
+need(){ command -v "$1" >/dev/null 2>&1 || { echo "error=missing-$1" >&2; exit 1; }; }; need wg; need ip
+key="$STATE/private.key"; pub="$STATE/public.key"
+ensure(){ [ -s "$key" ] || { wg genkey >"$key"; chmod 600 "$key"; }; wg pubkey <"$key" >"$pub"; chmod 644 "$pub"; }
+case "${1:-}" in
+ prepare) ensure; echo "public_key=$(cat "$pub")" ;;
+ configure)
+  [ $# = 6 ] || { echo "error=usage-configure-local-zero-public-zero-address-endpoint-port" >&2; exit 2; }; ensure
+  local_ip=$2; zero_pub=$3; zero_ip=$4; endpoint=$5; port=$6
+  case "$local_ip:$zero_pub:$zero_ip:$endpoint:$port" in *[!A-Za-z0-9_.:/=+\-]*|*..*) echo "error=invalid-argument" >&2; exit 2;; esac
+  tmp=$(mktemp "$CONF.XXXXXX")
+  cat >"$tmp" <<EOF
+[Interface]
+Address = $local_ip/24
+PrivateKey = $(cat "$key")
+
+[Peer]
+PublicKey = $zero_pub
+AllowedIPs = $zero_ip/32
+Endpoint = $endpoint:$port
+PersistentKeepalive = 25
+EOF
+  install -m 600 "$tmp" "$CONF"; rm -f "$tmp"
+  if command -v systemctl >/dev/null 2>&1; then systemctl enable --now "wg-quick@$IFACE" >/dev/null
+  else if ip link show "$IFACE" >/dev/null 2>&1; then wg-quick down "$IFACE" || true; fi; wg-quick up "$IFACE"; fi
+  echo "interface=$IFACE"; echo "address=$local_ip"; echo "zero_address=$zero_ip" ;;
+ status) if ip link show "$IFACE" >/dev/null 2>&1; then wg show "$IFACE" latest-handshakes; else echo "state=down"; fi ;;
+ *) echo "error=usage-prepare-configure-status" >&2; exit 2;;
+esac

@@ -1,0 +1,64 @@
+#!/bin/sh
+# pi-keyboard WireGuard coordinator. It never configures packet filtering.
+set -eu
+STATE=/etc/pi-keyboard/wireguard; ENV=/etc/pi-keyboard/security.env
+CONF=/etc/wireguard/pk0.conf; IFACE=pk0
+umask 077; mkdir -p "$STATE"
+die(){ echo "error=$*" >&2; exit 1; }
+need(){ command -v "$1" >/dev/null 2>&1 || die "missing-$1"; }
+need wg; need ip
+PK_WG_NETWORK=10.77.0.0/24; PK_WG_ZERO_IP=10.77.0.1; PK_WG_PORT=51820
+[ -r "$ENV" ] && . "$ENV"
+key="$STATE/private.key"; pub="$STATE/public.key"
+ensure_key(){ [ -s "$key" ] || { wg genkey >"$key"; chmod 600 "$key"; }; wg pubkey <"$key" >"$pub"; chmod 644 "$pub"; }
+network_ok(){
+  case "$PK_WG_NETWORK:$PK_WG_ZERO_IP" in *[!0-9./:]*) die "invalid-network";; esac
+  # A route for the chosen overlay that does not belong to pk0 means the
+  # requested private subnet is already in use. Do not silently steal it.
+  if ip -4 route show table all "$PK_WG_NETWORK" 2>/dev/null | grep -v -E "(^| )dev $IFACE( |$)" | grep -q .; then
+    die "overlay-network-conflict-$PK_WG_NETWORK"
+  fi
+}
+peer_ip_ok(){
+  # The helpers intentionally support only an IPv4 /24 overlay.  A caller
+  # changing PK_WG_NETWORK must keep the documented /24 shape; reject a
+  # peer outside it rather than installing a route that bypasses pk0.
+  prefix=${PK_WG_NETWORK%/*}; prefix=${prefix%.*}.
+  case "$1" in "$prefix"[1-9]|"$prefix"[1-9][0-9]|"$prefix"1[0-9][0-9]|"$prefix"2[0-4][0-9]|"$prefix"25[0-4]) ;; *) die "peer-outside-overlay";; esac
+  [ "$1" != "$PK_WG_ZERO_IP" ] || die "peer-uses-zero-address"
+}
+base_conf(){ cat <<EOF
+[Interface]
+Address = $PK_WG_ZERO_IP/24
+ListenPort = $PK_WG_PORT
+PrivateKey = $(cat "$key")
+EOF
+}
+write_conf(){ tmp=$(mktemp "$CONF.XXXXXX"); base_conf >"$tmp"; for peer in "$STATE"/peers/*.conf; do [ -r "$peer" ] && cat "$peer" >>"$tmp"; done; install -m 600 "$tmp" "$CONF"; rm -f "$tmp"; }
+up(){
+  write_conf
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable --now "wg-quick@$IFACE" >/dev/null
+  else
+    if ip link show "$IFACE" >/dev/null 2>&1; then wg-quick down "$IFACE" || true; fi
+    wg-quick up "$IFACE"
+  fi
+}
+case "${1:-}" in
+ init) network_ok; ensure_key; write_conf; echo "public_key=$(cat "$pub")"; echo "address=$PK_WG_ZERO_IP" ;;
+ add-peer)
+  [ $# = 4 ] || die "usage-add-peer-id-publickey-address"; network_ok; ensure_key; id=$2; pkey=$3; addr=$4; peer_ip_ok "$addr"
+  case "$id:$pkey:$addr" in *[!A-Za-z0-9_.:+/=\-]*|*..*) die "invalid-peer";; esac
+  mkdir -p "$STATE/peers"
+  cat >"$STATE/peers/$id.conf" <<EOF
+
+[Peer]
+# pi-keyboard peer: $id
+PublicKey = $pkey
+AllowedIPs = $addr/32
+EOF
+  chmod 600 "$STATE/peers/$id.conf"; up; echo "peer=$id"; echo "zero_public_key=$(cat "$pub")"; echo "zero_address=$PK_WG_ZERO_IP" ;;
+ remove-peer) [ $# = 2 ] || die "usage-remove-peer-id"; rm -f "$STATE/peers/$2.conf"; up; echo "peer_removed=$2" ;;
+ status) ensure_key; echo "interface=$IFACE"; echo "zero_address=$PK_WG_ZERO_IP"; echo "public_key=$(cat "$pub")"; if ip link show "$IFACE" >/dev/null 2>&1; then wg show "$IFACE" latest-handshakes; else echo "state=down"; fi ;;
+ *) die "usage-init-add-peer-remove-peer-status" ;;
+esac

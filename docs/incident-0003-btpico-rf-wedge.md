@@ -114,3 +114,12 @@ replace the Pico W or move this PC to the bt-zero transport.
   event payloads are LSB-first (`reverse_bd_addr` on report).
 - Companion agent (`pc/agent/pk-agent.py`) pairs/trusts/connects
   `*-pico` devices identically to bt-zero.
+
+## Resolution
+
+Superseded: the Classic HID transport was replaced by BLE HOGP on
+`feature/pico-ble-hid` (see `docs/phase-0006-ble-hogp.md`). BLE
+advertising, pairing, encryption restore and HID notifications all work
+on the same cyw43439 hardware — the RF wedge was specific to the
+Classic baseband path, and the diagnosis work above (watchdog
+breadcrumbs, ACL counters) remains useful for any future Classic work.
