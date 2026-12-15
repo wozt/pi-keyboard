@@ -13,7 +13,8 @@ python3 -m py_compile pc/agent/pk-agent.py
 ! rg -q 'http://.*:8080|verify=False|CERT_NONE|curl -k' \
   pc/agent/pk-agent.py pc/companion/pi-keyboard-companion.c tools/pk-remote.sh
 rg -q -- '--bind 127\.0\.0\.1' zero/web/pkweb.service
-rg -q 'https://.*:8443' zero/security/Caddyfile
+rg -Fq '{{PK_TLS_SITES}}' zero/security/Caddyfile
+rg -q 'https://\$PK_TLS_NAME:8443' zero/security/enable-https.sh
 
 # These helpers must never become a hidden firewall installer and overlay
 # routes must not be disabled by a Table=off setting.

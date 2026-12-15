@@ -15,7 +15,11 @@ chmod 750 /etc/pi-keyboard/tls
 chown root:caddy /etc/pi-keyboard/tls/server.key /etc/pi-keyboard/tls/server.crt
 chmod 640 /etc/pi-keyboard/tls/server.key
 case "$PK_TLS_NAME" in *[!A-Za-z0-9.-]*|"") echo 'error=invalid-tls-name' >&2; exit 2;; esac
-sed "s/pi-keyboard\.local/$PK_TLS_NAME/g" /etc/pi-keyboard/Caddyfile.template \
+sites="https://$PK_TLS_NAME, https://$PK_TLS_NAME:8443"
+for ip in ${PK_TLS_IPS:-10.77.0.1} $(ip -o -4 addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}'); do
+  case "$ip" in *[!0-9.]*|"") ;; *) sites="$sites, https://$ip, https://$ip:8443";; esac
+done
+sed "s|{{PK_TLS_SITES}}|$sites|" /etc/pi-keyboard/Caddyfile.template \
   >/etc/caddy/Caddyfile
 chmod 644 /etc/caddy/Caddyfile
 caddy fmt --overwrite /etc/caddy/Caddyfile
