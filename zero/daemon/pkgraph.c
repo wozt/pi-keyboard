@@ -682,7 +682,7 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
             n += snprintf(buf + n, cap - n, "%s{\"id\":\"%s\",\"src\":\"%s\","
                           "\"transport\":\"%s\",\"pc\":\"%s\",\"backup\":%d,"
                           "\"active\":%d,\"status\":\"%s\",\"runtime\":0,"
-                          "\"target\":\"%s\"}",
+                          "\"target\":\"%s\"",
                           first ? "" : ",", l->id, src,
                           pkt_name(l->transport), m->pc[l->pc].id,
                           l->backup,
