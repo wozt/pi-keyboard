@@ -45,6 +45,18 @@ static uint32_t rx_crc_errors;
 static uint32_t rx_frames;
 static uint16_t next_sequence = 10;
 static uint32_t current_boot_attempts;
+static int last_pt_rc;
+static int last_pick_rc;
+static int last_chain_rc[2];
+static int8_t last_chain_part[2] = {-1, -1};
+static uint8_t chain_attempts;
+static uint8_t last_control_valid;
+static uint8_t last_request;
+static int8_t remembered_active_slot = -1;
+static uint32_t last_flash_update_base;
+static uint32_t prev_app_stage;
+static uint32_t prev_app_panic;
+static uint32_t prev_chain_marker;
 static __attribute__((aligned(4))) uint8_t boot_workarea[WORKAREA_SIZE];
 
 static int flash_op(uint32_t op, uintptr_t addr, uint32_t size, uint8_t *buf) {
@@ -87,12 +99,22 @@ static uint8_t choose_update_partition(int8_t active_slot) {
 static void try_chain_partition(int partition, uint32_t flash_update_base) {
     uint32_t start = 0;
     uint32_t size = 0;
-    if (!partition_location((uint)partition, &start, &size)) return;
+    if (chain_attempts < 2) last_chain_part[chain_attempts] = (int8_t)partition;
+    if (!partition_location((uint)partition, &start, &size)) {
+        if (chain_attempts < 2) last_chain_rc[chain_attempts] = -1000;
+        chain_attempts++;
+        return;
+    }
     uint32_t region_base = XIP_BASE + start;
     if (flash_update_base == region_base) region_base = (uint32_t)(-(int32_t)region_base);
     memset(boot_workarea, 0, sizeof(boot_workarea));
+    watchdog_hw->scratch[7] = 0x4b434800u | ((uint32_t)(uint8_t)partition << 8) |
+                              (uint32_t)chain_attempts;
     int rc = rom_chain_image(boot_workarea, sizeof(boot_workarea), region_base, size);
-    (void)rc;
+    watchdog_hw->scratch[7] = 0x4b434000u | ((uint32_t)(uint8_t)partition << 8) |
+                              ((uint32_t)(uint8_t)-rc << 16);
+    if (chain_attempts < 2) last_chain_rc[chain_attempts] = rc;
+    chain_attempts++;
 }
 
 static bool chain_to_application(void) {
@@ -103,7 +125,9 @@ static bool chain_to_application(void) {
     if (rom_get_last_boot_type() == BOOT_TYPE_FLASH_UPDATE) {
         flash_update_base = boot_info.reboot_params[0];
     }
+    last_flash_update_base = flash_update_base;
     int partition = rom_pick_ab_partition_during_update((uint32_t *)boot_workarea, sizeof(boot_workarea), PARTITION_A);
+    last_pick_rc = partition;
     if (partition < 0 || partition > 1) return false;
     try_chain_partition(partition, flash_update_base);
     /* first choice failed (corrupt, interrupted update, invalid image):
@@ -137,7 +161,7 @@ static void send_capabilities(uint16_t sequence) {
 }
 
 static void send_status(uint16_t sequence) {
-    uint8_t payload[32];
+    uint8_t payload[64];
     memset(payload, 0, sizeof(payload));
     payload[0] = update_mode ? 1u : 0u;
     payload[1] = update_state.active ? 1u : 0u;
@@ -147,12 +171,28 @@ static void send_status(uint16_t sequence) {
     pk_put_u32le(payload + 12, update_state.total_size);
     pk_put_u32le(payload + 16, update_state.bytes_hashed);
     pk_put_u32le(payload + 20, update_state.next_offset);
+    pk_put_u32le(payload + 24, (uint32_t)last_pt_rc);
+    pk_put_u32le(payload + 28, (uint32_t)last_pick_rc);
+    pk_put_u32le(payload + 32, (uint32_t)last_chain_rc[0]);
+    pk_put_u32le(payload + 36, (uint32_t)last_chain_rc[1]);
+    pk_put_u32le(payload + 40, ((uint32_t)(uint8_t)last_chain_part[0]) |
+                                 ((uint32_t)(uint8_t)last_chain_part[1] << 8) |
+                                 ((uint32_t)chain_attempts << 16) |
+                                 ((uint32_t)rom_get_last_boot_type() << 24));
+    pk_put_u32le(payload + 44, ((uint32_t)last_control_valid) |
+                                 ((uint32_t)last_request << 8) |
+                                 ((uint32_t)(uint8_t)remembered_active_slot << 16) |
+                                 ((uint32_t)current_boot_attempts << 24));
+    pk_put_u32le(payload + 48, last_flash_update_base);
+    pk_put_u32le(payload + 52, prev_app_stage);
+    pk_put_u32le(payload + 56, prev_app_panic);
+    pk_put_u32le(payload + 60, prev_chain_marker);
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
 
 static void send_stats(uint16_t sequence) {
-    uint8_t payload[32];
+    uint8_t payload[64];
     memset(payload, 0, sizeof(payload));
     pk_put_u32le(payload, rx_frames);
     pk_put_u32le(payload + 4, tx_frames);
@@ -264,8 +304,6 @@ static bool finish_update(void) {
     return true;
 }
 
-static int8_t remembered_active_slot = -1;
-
 static void handle_frame(void *context, const pk_frame_t *frame) {
     (void)context;
     rx_frames++;
@@ -367,7 +405,13 @@ int main(void) {
     pk_uart_init(PK_UART_DEFAULT_BAUD);
     pk_status_led_init();
 
+    prev_app_stage = watchdog_hw->scratch[1];
+    prev_app_panic = watchdog_hw->scratch[2];
+    prev_chain_marker = watchdog_hw->scratch[7];
+    watchdog_hw->scratch[7] = 0;
+
     int pt_rc = rom_load_partition_table(boot_workarea, sizeof(boot_workarea), false);
+    last_pt_rc = pt_rc;
     if (pt_rc < 0 && pt_rc != BOOTROM_ERROR_INVALID_STATE) {
         update_mode = true;
     }
@@ -377,6 +421,8 @@ int main(void) {
     int8_t control_active = -1;
     uint32_t boot_attempts = 0;
     bool control_valid = pk_boot_control_read(&request, &control_sequence, &control_active, &boot_attempts);
+    last_control_valid = control_valid ? 1u : 0u;
+    last_request = (uint8_t)request;
     bool requested = control_valid && request == PK_BOOT_CONTROL_REQUEST_UPDATE;
     remembered_active_slot = control_active;
     if (requested) {
@@ -384,6 +430,7 @@ int main(void) {
         update_mode = true;
     } else {
         boot_attempts++;
+        current_boot_attempts = boot_attempts;
         pk_boot_control_write(PK_BOOT_CONTROL_REQUEST_NONE, control_sequence, control_active, boot_attempts);
         if (boot_attempts >= PK_BOOT_CONTROL_MAX_ATTEMPTS) {
             update_mode = true;

@@ -598,6 +598,9 @@ static int cmd_status(const char *port, int baud) {
                pk_get_u32le(stats->payload + 8), pk_get_u32le(stats->payload + 12),
                pk_get_u32le(stats->payload + 16), pk_get_u32le(stats->payload + 20),
                pk_get_u32le(stats->payload + 24), pk_get_u32le(stats->payload + 28));
+        if (stats->payload_len >= 48)
+            printf("pico postmortem: prev_boot=0x%08x prev_panic=0x%08x\n",
+                   pk_get_u32le(stats->payload + 40), pk_get_u32le(stats->payload + 44));
     }
     uart_close(&u);
     return v.valid ? 0 : 1;

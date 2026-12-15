@@ -97,6 +97,9 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     # arch_poll: le cyw43 pilote la led (core1) et la radio bt-pico
     # (btstack ble hogp, pollué depuis la boucle core1)
     target_link_libraries(${target} PRIVATE pico_stdlib tinyusb_device tinyusb_board hardware_uart hardware_gpio hardware_flash pico_cyw43_arch_poll pico_btstack_ble pico_btstack_cyw43 pico_multicore pico_flash)
+    # rom_pick_ab_partition() exige un IMAGE_DEF "verified" (sinon
+    # BOOTROM_ERROR_NOT_FOUND): ajoute un hash SHA-256 comme l'exemple OTA
+    pico_hash_binary(${target})
     pico_add_extra_outputs(${target})
 endfunction()
 
