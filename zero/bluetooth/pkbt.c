@@ -770,7 +770,14 @@ static void dev_eval_connected(const char *path, gboolean connected) {
         snprintf(cur_peer_path, sizeof(cur_peer_path), "%s", path);
         peer_live = TRUE;
         peer_bonded_at_admit = paired;
-        peer_svc_resolved = FALSE;
+        /* a peer admitted from the startup scan may have resolved its
+         * services during our restart window — the property is right
+         * here in the GetAll, read it instead of waiting for a signal
+         * that already fired */
+        GVariant *sv = g_variant_lookup_value(props, "ServicesResolved",
+                                              G_VARIANT_TYPE_BOOLEAN);
+        peer_svc_resolved = sv && g_variant_get_boolean(sv);
+        if (sv) g_variant_unref(sv);
         fprintf(stderr, "pkbt: peer admis (%s, %s)\n",
                 addr, paired ? "bonded" : "pairing");
     }

@@ -787,13 +787,33 @@ static void bt_pairing_start(void) {
  * connection; Pause+1..9 on another transport powers it off.
  * UP carries "seed|name|target": the advertised device takes the
  * feeding aggregator's name and a per-source derived bdaddr. */
+/* the two bluetooth transports are mutually exclusive — the user
+ * selects ONE ble path, never both at once.  a manual override picks
+ * it directly; in auto the best configured bt endpoint wins with the
+ * router's own ordering (category then sub_prio), so the armed radio
+ * is exactly the one the engine would route over */
+static int bt_pick_tr(int pi) {
+    if (eng_manual_tr[pi] == PKT_BT_ZERO) return PKT_BT_ZERO;
+    if (eng_manual_tr[pi] == PKT_BT_PICO) return PKT_BT_PICO;
+    if (eng_manual_tr[pi] >= 0) return -1;
+    int best = -1, bp = INT_MAX;
+    for (int e = 0; e < router.pc[pi].ep_count; e++) {
+        const struct pkrt_endpoint *ep = &router.pc[pi].ep[e];
+        int t = ep->type == PKRT_BT_ZERO ? PKT_BT_ZERO :
+                ep->type == PKRT_BT_PICO ? PKT_BT_PICO : -1;
+        if (t < 0 || !ep->enabled) continue;
+        int p = pkrt_ep_category(ep->type) * 64 + ep->sub_prio;
+        if (p < bp) { bp = p; best = t; }
+    }
+    return best;
+}
+
 static void bt_solicit_sync(void) {
     int pi = -1;
     for (int i = 0; i < router.pc_count; i++)
         if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
     char seed[PKM_ID_LEN] = "", name[PKM_NAME_LEN] = "", target[18] = "";
-    if (pi >= 0 &&
-        (eng_manual_tr[pi] == -1 || eng_manual_tr[pi] == PKT_BT_ZERO)) {
+    if (pi >= 0 && bt_pick_tr(pi) == PKT_BT_ZERO) {
         struct pkmodel *m = &eng_model;
         for (int li = 0; li < m->link_count && !seed[0]; li++) {
             const struct pklink *l = &m->link[li];
@@ -949,8 +969,7 @@ static void btp_solicit_sync(void) {
     for (int i = 0; i < router.pc_count; i++)
         if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
     char seed[PKM_ID_LEN] = "", name[PKM_NAME_LEN] = "", target[18] = "";
-    if (pi >= 0 &&
-        (eng_manual_tr[pi] == -1 || eng_manual_tr[pi] == PKT_BT_PICO)) {
+    if (pi >= 0 && bt_pick_tr(pi) == PKT_BT_PICO) {
         struct pkmodel *m = &eng_model;
         for (int li = 0; li < m->link_count && !seed[0]; li++) {
             const struct pklink *l = &m->link[li];
@@ -4623,6 +4642,15 @@ static void control_handle_command(int fd, char *line) {
         uint8_t kind = !strcmp(line + 9, " full") ? 1u : 0u;
         send_frame(PK_MSG_BT_RECOVER, &kind, 1);
         control_reply(fd, kind ? "OK full recovery queued\n" : "OK HCI reset queued\n");
+    } else if (!strncmp(line, "PICORESET", 9)) {
+        /* full pico reboot over the uart — the ble controller has no
+         * softer fix once wedged */
+        if (!wired_healthy) {
+            control_reply(fd, "ERR pico uart offline\n");
+            return;
+        }
+        send_frame(PK_MSG_REBOOT, NULL, 0);
+        control_reply(fd, "OK pico rebooting\n");
     } else if (!strncmp(line, "PCUSB ", 6)) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
         if (!pc) { control_reply(fd, "ERR unknown pc\n"); return; }
