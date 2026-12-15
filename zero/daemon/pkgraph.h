@@ -36,6 +36,10 @@ struct pkg_caps {
     uint8_t wg_installed;
     uint8_t wg_configured;
     uint8_t wg_active;                /* report arrived via the overlay */
+    /* pk-agent's per-bt-transport live state: idle/blocked/pairing/
+     * connecting/connected/error + bonded flag */
+    char bt_astate[PKT_COUNT][16];
+    uint8_t bt_abond[PKT_COUNT];
 };
 
 /* backend state observed by the daemon (uart, bt, usbip) */
@@ -54,6 +58,14 @@ struct pkg_state {
     int udp_enabled;
     int usbip_host;           /* usbip-host module loaded */
     int usbip_vudc;           /* virtual udc present */
+    /* bt link observability — the connected peer + encryption as the
+     * backend sees it, and the last pc that actually held each link */
+    char bt_peer[PKM_ADDR_LEN];
+    int  bt_peer_enc;
+    char btp_peer[PKM_ADDR_LEN];
+    int  btp_peer_enc;
+    char bt_last_pc[PKM_ID_LEN];
+    char btp_last_pc[PKM_ID_LEN];
     const struct pkg_caps *caps;      /* per-pc capabilities, or NULL */
     int caps_count;
     int8_t agg_manual_tr[PKM_MAX_AGGS]; /* protocol override, -1 = auto */

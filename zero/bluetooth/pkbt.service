@@ -4,7 +4,7 @@ After=bluetooth.service
 Requires=bluetooth.service
 
 [Service]
-ExecStart=/home/wozt/pi-keyboard/zero/bluetooth/pkbt
+ExecStart=/usr/local/bin/pkbt
 Restart=on-failure
 RestartSec=2
 

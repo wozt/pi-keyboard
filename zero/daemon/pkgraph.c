@@ -689,6 +689,38 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                           (l->pstatus == PKLS_ACTIVE || l->pstatus == PKLS_FALLBACK)
                               ? 1 : 0,
                           ls, l->target);
+            /* bt links carry their real backend state: the patchbay
+             * is the truth — a cable only shows "connected" when the
+             * radio confirms the solicited peer with encryption */
+            if (l->transport == PKT_BT_ZERO || l->transport == PKT_BT_PICO) {
+                int tz = l->transport == PKT_BT_ZERO;
+                const char *peer = tz ? st->bt_peer : st->btp_peer;
+                int enc = tz ? st->bt_peer_enc : st->btp_peer_enc;
+                const char *last = tz ? st->bt_last_pc : st->btp_last_pc;
+                const char *ast = "";
+                int abond = 0;
+                if (st->caps)
+                    for (int c = 0; c < st->caps_count; c++)
+                        if (!strcmp(st->caps[c].pc_id, m->pc[l->pc].id)) {
+                            ast = st->caps[c].bt_astate[l->transport];
+                            abond = st->caps[c].bt_abond[l->transport];
+                            break;
+                        }
+                const char *bs = "idle";
+                if (peer[0] && !strcasecmp(peer, l->target)) bs = "connected";
+                else if (ast[0] && strcmp(ast, "idle")) bs = ast;
+                else if (!strcmp(ls, "connecting") ||
+                         !strcmp(ls, "active")) bs = "connecting";
+                char lp[PKM_ID_LEN * 2]; jesc(lp, sizeof(lp), last);
+                n += snprintf(buf + n, cap - n,
+                              ",\"bstate\":\"%s\",\"bpeer\":\"%s\",\"benc\":%d,"
+                              "\"bbond\":%d,\"blast\":\"%s\"",
+                              bs, peer[0] ? peer : "",
+                              peer[0] && enc &&
+                                  !strcasecmp(peer, l->target) ? 1 : 0,
+                              abond, lp);
+            }
+            n += snprintf(buf + n, cap - n, "}");
             first = 0;
             if (n >= cap) return -1;
         }

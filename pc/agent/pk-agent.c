@@ -36,6 +36,7 @@
 #include <curl/curl.h>
 #include <gio/gio.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -362,37 +363,58 @@ static void prop_str(GVariant *props, const char *key, char *out, size_t cap) {
 }
 
 struct dev_info { char path[128]; char name[64]; char alias[64];
-                  char addr[24]; gboolean paired, trusted, connected, resolved; };
+                  char addr[24]; gboolean paired, trusted, connected, resolved, blocked; };
 
-/* device scan: name/alias/oui match → first match or NULL */
-static int find_dev(const char *want_name, struct dev_info *out) {
+/* device scan.  identity order: the learned remote bdaddr first (a
+ * name is only the advertised alias — an aggregator rename must not
+ * look like a new device), then the wanted advertised name, then the
+ * rpi oui for bt-zero.  want_name NULL → addr match only (never touch
+ * foreign devices) */
+static int find_dev(const char *want_name, const char *want_addr,
+                    struct dev_info *out) {
     GVariant *mo = g_dbus_connection_call_sync(
         bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
         "GetManagedObjects", NULL, NULL, G_DBUS_CALL_FLAGS_NONE,
         5000, NULL, NULL);
     if (!mo) return 0;
-    int is_pico = g_str_has_suffix(want_name, "-pico");
+    int is_pico = want_name && g_str_has_suffix(want_name, "-pico");
     GVariant *objs = g_variant_get_child_value(mo, 0);
     GVariantIter *it = g_variant_iter_new(objs);
     gchar *path; GVariant *ifaces;
+    struct dev_info cand = {0};
     int found = 0;
-    while (!found && g_variant_iter_next(it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
+    while (g_variant_iter_next(it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
         if (!strstr(path, "/hci0/")) { g_variant_unref(ifaces); continue; }
         GVariant *props = g_variant_lookup_value(ifaces, "org.bluez.Device1", NULL);
         if (props) {
-            prop_str(props, "Name", out->name, sizeof(out->name));
-            prop_str(props, "Alias", out->alias, sizeof(out->alias));
-            prop_str(props, "Address", out->addr, sizeof(out->addr));
-            int match = !strcmp(out->name, want_name) ||
-                        !strcmp(out->alias, want_name) ||
-                        (!is_pico && !strncmp(out->addr, RPI_OUI, 8));
+            char nm[64] = "", al[64] = "", ad[24] = "";
+            prop_str(props, "Name", nm, sizeof(nm));
+            prop_str(props, "Alias", al, sizeof(al));
+            prop_str(props, "Address", ad, sizeof(ad));
+            int match = 0, by_addr = 0;
+            if (want_addr[0] && !strcasecmp(ad, want_addr)) {
+                match = by_addr = 1;
+            } else if (want_name && (!strcmp(nm, want_name) ||
+                                     !strcmp(al, want_name) ||
+                                     (!is_pico && !strncmp(ad, RPI_OUI, 8)))) {
+                match = 1;
+            }
             if (match) {
-                snprintf(out->path, sizeof(out->path), "%s", path);
-                out->paired = prop_bool(props, "Paired");
-                out->trusted = prop_bool(props, "Trusted");
-                out->connected = prop_bool(props, "Connected");
-                out->resolved = prop_bool(props, "ServicesResolved");
+                snprintf(cand.path, sizeof(cand.path), "%s", path);
+                snprintf(cand.name, sizeof(cand.name), "%s", nm);
+                snprintf(cand.alias, sizeof(cand.alias), "%s", al);
+                snprintf(cand.addr, sizeof(cand.addr), "%s", ad);
+                cand.paired = prop_bool(props, "Paired");
+                cand.trusted = prop_bool(props, "Trusted");
+                cand.connected = prop_bool(props, "Connected");
+                cand.resolved = prop_bool(props, "ServicesResolved");
+                cand.blocked = prop_bool(props, "Blocked");
                 found = 1;
+                if (by_addr) {          /* identity beats name */
+                    g_variant_unref(props);
+                    g_variant_unref(ifaces);
+                    break;
+                }
             }
             g_variant_unref(props);
         }
@@ -401,6 +423,7 @@ static int find_dev(const char *want_name, struct dev_info *out) {
     g_variant_iter_free(it);
     g_variant_unref(objs);
     g_variant_unref(mo);
+    if (found) *out = cand;
     return found;
 }
 
@@ -461,6 +484,69 @@ static void strike_clear(const char *path) {
             strike_n--;
             return;
         }
+}
+
+/* ---------- per-transport link state machine ----------
+ * the patchbay (zero's graph) is the only truth.  a solicited bt link
+ * drives discover/pair/connect; a removed one means disconnect +
+ * block — bluez' Blocked property IS the persistence archive: the
+ * bond files stay put, the device cannot connect in either direction,
+ * and restoring is a property write, never file surgery racing
+ * bluetoothd's in-memory view. */
+enum btl_state { BTL_IDLE, BTL_BLOCKED, BTL_RESTORING, BTL_PAIRING,
+                 BTL_CONNECTING, BTL_CONNECTED, BTL_DISCONNECTING,
+                 BTL_ERROR };
+struct btlink {
+    const char *transport;    /* graph transport name */
+    const char *cap_key;      /* PKCAP1 field */
+    enum btl_state st;
+    char remote_addr[24];     /* learned remote identity (persisted) */
+    char want_name[64];       /* advertised name while solicited */
+    int  want;
+    int  bonded;              /* Paired at last sight — for PKCAP1 */
+};
+static struct btlink btl[] = {
+    { "bt-zero", "btz", BTL_IDLE, "", "", 0, 0 },
+    { "bt-pico", "btp", BTL_IDLE, "", "", 0, 0 },
+};
+
+static const char *btl_name(enum btl_state s) {
+    static const char *const n[] = {
+        "idle", "blocked", "restoring", "pairing",
+        "connecting", "connected", "disconnecting", "error" };
+    return n[s];
+}
+
+static void btl_set(struct btlink *l, enum btl_state s) {
+    if (l->st == s) return;
+    l->st = s;
+    fprintf(stderr, "pk-agent: %s -> %s\n", l->transport, btl_name(s));
+}
+
+/* learned remote identities — 0600, atomic.  keys never leave
+ * bluez' store; this only remembers which device entry we manage */
+#define BTL_LEDGER "/var/lib/pi-keyboard/pk-agent.state"
+static void ledger_save(void) {
+    mkdir("/var/lib/pi-keyboard", 0700);
+    FILE *f = fopen(BTL_LEDGER ".tmp", "w");
+    if (!f) return;
+    fchmod(fileno(f), 0600);
+    for (int t = 0; t < 2; t++)
+        fprintf(f, "%s\t%s\n", btl[t].transport, btl[t].remote_addr);
+    fclose(f);
+    rename(BTL_LEDGER ".tmp", BTL_LEDGER);
+}
+
+static void ledger_load(void) {
+    FILE *f = fopen(BTL_LEDGER, "r");
+    if (!f) return;
+    char tr[24], addr[24];
+    while (fscanf(f, "%23s %23s", tr, addr) == 2)
+        for (int t = 0; t < 2; t++)
+            if (!strcmp(btl[t].transport, tr) && addr[0])
+                snprintf(btl[t].remote_addr, sizeof(btl[t].remote_addr),
+                         "%s", addr);
+    fclose(f);
 }
 
 /* ---------- usbip ---------- */
@@ -533,9 +619,12 @@ static void caps_report(void) {
         fclose(f);
     }
     int a = attached_n > 0;
-    char fields[128], msg[256];
+    char fields[192], msg[256];
     snprintf(fields, sizeof(fields),
-             "agent=pk;wg=1,1,1;usbipv=%d,%d,%d;usbipr=%d,%d,%d", i, c, a, i, c, a);
+             "agent=pk;wg=1,1,1;usbipv=%d,%d,%d;usbipr=%d,%d,%d;"
+             "btz=%s,%d;btp=%s,%d", i, c, a, i, c, a,
+             btl_name(btl[0].st), btl[0].bonded,
+             btl_name(btl[1].st), btl[1].bonded);
     snprintf(msg, sizeof(msg), "PKCAP1|%s|%s|%s", pcid, secret, fields);
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return;
@@ -552,38 +641,86 @@ static void bt_tick(const char *doc) {
     prop_set_bool(ADAPTER_PATH, "org.bluez.Adapter1", "Powered", TRUE);
     if (!doc) return;                    /* graph down — keep state, keep
                                           * the previous allowed set */
-    /* rebuild allowed names */
+    /* rebuild solicited intents + the allowed set for the Agent1
+     * callbacks (only currently-wanted pi-keyboard devices may get
+     * pairing/auth confirmations) */
     allowed_n = 0;
-    int missing = 0;
-    for (int i = 0; i < wanted_n; i++) {
-        if (strcmp(wanted_v[i].transport, "bt-zero") &&
-            strcmp(wanted_v[i].transport, "bt-pico")) continue;
-        if (!wanted_v[i].name[0]) continue;
-        snprintf(allowed[allowed_n++ % 16], 64, "%s", wanted_v[i].name);
+    for (int t = 0; t < 2; t++) {
+        struct btlink *l = &btl[t];
+        l->want = 0;
+        l->want_name[0] = 0;
+        for (int i = 0; i < wanted_n; i++) {
+            if (strcmp(wanted_v[i].transport, l->transport)) continue;
+            if (!wanted_v[i].name[0]) continue;
+            l->want = 1;
+            snprintf(l->want_name, sizeof(l->want_name), "%s",
+                     wanted_v[i].name);
+            snprintf(allowed[allowed_n++ % 16], 64, "%s", l->want_name);
+        }
     }
-    for (int i = 0; i < wanted_n; i++) {
-        if (strcmp(wanted_v[i].transport, "bt-zero") &&
-            strcmp(wanted_v[i].transport, "bt-pico")) continue;
-        const char *name = wanted_v[i].name;
-        if (!name[0]) continue;
+    int missing = 0;
+    for (int t = 0; t < 2; t++) {
+        struct btlink *l = &btl[t];
         struct dev_info d = {0};
-        if (!find_dev(name, &d)) {
-            missing = 1;
-            discovery(TRUE);
+        /* when unsolicited we only ever touch the device we previously
+         * learned — never a foreign one */
+        int have = find_dev(l->want ? l->want_name : NULL,
+                            l->remote_addr, &d);
+        if (!have) {
+            if (l->want) {
+                missing = 1;
+                discovery(TRUE);
+                btl_set(l, BTL_PAIRING);
+            } else {
+                btl_set(l, BTL_IDLE);
+                l->bonded = 0;
+            }
+            continue;
+        }
+        l->bonded = d.paired;
+        if (d.addr[0] && strcasecmp(l->remote_addr, d.addr)) {
+            snprintf(l->remote_addr, sizeof(l->remote_addr), "%s", d.addr);
+            ledger_save();
+        }
+        if (!l->want) {
+            /* not solicited: nothing may hold this link — disconnect,
+             * then archive = Blocked (bond kept, reconnect refused) */
+            if (d.connected) {
+                btl_set(l, BTL_DISCONNECTING);
+                call_noarg(d.path, "Disconnect");
+            }
+            if (!d.blocked)
+                prop_set_bool(d.path, "org.bluez.Device1", "Blocked", TRUE);
+            btl_set(l, BTL_BLOCKED);
+            continue;
+        }
+        /* solicited */
+        if (d.blocked) {
+            /* restore: the archived bond comes back without a new
+             * pairing — the link keys were never touched */
+            prop_set_bool(d.path, "org.bluez.Device1", "Blocked", FALSE);
+            btl_set(l, BTL_RESTORING);
+            fprintf(stderr, "pk-agent: %s restoring %s\n",
+                    l->transport, d.path);
             continue;
         }
         if (!d.paired) {
-            fprintf(stderr, "pk-agent: pairing %s (%s)\n", d.path, name);
+            missing = 1;
+            discovery(TRUE);
+            btl_set(l, BTL_PAIRING);
+            fprintf(stderr, "pk-agent: pairing %s (%s)\n",
+                    d.path, l->want_name);
             call_noarg(d.path, "Pair");
             struct dev_info d2 = {0};
-            if (find_dev(name, &d2) && d2.paired)
+            if (find_dev(l->want_name, l->remote_addr, &d2) && d2.paired)
                 fprintf(stderr, "pk-agent: paired %s\n", d.path);
             else {
                 /* stale host key vs reborn device — forget, re-pair
-                 * next tick (pair window re-asserted while solicited) */
+                 * next tick (the backend's pair window re-asserts
+                 * while the link stays solicited) */
                 fprintf(stderr, "pk-agent: pair failed — forgetting\n");
                 remove_dev(d.path);
-                missing = 1;
+                btl_set(l, BTL_ERROR);
             }
             continue;
         }
@@ -591,22 +728,28 @@ static void bt_tick(const char *doc) {
             prop_set_bool(d.path, "org.bluez.Device1", "Trusted", TRUE);
             fprintf(stderr, "pk-agent: trusted %s\n", d.path);
         }
-        if (d.connected && d.resolved) { strike_clear(d.path); continue; }
+        if (d.connected && d.resolved) {
+            strike_clear(d.path);
+            btl_set(l, BTL_CONNECTED);
+            continue;
+        }
         /* solicited but never streaming: a reborn device (pico reboot
          * drops its ram bonds) wedges as a connect/encrypt/disconnect
          * flap the host bond alone cannot heal */
         int si = strike_get(d.path);
         if (si >= 0 && ++strike_v[si].n >= STALE_STRIKES) {
             fprintf(stderr, "pk-agent: %s paired but never resolves "
-                    "(%d ticks) — forgetting\n", name, strike_v[si].n);
+                    "(%d ticks) — forgetting\n", l->transport, strike_v[si].n);
             remove_dev(d.path);
             strike_clear(d.path);
+            btl_set(l, BTL_ERROR);
             missing = 1;
             continue;
         }
         if (!d.connected)
             call_noarg(d.path, "Connect");  /* they dial us, but a nudge
                                              * heals post-bounce links */
+        btl_set(l, BTL_CONNECTING);
     }
     if (!missing) discovery(FALSE);
 }
@@ -726,6 +869,7 @@ int main(void) {
         "RequestDefaultAgent", g_variant_new("(o)", AGENT_PATH),
         NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
     if (r) g_variant_unref(r);
+    ledger_load();
     g_timeout_add(POLL_MS, tick, NULL);
     tick(NULL);
     g_printerr("pk-agent: in service\n");

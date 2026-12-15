@@ -30,7 +30,17 @@ const trSecure=(tr,pc,live)=>{
   return PB_WG[pc]===1;
 };
 const DEV_ICON = {hid:'⌨',composite:'⌨',hub:'⎇',storage:'▣',video:'◉',audio:'♪',printer:'⎙',serial:'⇋',net:'⇄',proprietary:'⚙',other:'?'};
-const LSTATUS = {active:['active','active'],fallback:['active','fallback'],standby:['idle','standby'],unavailable:['down','unavailable'],connecting:['pend','connecting…']};
+const LSTATUS = {active:['active','active'],fallback:['active','fallback'],standby:['idle','standby'],unavailable:['down','unavailable'],connecting:['pend','connecting…'],pairing:['pend','pairing…'],restoring:['pend','restoring bond…'],disconnecting:['pend','disconnecting…'],blocked:['pend','waiting peer…'],error:['err','link error']};
+/* bt links refine their cable state from the backend's real link
+ * state (bstate) — a cable only goes solid when the radio confirms
+ * the solicited peer, encrypted */
+const BSTATE={connected:'active',pairing:'pairing',restoring:'restoring',connecting:'connecting',disconnecting:'disconnecting',blocked:'blocked',idle:'idle',error:'error'};
+const pbIsBt=t=>t==='bt-zero'||t==='bt-pico';
+const pbLinkKey=l=>{
+  let k=l.status||'standby';
+  if(pbIsBt(l.transport)&&l.bstate&&(k==='connecting'||k==='active'||k==='fallback'))k=BSTATE[l.bstate]||'connecting';
+  return k;
+};
 
 function esc(s){const e=document.createElement('i');e.textContent=s||'';return e.innerHTML}
 function pbLoad(){try{PB.pos=JSON.parse(localStorage.getItem('pk-graph-pos')||'{}');PB.zoom=+localStorage.getItem('pk-graph-zoom')||1;PB.pan=JSON.parse(localStorage.getItem('pk-graph-pan')||'[0,0]')}catch(_){ }}
@@ -80,7 +90,7 @@ function pbUpdateCables(){
 /* ---------- rendering ---------- */
 
 function pbCableStatus(link){
-  const st=LSTATUS[link.status||'standby']||LSTATUS.standby;
+  const st=LSTATUS[pbLinkKey(link)]||LSTATUS.standby;
   return{cls:st[0]+(link.backup?' backup':''),label:st[1]+(link.backup?' (backup)':'')};
 }
 
@@ -187,8 +197,10 @@ function pbRender(){
     (l.status==='active'||l.status==='fallback')));
   const realInstSel=new Set([...realLive].filter(l=>l.pc===selPc).map(instKey).filter(Boolean));
   const realInstFar=new Set([...realLive].filter(l=>l.pc!==selPc).map(instKey).filter(Boolean));
-  /* solicited bt link waiting for its host — orange while connecting */
-  const connInst=new Set(selLinks.filter(l=>l.status==='connecting')
+  /* solicited link still establishing — orange pulse while the
+   * backend works through pairing/restore/connect */
+  const connInst=new Set(selLinks.filter(l=>l.status==='connecting'||
+    (pbIsBt(l.transport)&&['pairing','restoring','disconnecting','blocked'].includes(l.bstate)))
     .map(instKey).filter(Boolean));
   const selInst=new Set(selLinks.filter(l=>l.status!=='unavailable')
     .map(instKey).filter(Boolean));
@@ -266,10 +278,14 @@ function pbRender(){
         :(liveInst.has(k)||realInstFar.has(k))?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
       const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
       const lnk=(d.links||[]).find(l=>l.pc===t.pc&&l.transport===t.tr);
-      const lk=trSecure(t.tr,t.pc,lnk&&(lnk.status==='active'||lnk.status==='fallback'))?PB_LOCK:'';
+      /* the bt padlock is only shown when the backend confirmed an
+       * encrypted link — never on bond presence alone */
+      const live=lnk&&(pbIsBt(t.tr)?lnk.benc===1:(lnk.status==='active'||lnk.status==='fallback'));
+      const lk=trSecure(t.tr,t.pc,live)?PB_LOCK:'';
+      const btSub=lnk&&pbIsBt(t.tr)?(lnk.bbond?' · paired':'')+(lnk.blast&&lnk.blast!==t.pc?' · was '+esc(lnk.blast):''):'';
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
         `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}${lk}</div>`+
-        `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${t.ep&&!t.epOk?' · disabled':''}</div>`+
+        `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${btSub}${t.ep&&!t.epOk?' · disabled':''}</div>`+
         `<div class="pb-row"><span class="pb-port in" data-port="tin:${iid}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${iid}"></span></div>`);
       y=ny+110;
     });
@@ -295,7 +311,8 @@ function pbRender(){
       const pill=c.s==='active'?'<span class="pill pill-active">active</span>'
         :c.s==='available'?'<span class="pill pill-available">available</span>'
         :`<span class="pill pill-dim"${why}>${c.s}</span>`;
-      const lk=trSecure(tr,pc.id,c.s==='active')?PB_LOCK:'';
+      const plnk=pbIsBt(tr)?(d.links||[]).find(l=>l.pc===pc.id&&l.transport===tr):null;
+      const lk=trSecure(tr,pc.id,pbIsBt(tr)?plnk&&plnk.benc===1:c.s==='active')?PB_LOCK:'';
       rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}${lk}</span>${pill}</div>`);
     }
     const meta=(pc.addr?' · '+esc(pc.addr):'')+(pc.os?' · '+esc(pc.os):'')+(pc.companion_online?' · ⬤':''  );
@@ -346,9 +363,10 @@ function pbRender(){
   (d.links||[]).forEach(l=>{
     const st=pbCableStatus(l);
     const userSel=PB.selCables.has(l.id)?' sel':'';
+    const lk2=pbLinkKey(l);
     const hl=l.status==='unavailable'?' hl-off'
       :trPend&&l.pc===selPc&&l.transport===trPend?' hl-pending'
-      :l.status==='connecting'?' hl-conn'
+      :['connecting','pairing','restoring','disconnecting','blocked'].includes(lk2)?' hl-conn'
       :l.transport==='usbip-real'&&(l.status==='active'||l.status==='fallback')
         ?(l.pc===selPc?' hl-real':' hl-live')
       :l.pc===selPc&&(l.status==='active'||l.status==='fallback')?' hl-live'

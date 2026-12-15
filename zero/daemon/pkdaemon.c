@@ -200,6 +200,10 @@ struct pc_capinfo {
     uint8_t wg_installed;
     uint8_t wg_configured;
     uint8_t wg_active;
+    /* pk-agent's per-bt-transport link state (btz=/btp= fields):
+     * idle/blocked/pairing/connecting/connected/error + bonded flag */
+    char bt_astate[PKT_COUNT][16];
+    uint8_t bt_abond[PKT_COUNT];
     /* derived — recomputed by caps_update() */
     uint8_t state[PKT_COUNT];         /* enum pkcap_state */
     uint8_t reported[PKT_COUNT];
@@ -658,6 +662,20 @@ static char bt_solicit_key[192];
 static bool bt_solicited;
 static bool uvr_master = true;   /* usbip-real master switch (Pause+5) */
 static void bt_solicit_sync(void);
+static void bt_peer_note(void);
+static void btp_peer_note(void);
+
+/* connected-peer observability — pkbt reports peer+encryption on
+ * MSG_HOSTSTATE (v8), the pico on PK_MSG_BT_STATE (v9). last_pc is
+ * the last pc that actually held the link; persisted, drives the
+ * patchbay's per-link truth */
+static char bt_peer_addr[18];
+static bool bt_peer_enc;
+static char btp_peer_addr[18];
+static bool btp_peer_enc;
+static char bt_last_pc[PKM_ID_LEN];
+static char btp_last_pc[PKM_ID_LEN];
+static bool btp_host_connected;
 static void uvr_toggle(const char *reason) {
     uvr_master = !uvr_master;
     fprintf(stderr, "pkdaemon: usbip-real export %s (%s)\n",
@@ -719,8 +737,19 @@ static void bt_client_io(void) {
             host_led_known = true;
             apply_leds_to_keyboards(host_led_state);
             stat_led_frames++;
-        } else if (type == 21 && len == 1) {
+        } else if (type == 21 && len >= 1) {
+            /* v1: [connected]; v8: [connected][encrypted][peer 6] */
             bt_host_connected = buf[off + 2] != 0;
+            if (len >= 8) {
+                bt_peer_enc = buf[off + 3] != 0;
+                if (bt_host_connected)
+                    snprintf(bt_peer_addr, sizeof(bt_peer_addr),
+                             "%02X:%02X:%02X:%02X:%02X:%02X",
+                             buf[off + 4], buf[off + 5], buf[off + 6],
+                             buf[off + 7], buf[off + 8], buf[off + 9]);
+                else { bt_peer_addr[0] = 0; bt_peer_enc = false; }
+                bt_peer_note();
+            }
         }
         off += 2 + len;
     }
@@ -808,12 +837,41 @@ static void bt_solicit_sync(void) {
     }
 }
 
+/* the pc whose adapter mac currently holds the link becomes its
+ * "last associated" — persisted so the patchbay restores it after a
+ * daemon restart */
+static void bt_last_pc_note(int ep_type, const char *peer, char *slot,
+                            size_t cap) {
+    if (!peer[0]) return;
+    for (int i = 0; i < router.pc_count; i++)
+        for (int e = 0; e < router.pc[i].ep_count; e++)
+            if (router.pc[i].ep[e].type == ep_type &&
+                !strcasecmp(router.pc[i].ep[e].target, peer)) {
+                if (strcmp(slot, router.pc[i].id)) {
+                    snprintf(slot, cap, "%s", router.pc[i].id);
+                    config_save();
+                }
+                return;
+            }
+}
+
+static void bt_peer_note(void) {
+    if (bt_host_connected)
+        bt_last_pc_note(PKRT_BT_ZERO, bt_peer_addr, bt_last_pc,
+                        sizeof(bt_last_pc));
+}
+
+static void btp_peer_note(void) {
+    if (btp_host_connected)
+        bt_last_pc_note(PKRT_BT_PICO, btp_peer_addr, btp_last_pc,
+                        sizeof(btp_last_pc));
+}
+
 /* ---------- bt-pico solicitation ----------
  * same rule as bt-zero, but the bt service runs on the pico w's
  * cyw43439: the daemon pushes UP/DOWN as uart frames, the firmware
  * radioes the composite hid device. host state flows back in
  * PK_MSG_BT_STATE. */
-static bool btp_host_connected;
 static char btp_solicit_key[192];
 static char btp_solicit_target[18];
 static char btp_solicit_payload[192];   /* "seed|name|target" for re-assert */
@@ -2313,7 +2371,19 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         host_led_known = true;
         apply_leds_to_keyboards(leds);
     } else if (frame->type == PK_MSG_BT_STATE && frame->payload_len >= 1) {
+        /* v1: [connected]; v9: [connected][encrypted][addr_type][peer 6] */
         btp_host_connected = frame->payload[0] != 0;
+        if (frame->payload_len >= 9) {
+            btp_peer_enc = frame->payload[1] != 0;
+            if (btp_host_connected)
+                snprintf(btp_peer_addr, sizeof(btp_peer_addr),
+                         "%02X:%02X:%02X:%02X:%02X:%02X",
+                         frame->payload[3], frame->payload[4],
+                         frame->payload[5], frame->payload[6],
+                         frame->payload[7], frame->payload[8]);
+            else { btp_peer_addr[0] = 0; btp_peer_enc = false; }
+            btp_peer_note();
+        }
     } else if (frame->type == PK_MSG_BT_LKEY_RPT && frame->payload_len >= 23) {
         btp_lkey_store(frame->payload, frame->payload + 6, frame->payload[22]);
     } else if (frame->type == PK_MSG_HID_SYNC_REQUEST) {
@@ -2562,7 +2632,11 @@ static int graph_cfg_add_devout(const char *dev, const char *tr, const char *pc,
 }
 
 static void config_apply(const char *key, const char *val) {
-    if (!strcmp(key, "graph_schema")) {
+    if (!strcmp(key, "btlastz")) {
+        snprintf(bt_last_pc, sizeof(bt_last_pc), "%s", val);
+    } else if (!strcmp(key, "btlastp")) {
+        snprintf(btp_last_pc, sizeof(btp_last_pc), "%s", val);
+    } else if (!strcmp(key, "graph_schema")) {
         /* the file already uses the graph format: no legacy
          * migration may apply, even if the graph is empty */
         graph_cfg.seen_schema = 1;
@@ -2837,6 +2911,8 @@ static void config_save(void) {
                 graph_cfg.pc_meta[i].ssh_port,
                 graph_cfg.pc_meta[i].secret, graph_cfg.pc_meta[i].wg_ip);
     fprintf(f, "udp_enabled=%d\n", udp_enabled ? 1 : 0);
+    if (bt_last_pc[0]) fprintf(f, "btlastz=%s\n", bt_last_pc);
+    if (btp_last_pc[0]) fprintf(f, "btlastp=%s\n", btp_last_pc);
     fprintf(f, "match=%s\n", match_cfg);
     fprintf(f, "uart=%s\n", uart_path_cfg);
     fprintf(f, "baud=%u\n", baud_cfg);
@@ -3269,6 +3345,18 @@ static void caps_parse_fields(struct pc_capinfo *c, char *fields) {
         else if (!strcmp(kv, "usbipv")) caps_parse_flags(c, PKT_USBIP_VIRT, v);
         else if (!strcmp(kv, "usbipr")) caps_parse_flags(c, PKT_USBIP_REAL, v);
         else if (!strcmp(kv, "bt")) caps_parse_flags(c, PKT_BT_ZERO, v);
+        else if (!strcmp(kv, "btz") || !strcmp(kv, "btp")) {
+            /* "<state>[,<bonded>]" — pk-agent's live link state for
+             * the bt-zero (btz) / bt-pico (btp) transport */
+            int t = kv[2] == 'z' ? PKT_BT_ZERO : PKT_BT_PICO;
+            const char *comma = strchr(v, ',');
+            int sl = comma ? (int)(comma - v) : (int)strlen(v);
+            if (sl >= (int)sizeof(c->bt_astate[t]))
+                sl = (int)sizeof(c->bt_astate[t]) - 1;
+            memcpy(c->bt_astate[t], v, (size_t)sl);
+            c->bt_astate[t][sl] = 0;
+            c->bt_abond[t] = comma && comma[1] == '1';
+        }
         else if (!strcmp(kv, "wg")) {
             c->wg_installed = v[0] == '1';
             c->wg_configured = v[2] == '1';
@@ -3344,6 +3432,12 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     st->uvr_attached = uvr_attached() ? 1 : 0;
     st->uvr_on = uvr_master ? 1 : 0;
     st->udp_enabled = udp_enabled ? 1 : 0;
+    snprintf(st->bt_peer, sizeof(st->bt_peer), "%s", bt_peer_addr);
+    st->bt_peer_enc = bt_peer_enc ? 1 : 0;
+    snprintf(st->btp_peer, sizeof(st->btp_peer), "%s", btp_peer_addr);
+    st->btp_peer_enc = btp_peer_enc ? 1 : 0;
+    snprintf(st->bt_last_pc, sizeof(st->bt_last_pc), "%s", bt_last_pc);
+    snprintf(st->btp_last_pc, sizeof(st->btp_last_pc), "%s", btp_last_pc);
     st->usbip_host = access("/sys/bus/usb/drivers/usbip-host", F_OK) == 0;
     DIR *ud = opendir("/sys/class/udc");
     if (ud) {
@@ -3379,6 +3473,10 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
         gc[n_caps].wg_installed = c->wg_installed;
         gc[n_caps].wg_configured = c->wg_configured;
         gc[n_caps].wg_active = c->wg_active;
+        memcpy(gc[n_caps].bt_astate, c->bt_astate,
+               sizeof(gc[n_caps].bt_astate));
+        memcpy(gc[n_caps].bt_abond, c->bt_abond,
+               sizeof(gc[n_caps].bt_abond));
         gc[n_caps].usb_owner = router.pc[i].usb_owner;
         gc[n_caps].uart_ok = st->uart_ok ? 1 : 0;
         gc[n_caps].ssh_ok = c->ssh_ok;

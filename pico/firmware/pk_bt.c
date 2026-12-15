@@ -148,6 +148,16 @@ static bool peer_bonded(void) {
     return false;
 }
 
+/* the solicited host may always (re)pair — covers a stale host bond
+ * after a pico reboot dropped our ram bonds */
+static bool is_want_peer(void) {
+    return have_want_host && memcmp(peer_addr, want_host, 6) == 0;
+}
+
+static bool pair_accept(void) {
+    return pair_window_open() || peer_bonded() || is_want_peer();
+}
+
 /* ---------- gatt ---------- */
 
 /* enumerate report ids/types by walking the descriptor — same logic as
@@ -430,12 +440,14 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
                 reverse_bd_addr(&packet[8], peer_addr);
                 link_encrypted = false;
                 q_head = q_tail = 0;
-                /* host selection: only the daemon's target or an
-                 * already-bonded peer may proceed; others get dropped
-                 * before pairing can start */
-                if (have_want_host &&
-                    memcmp(peer_addr, want_host, 6) != 0 &&
-                    !peer_bonded()) {
+                /* host selection — the patchbay is the only truth:
+                 * with a target mac set, ONLY it may proceed (a bonded
+                 * peer that lost its solicitation is dropped like any
+                 * stranger); without one, bonded peers attach, fresh
+                 * ones need the pairing window */
+                if (have_want_host
+                        ? memcmp(peer_addr, want_host, 6) != 0
+                        : !peer_bonded() && !pair_window_open()) {
                     gap_disconnect(con_handle);
                     con_handle = HCI_CON_HANDLE_INVALID;
                     break;
@@ -460,14 +472,14 @@ static void sm_packet_handler(uint8_t packet_type, uint16_t channel,
     diag_sm_event = hci_event_packet_get_type(packet);
     switch (diag_sm_event) {
         case SM_EVENT_JUST_WORKS_REQUEST:
-            if (pair_window_open() || peer_bonded())
+            if (pair_accept())
                 sm_just_works_confirm(
                     sm_event_just_works_request_get_handle(packet));
             else
                 gap_disconnect(sm_event_just_works_request_get_handle(packet));
             break;
         case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
-            if (pair_window_open() || peer_bonded())
+            if (pair_accept())
                 sm_numeric_comparison_confirm(
                     sm_event_numeric_comparison_request_get_handle(packet));
             else
@@ -475,7 +487,7 @@ static void sm_packet_handler(uint8_t packet_type, uint16_t channel,
                     sm_event_numeric_comparison_request_get_handle(packet));
             break;
         case SM_EVENT_AUTHORIZATION_REQUEST:
-            if (pair_window_open() || peer_bonded())
+            if (pair_accept())
                 sm_authorization_grant(
                     sm_event_authorization_request_get_handle(packet));
             else
@@ -623,6 +635,12 @@ static void pk_bt_apply_up(const struct bt_cmd *c) {
     const char *target = s2 ? s2 + 1 : "";
     have_want_host = strcmp(target, "any") != 0 &&
                      sscanf_bd_addr(target, want_host) != 0;
+    /* retarget while connected: the held peer must pass the new gate —
+     * drop it before it can keep streaming to the stale pc */
+    if (con_handle != HCI_CON_HANDLE_INVALID &&
+        (have_want_host ? memcmp(peer_addr, want_host, 6) != 0
+                        : !peer_bonded() && !pair_window_open()))
+        gap_disconnect(con_handle);
     if (hci_working) advertisements_on();
     watchdog_hw->scratch[3] = 0xb0;
 }
@@ -780,11 +798,20 @@ void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len) {
 /* core0's per-iteration step: mirrors state and the led mailbox back
  * to the zero — never touches the chip */
 void pk_bt_poll(void) {
-    bool cur = host_connected;
-    if (cur != state_sent) {
-        state_sent = cur;
-        uint8_t b = cur ? 1 : 0;
-        pk_uart_send(PK_MSG_BT_STATE, 0, &b, 1);
+    /* extended state: [connected][encrypted][peer addr_type][peer 6] —
+     * resent whenever any field flips */
+    static uint8_t prev[9];
+    uint8_t st[9] = {0};
+    st[0] = host_connected ? 1 : 0;
+    st[1] = link_encrypted ? 1 : 0;
+    if (host_connected) {
+        st[2] = peer_addr_type;
+        memcpy(st + 3, (const void *)peer_addr, 6);
+    }
+    if (memcmp(st, prev, sizeof(st)) || !state_sent) {
+        state_sent = true;
+        memcpy(prev, st, sizeof(st));
+        pk_uart_send(PK_MSG_BT_STATE, 0, st, sizeof(st));
     }
     if (led_pending) {
         uint8_t b = led_state_rpt;

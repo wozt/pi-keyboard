@@ -107,6 +107,22 @@ static void to_daemon(uint8_t type, uint8_t val) {
     send(daemon_fd, m, 3, MSG_DONTWAIT);
 }
 
+/* extended host state: [connected, encrypted, peer_addr 6] — the
+ * daemon derives link state + the security padlock from this */
+static void to_daemon_hoststate(void) {
+    if (daemon_fd < 0) return;
+    uint8_t m[10] = { MSG_HOSTSTATE, 8, 0 };
+    m[2] = host_connected ? 1 : 0;
+    m[3] = (peer_live && peer_bonded_at_admit && peer_svc_resolved) ? 1 : 0;
+    if (peer_live) {
+        unsigned a[6];
+        if (sscanf(cur_peer, "%x:%x:%x:%x:%x:%x",
+                   &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 6)
+            for (int i = 0; i < 6; i++) m[4 + i] = (uint8_t)a[i];
+    }
+    send(daemon_fd, m, 10, MSG_DONTWAIT);
+}
+
 /* ---------- gatt object model ----------
  * flat table of objects under APP_ROOT; bluez discovers the tree via
  * GetManagedObjects and calls ReadValue/WriteValue/StartNotify on
@@ -660,13 +676,13 @@ static void dev_call(const char *path, const char *method) {
 }
 
 /* ---------- peer gate ----------
- * mirror of the pico firmware's host selection: while a target mac is
- * set only it or an already-bonded peer may hold a connection —
- * everyone else is dropped before pairing can start */
+ * the patchbay is the only truth: while a target mac is set, ONLY it
+ * may hold a connection — a bonded peer that lost its solicitation is
+ * dropped like any stranger. with no target, bonded peers may attach;
+ * unbonded ones need the explicit pairing window */
 static gboolean peer_authorized(const char *addr, gboolean paired) {
-    if (!have_target) return TRUE;
-    if (!strcmp(addr, dev_target)) return TRUE;
-    return paired;
+    if (have_target) return !strcmp(addr, dev_target);
+    return paired || pairing_mode;
 }
 
 static void device_disconnect(const char *path, const char *addr) {
@@ -688,7 +704,7 @@ static void reeval_hoststate(void) {
         fprintf(stderr, "pkbt: hote %s (%s)\n",
                 full ? "connecte" : "deconnecte",
                 cur_peer[0] ? cur_peer : "?");
-        to_daemon(MSG_HOSTSTATE, full ? 1 : 0);
+        to_daemon_hoststate();
     }
 }
 
@@ -953,6 +969,10 @@ static void solicit_up(const uint8_t *pl, int len) {
     snprintf(dev_name, sizeof(dev_name), "%s", a + 1);
     snprintf(dev_target, sizeof(dev_target), "%s", b + 1);
     have_target = dev_target[0] && strcmp(dev_target, "any");
+    /* retarget: the solicited pc changed — drop the held peer when it
+     * fails the new gate before it can keep streaming */
+    if (peer_live && !peer_authorized(cur_peer, peer_bonded_at_admit))
+        device_disconnect(cur_peer_path, cur_peer);
     adapter_set_str("Alias", dev_name);
     solicited = TRUE;
     adapter_set("Powered", TRUE);
@@ -1004,7 +1024,7 @@ static void daemon_msg(uint8_t type, const uint8_t *pl, uint8_t len) {
             break;
         case 10: pairing_start(); break;
         case 11: pairing_stop(); break;
-        case 12: to_daemon(MSG_HOSTSTATE, host_connected ? 1 : 0); break;
+        case 12: to_daemon_hoststate(); break;
         case MSG_UP: if (len) solicit_up(pl, len); break;
         case MSG_DOWN: solicit_down(); break;
     }
@@ -1057,7 +1077,7 @@ static gboolean listen_accept(GIOChannel *ch, GIOCondition cond, gpointer data) 
     GIOChannel *dch = g_io_channel_unix_new(fd);
     g_io_add_watch(dch, G_IO_IN | G_IO_HUP | G_IO_ERR, io_watch, NULL);
     g_io_channel_unref(dch);
-    to_daemon(MSG_HOSTSTATE, host_connected ? 1 : 0);
+    to_daemon_hoststate();
     return G_SOURCE_CONTINUE;
 }
 
