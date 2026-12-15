@@ -10,10 +10,14 @@ fi
 install -d -m 755 /etc/pi-keyboard
 install -d -m 700 /etc/pi-keyboard/wireguard /etc/pi-keyboard/tls
 install -d -m 755 /usr/local/lib/pi-keyboard
+install -d -m 755 /usr/local/share/pi-keyboard/provision
 install -m 700 "$DIR/pk-wg-zero" /usr/local/lib/pi-keyboard/pk-wg-zero
 install -m 700 "$DIR/pk-tls-local" /usr/local/lib/pi-keyboard/pk-tls-local
 install -m 700 "$DIR/enable-https.sh" /usr/local/lib/pi-keyboard/enable-https
 install -m 644 "$DIR/Caddyfile" /etc/pi-keyboard/Caddyfile.template
+install -m 700 "$DIR/../../pc/security/pk-wg-peer" /usr/local/share/pi-keyboard/provision/pk-wg-peer
+install -m 755 "$DIR/../../pc/agent/pk-agent.py" /usr/local/share/pi-keyboard/provision/pk-agent.py
+install -m 644 "$DIR/../../pc/agent/pk-agent.service" /usr/local/share/pi-keyboard/provision/pk-agent.service
 if [ ! -e /etc/pi-keyboard/security.env ]; then
   cat > /etc/pi-keyboard/security.env <<'EOF'
 # Private pi-keyboard overlay. Change before provisioning peers if it clashes.

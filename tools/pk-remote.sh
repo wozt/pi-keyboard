@@ -23,6 +23,7 @@ PKDIR=${PKDIR:-/etc/pi-keyboard}
 KH="$PKDIR/known_hosts"
 KEY="$PKDIR/ssh/id_ed25519"
 SRC=${PK_SRC:-/home/wozt/pi-keyboard}
+PAYLOAD=${PK_PAYLOAD:-/usr/local/share/pi-keyboard/provision}
 
 mkdir -p "$PKDIR/ssh"
 touch "$KH"
@@ -237,8 +238,15 @@ secure)
     case "$pcid:$peer_ip" in *[!A-Za-z0-9_.:\-]*|*..*) echo "error=invalid-peer"; exit 2;; esac
     [ -x /usr/local/lib/pi-keyboard/pk-wg-zero ] || { echo "error=zero-security-not-installed"; exit 2; }
     tmpd=$(mktemp -d)
-    cp "$SRC/pc/security/pk-wg-peer" "$tmpd/pk-wg-peer"
-    cp "$SRC/pc/agent/pk-agent.py" "$SRC/pc/agent/pk-agent.service" "$tmpd/"
+    # The deployer installs these fixed payloads on the Zero.  Do not depend
+    # on a developer checkout being present on an appliance.
+    if [ -r "$PAYLOAD/pk-wg-peer" ]; then
+        cp "$PAYLOAD/pk-wg-peer" "$tmpd/pk-wg-peer"
+        cp "$PAYLOAD/pk-agent.py" "$PAYLOAD/pk-agent.service" "$tmpd/"
+    else
+        cp "$SRC/pc/security/pk-wg-peer" "$tmpd/pk-wg-peer"
+        cp "$SRC/pc/agent/pk-agent.py" "$SRC/pc/agent/pk-agent.service" "$tmpd/"
+    fi
     tar -cz -C "$tmpd" . | ssh -o ConnectTimeout=8 -o BatchMode=yes \
         -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
         "rm -rf /tmp/pk-security-inst && mkdir -p /tmp/pk-security-inst && tar -xz -C /tmp/pk-security-inst && \
