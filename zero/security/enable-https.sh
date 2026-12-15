@@ -10,6 +10,8 @@ command -v caddy >/dev/null 2>&1 || {
 }
 /usr/local/lib/pi-keyboard/pk-tls-local
 install -d -o root -g caddy -m 750 /etc/pi-keyboard/tls
+chown root:caddy /etc/pi-keyboard/tls
+chmod 750 /etc/pi-keyboard/tls
 chown root:caddy /etc/pi-keyboard/tls/server.key /etc/pi-keyboard/tls/server.crt
 chmod 640 /etc/pi-keyboard/tls/server.key
 case "$PK_TLS_NAME" in *[!A-Za-z0-9.-]*|"") echo 'error=invalid-tls-name' >&2; exit 2;; esac
