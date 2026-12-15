@@ -16,6 +16,7 @@ case "$PK_TLS_NAME" in *[!A-Za-z0-9.-]*|"") echo 'error=invalid-tls-name' >&2; e
 sed "s/pi-keyboard\.local/$PK_TLS_NAME/g" /etc/pi-keyboard/Caddyfile.template \
   >/etc/caddy/Caddyfile
 chmod 644 /etc/caddy/Caddyfile
+caddy fmt --overwrite /etc/caddy/Caddyfile
 systemctl enable caddy
 # apt may already have started Caddy with its distribution default before
 # this file was written; force the newly generated proxy configuration live.
