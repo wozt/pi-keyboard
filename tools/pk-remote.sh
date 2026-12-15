@@ -262,10 +262,10 @@ secure)
     # validated before it reaches the local WireGuard helper.
     peer_pub=$(ssh -o ConnectTimeout=8 -o BatchMode=yes -o UserKnownHostsFile="$KH" \
         -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
-        "sudo -n /usr/local/lib/pi-keyboard/pk-wg-peer prepare" | awk -F= '/^public_key=/{print $2; exit}')
+        "sudo -n /usr/local/lib/pi-keyboard/pk-wg-peer prepare" | sed -n 's/^public_key=//p' | head -n1)
     case "$peer_pub" in [A-Za-z0-9+/]*=) ;; *) echo "error=bad-peer-public-key"; exit 1;; esac
     /usr/local/lib/pi-keyboard/pk-wg-zero init >/dev/null
-    zero_pub=$(/usr/local/lib/pi-keyboard/pk-wg-zero add-peer "$pcid" "$peer_pub" "$peer_ip" | awk -F= '/^zero_public_key=/{print $2}')
+    zero_pub=$(/usr/local/lib/pi-keyboard/pk-wg-zero add-peer "$pcid" "$peer_pub" "$peer_ip" | sed -n 's/^zero_public_key=//p' | head -n1)
     zero_ip=$(/usr/local/lib/pi-keyboard/pk-wg-zero status | awk -F= '/^zero_address=/{print $2; exit}')
     # The endpoint is only the WireGuard outer UDP carrier. The protected
     # transports themselves use zero_ip and never the LAN address.
