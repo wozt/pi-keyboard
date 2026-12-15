@@ -6,7 +6,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=root
-ExecStart=/home/wozt/pi-keyboard/zero/daemon/pkdaemon --baud 2000000
+ExecStart=/usr/local/bin/pkdaemon --baud 2000000
 Restart=always
 RestartSec=1
 # the daemon restores the UART baud on clean exit; SIGKILL leaves the Pico
