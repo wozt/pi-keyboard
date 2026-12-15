@@ -334,8 +334,13 @@ static gboolean prop_bool(GVariant *props, const char *key) {
     gboolean b = FALSE;
     if (g_variant_is_of_type(v, G_VARIANT_TYPE_VARIANT)) {
         GVariant *u = g_variant_get_variant(v);
-        b = g_variant_get_boolean(u);
-        g_variant_unref(u);
+        if (u) b = g_variant_get_boolean(u);
+        if (u) g_variant_unref(u);
+    } else {
+        /* lookup_value already unwraps 'v' values on the dict — accept
+         * the bare value too (observed: a{sv} lookup returns 's'/'b') */
+        if (g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN))
+            b = g_variant_get_boolean(v);
     }
     g_variant_unref(v);
     return b;
@@ -347,8 +352,11 @@ static void prop_str(GVariant *props, const char *key, char *out, size_t cap) {
     if (!v) return;
     if (g_variant_is_of_type(v, G_VARIANT_TYPE_VARIANT)) {
         GVariant *u = g_variant_get_variant(v);
-        g_snprintf(out, cap, "%s", g_variant_get_string(u, NULL));
-        g_variant_unref(u);
+        if (u) g_snprintf(out, cap, "%s", g_variant_get_string(u, NULL));
+        if (u) g_variant_unref(u);
+    } else if (g_variant_is_of_type(v, G_VARIANT_TYPE_STRING) ||
+               g_variant_is_of_type(v, G_VARIANT_TYPE_OBJECT_PATH)) {
+        g_snprintf(out, cap, "%s", g_variant_get_string(v, NULL));
     }
     g_variant_unref(v);
 }
