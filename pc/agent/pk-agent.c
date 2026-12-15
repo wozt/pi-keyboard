@@ -468,14 +468,6 @@ static void call_noarg(const char *path, const char *method) {
     if (r) g_variant_unref(r);
 }
 
-static void remove_dev(const char *path) {
-    GVariant *r = g_dbus_connection_call_sync(
-        bus, "org.bluez", ADAPTER_PATH, "org.bluez.Adapter1",
-        "RemoveDevice", g_variant_new("(o)", path),
-        NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
-    if (r) g_variant_unref(r);
-}
-
 static gboolean discovering;
 static void discovery(gboolean on) {
     if (on == discovering) return;
@@ -746,11 +738,11 @@ static void bt_tick(const char *doc) {
                          !strcmp(l->transport, "bt-pico"), &d2) && d2.paired)
                 fprintf(stderr, "pk-agent: paired %s\n", d.path);
             else {
-                /* stale host key vs reborn device — forget, re-pair
-                 * next tick (the backend's pair window re-asserts
-                 * while the link stays solicited) */
-                fprintf(stderr, "pk-agent: pair failed — forgetting\n");
-                remove_dev(d.path);
+                /* transient pair failure (page timeout, auth timeout):
+                 * keep the device entry — removing it also drops the
+                 * cached services and starts a discovery+remove loop
+                 * that never converges. retry next tick. */
+                fprintf(stderr, "pk-agent: pair failed — retry next tick\n");
                 btl_set(l, BTL_ERROR);
             }
             continue;
@@ -764,17 +756,20 @@ static void bt_tick(const char *doc) {
             btl_set(l, BTL_CONNECTED);
             continue;
         }
-        /* solicited but never streaming: a reborn device (pico reboot
-         * drops its ram bonds) wedges as a connect/encrypt/disconnect
-         * flap the host bond alone cannot heal */
+        /* solicited but never streaming: NEVER remove the device —
+         * deleting our bond while the remote keeps its own produces a
+         * permanent key mismatch each side then heals by re-pairing
+         * destructively on the other side (bt-zero death spiral).
+         * the recovery is: drop the link, let the next tick reconnect
+         * fresh; a genuinely stale key is healed by a normal re-pair,
+         * which overwrites the bond in place on both sides. */
         int si = strike_get(d.path);
         if (si >= 0 && ++strike_v[si].n >= STALE_STRIKES) {
             fprintf(stderr, "pk-agent: %s paired but never resolves "
-                    "(%d ticks) — forgetting\n", l->transport, strike_v[si].n);
-            remove_dev(d.path);
+                    "(%d ticks) — reconnecting\n", l->transport, strike_v[si].n);
             strike_clear(d.path);
             btl_set(l, BTL_ERROR);
-            missing = 1;
+            if (d.connected) call_noarg(d.path, "Disconnect");
             continue;
         }
         if (!d.connected)

@@ -713,21 +713,17 @@ static void peer_gone(void) {
     fprintf(stderr, "pkbt: peer parti (%s)\n", cur_peer);
     peer_live = FALSE;
     /* a peer we think is bonded but which never resolves services on
-     * each connect means the host has dropped its side of the bond —
-     * our stale LTK then poisons every reconnect: forget it on ours */
-    if (peer_bonded_at_admit && !peer_svc_resolved)
+     * each connect is counted for diagnostics only — never removed:
+     * deleting our LTK while the host keeps its own produces the
+     * asymmetric-key death spiral seen in incident 0005. a genuinely
+     * stale key heals by re-pairing, which overwrites the bond in
+     * place on both sides. */
+    if (peer_bonded_at_admit && !peer_svc_resolved) {
         peer_strikes++;
-    else
-        peer_strikes = 0;
-    if (peer_strikes >= 3 && cur_peer_path[0]) {
-        GError *e = NULL;
-        g_dbus_connection_call_sync(bus, "org.bluez", ADAPTER,
-            "org.bluez.Adapter1", "RemoveDevice",
-            g_variant_new("(o)", cur_peer_path),
-            NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &e);
-        fprintf(stderr, "pkbt: bond stale oublie (%s)%s\n", cur_peer,
-                e ? " — echec remove" : "");
-        if (e) g_error_free(e);
+        if (peer_strikes >= 3)
+            fprintf(stderr, "pkbt: peer %s non resolu %d fois "
+                    "(bond conserve)\n", cur_peer, peer_strikes);
+    } else {
         peer_strikes = 0;
     }
     cur_peer[0] = 0;

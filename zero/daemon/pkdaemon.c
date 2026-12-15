@@ -433,8 +433,11 @@ static int pico_probe_baud(int fd, uint32_t baud, int wait_ms) {
     return probe_got_frame;
 }
 
-/* sweeps bauds, aligns to baud_cfg, verifies; returns the active baud
- * or 0 if nothing answers (link kept at baud_cfg, degraded). */
+/* sweeps bauds, aligns to baud_cfg, verifies; returns the active baud.
+ * if the pico answers at a baud but never reaches baud_cfg (SET_BAUD
+ * lost, baud switch raced), the link MUST stay at the answering baud —
+ * forcing baud_cfg there strands the link permanently (pico at
+ * 115200, daemon at 2M → resync loop that never recovers). */
 static uint32_t pico_baud_handshake(void) {
     static const uint32_t bauds[] = {115200, 460800, 921600, 1000000, 2000000};
     for (size_t i = 0; i < sizeof(bauds) / sizeof(bauds[0]); i++) {
@@ -448,6 +451,16 @@ static uint32_t pico_baud_handshake(void) {
         }
         for (int t = 0; t < 4; t++)
             if (pico_probe_baud(uart_fd, baud_cfg, 350)) return baud_cfg;
+        /* target baud unreachable — fall back to the answering baud so
+         * the link stays usable; a later resync retries baud_cfg */
+        if (pico_probe_baud(uart_fd, bauds[i], 350)) {
+            uart_set_baud(uart_fd, bauds[i]);
+            fprintf(stderr, "pkdaemon: pico link degraded at %u baud (target %u)\n",
+                    bauds[i], baud_cfg);
+            return bauds[i];
+        }
+        /* the pico moved on (SET_BAUD applied late): keep sweeping —
+         * it will be found again at a higher baud */
     }
     uart_set_baud(uart_fd, baud_cfg);
     return 0;
@@ -5384,13 +5397,32 @@ int main(int argc, char **argv) {
         txbuf_drain();
 
         /* incident-0001 cause 3: the pico reboots at 115200 without
-         * warning. no frame received for 10s → full baud renegotiation. */
+         * warning. no frame received for 10s → full baud renegotiation.
+         * after 4 failed handshakes the port itself may be wedged
+         * (termios/driver state): close+reopen gives a clean tty. */
         static uint64_t last_resync_ms;
+        static unsigned resync_failures;
         if (route_now_ms() - last_uart_rx_ms > 10000 &&
             route_now_ms() - last_resync_ms > 15000) {
             last_resync_ms = route_now_ms();
             fprintf(stderr, "uart silent for 10s, renegotiating baud\n");
-            pico_baud_handshake();
+            if (resync_failures >= 4 && uart_fd >= 0) {
+                fprintf(stderr, "pkdaemon: reopening uart after %u failed resyncs\n",
+                        resync_failures);
+                close(uart_fd);
+                uart_fd = uart_open(uart_path_cfg, 115200);
+                if (uart_fd < 0) {
+                    perror("pkdaemon: uart reopen failed");
+                } else {
+                    struct epoll_event uev = {.events = EPOLLIN, .data.u32 = 0x200};
+                    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, uart_fd, &uev);
+                }
+            }
+            if (uart_fd >= 0 && pico_baud_handshake()) {
+                resync_failures = 0;
+            } else {
+                resync_failures++;
+            }
             /* the pico may have rebooted or lost the hid state: push
              * the full state back (reports are idempotent) */
             engine_sync();
