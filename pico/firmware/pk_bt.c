@@ -63,6 +63,10 @@ static uint16_t con_handle = HCI_CON_HANDLE_INVALID;
 static volatile bool link_encrypted;
 static bd_addr_t peer_addr;
 static uint8_t peer_addr_type;
+/* connected via a resolvable private address that didn't match the
+ * gate synchronously — identity proven later by sm resolving or
+ * pairing; rejected then if it isn't the solicited host */
+static volatile bool peer_verify_pending;
 /* pairing window: PK_MSG_BT_PAIR accepts unbonded pairing for N s;
  * bonded peers always reconnect (selection stays daemon-driven) */
 static uint32_t pair_until_ms;
@@ -155,7 +159,8 @@ static bool is_want_peer(void) {
 }
 
 static bool pair_accept(void) {
-    return pair_window_open() || peer_bonded() || is_want_peer();
+    return pair_window_open() || peer_bonded() || is_want_peer() ||
+           peer_verify_pending;
 }
 
 /* ---------- gatt ---------- */
@@ -313,12 +318,16 @@ static void build_adv(void) {
     adv_data_len = (uint8_t)(p - adv_data);
 }
 
+static volatile uint8_t diag_adv_rc;     /* [opcode<<4 | status] of last adv hci cmd */
+static volatile uint8_t diag_adv_calls;  /* advertisements_on invocations */
+
 static void advertisements_on(void) {
     uint16_t iv = 0x0030;                    /* 30 ms */
     bd_addr_t null_addr = {0};
     gap_advertisements_set_params(iv, iv, 0, 0, null_addr, 0x07, 0x00);
     gap_advertisements_set_data(adv_data_len, adv_data);
     gap_advertisements_enable(1);
+    diag_adv_calls++;
 }
 
 /* ---------- report pump ---------- */
@@ -400,6 +409,19 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
     if (diag_hci_event == HCI_EVENT_COMMAND_COMPLETE &&
         packet_size >= 6 && little_endian_read_16(packet, 3) == 0x0c03)
         diag_reset = (uint8_t)(2u + packet[5]);
+    /* capture status of advert-related hci commands (LE set adv
+     * params/data/enable = 0x2006/0x2008/0x200a) — silent failures
+     * leave the radio armed but invisible */
+    if (diag_hci_event == HCI_EVENT_COMMAND_COMPLETE && packet_size >= 6) {
+        uint16_t op = little_endian_read_16(packet, 3);
+        if (op == 0x2006 || op == 0x2008 || op == 0x200a)
+            diag_adv_rc = (uint8_t)((op & 0x0f) << 4) | (packet[5] & 0x0f);
+    }
+    if (diag_hci_event == HCI_EVENT_COMMAND_STATUS && packet_size >= 6) {
+        uint16_t op = little_endian_read_16(packet, 4);
+        if (op == 0x2006 || op == 0x2008 || op == 0x200a)
+            diag_adv_rc = (uint8_t)((op & 0x0f) << 4) | (packet[2] & 0x0f);
+    }
     switch (diag_hci_event) {
         case BTSTACK_EVENT_STATE:
             hci_working = btstack_event_state_get_state(packet) == HCI_STATE_WORKING;
@@ -410,6 +432,7 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
             con_handle = HCI_CON_HANDLE_INVALID;
             host_connected = false;
             link_encrypted = false;
+            peer_verify_pending = false;
             /* drop queued reports — never send stale input after a
              * reconnection */
             q_head = q_tail = 0;
@@ -439,7 +462,13 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
                 peer_addr_type = packet[7];
                 reverse_bd_addr(&packet[8], peer_addr);
                 link_encrypted = false;
+                peer_verify_pending = false;
                 q_head = q_tail = 0;
+                /* a resolvable private address cannot be compared to
+                 * the wanted host yet — sm resolves it asynchronously;
+                 * verified in IDENTITY_RESOLVING_* / IDENTITY_CREATED */
+                bool rpa = peer_addr_type == 1 &&
+                           (peer_addr[0] & 0xC0) == 0x40;
                 /* host selection — the patchbay is the only truth:
                  * with a target mac set, ONLY it may proceed (a bonded
                  * peer that lost its solicitation is dropped like any
@@ -448,15 +477,19 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
                 if (have_want_host
                         ? memcmp(peer_addr, want_host, 6) != 0
                         : !peer_bonded() && !pair_window_open()) {
-                    gap_disconnect(con_handle);
-                    con_handle = HCI_CON_HANDLE_INVALID;
-                    break;
+                    if (!rpa) {
+                        gap_disconnect(con_handle);
+                        con_handle = HCI_CON_HANDLE_INVALID;
+                        break;
+                    }
+                    peer_verify_pending = true;
                 }
                 /* bonded hosts restore encryption with their stored
                  * ltk themselves — a security request would just spam
                  * "unexpected SMP command 0x0b" on the kernel side.
-                 * for a fresh peer it is the nudge that starts pairing */
-                if (!peer_bonded())
+                 * for a fresh peer it is the nudge that starts pairing.
+                 * rpa peers: the resolving events drive the next step */
+                if (!rpa && !peer_bonded())
                     sm_request_pairing(con_handle);
             }
             break;
@@ -494,6 +527,48 @@ static void sm_packet_handler(uint8_t packet_type, uint16_t channel,
                 sm_authorization_decline(
                     sm_event_authorization_request_get_handle(packet));
             break;
+        case SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED: {
+            /* rpa peer proved to be a stored bond — the resolved
+             * identity must still be the solicited host */
+            bd_addr_t id;
+            sm_event_identity_resolving_succeeded_get_identity_address(
+                packet, id);
+            peer_verify_pending = false;
+            if (have_want_host && memcmp(id, want_host, 6) != 0) {
+                gap_delete_bonding(
+                    sm_event_identity_resolving_succeeded_get_identity_addr_type(
+                        packet), id);
+                gap_disconnect(con_handle);
+                con_handle = HCI_CON_HANDLE_INVALID;
+            }
+            break;
+        }
+        case SM_EVENT_IDENTITY_RESOLVING_FAILED:
+            /* unresolvable rpa while solicited: pairing reveals the
+             * identity — checked in IDENTITY_CREATED */
+            if (peer_verify_pending &&
+                (have_want_host || pair_window_open())) {
+                sm_request_pairing(con_handle);
+            } else {
+                gap_disconnect(con_handle);
+                con_handle = HCI_CON_HANDLE_INVALID;
+            }
+            break;
+        case SM_EVENT_IDENTITY_CREATED: {
+            /* fresh bond recorded — the revealed identity must be the
+             * solicited host, else drop it and erase the bond */
+            bd_addr_t id;
+            sm_event_identity_created_get_identity_address(packet, id);
+            peer_verify_pending = false;
+            if (have_want_host && memcmp(id, want_host, 6) != 0) {
+                gap_delete_bonding(
+                    sm_event_identity_created_get_identity_addr_type(
+                        packet), id);
+                gap_disconnect(con_handle);
+                con_handle = HCI_CON_HANDLE_INVALID;
+            }
+            break;
+        }
         case SM_EVENT_PAIRING_COMPLETE:
             diag_att_status = sm_event_pairing_complete_get_status(packet);
             break;
@@ -526,6 +601,13 @@ typedef struct {
 } ram_tlv_entry_t;
 static ram_tlv_entry_t ram_tlv[RAM_TLV_MAX_ENTRIES];
 
+static ram_tlv_entry_t *ram_tlv_find(uint32_t tag) {
+    for (int i = 0; i < RAM_TLV_MAX_ENTRIES; i++) {
+        if (ram_tlv[i].used && ram_tlv[i].tag == tag) return &ram_tlv[i];
+    }
+    return NULL;
+}
+
 static ram_tlv_entry_t *ram_tlv_slot(uint32_t tag) {
     ram_tlv_entry_t *free_slot = NULL;
     for (int i = 0; i < RAM_TLV_MAX_ENTRIES; i++) {
@@ -548,6 +630,34 @@ static int ram_tlv_get(void *ctx, uint32_t tag, uint8_t *buffer, uint32_t buffer
     return 0;
 }
 
+/* tlv mutations reported back to the zero for persistence:
+ * core1 (btstack context) enqueues, core0 drains onto the uart in
+ * pk_bt_poll — PK_MSG_BT_TLV_RPT frames, tag-only = deleted */
+struct tlv_rpt {
+    uint32_t tag;
+    uint16_t len;
+    uint8_t data[RAM_TLV_VALUE_SIZE];
+};
+#define TLV_RPT_RING 8
+static volatile struct tlv_rpt tlv_rpt[TLV_RPT_RING];
+static volatile uint32_t tlv_rpt_head, tlv_rpt_tail;
+static volatile uint8_t diag_tlv_queued, diag_tlv_sent, diag_tlv_dropped;
+/* set while injecting daemon-pushed records — don't echo restores
+ * back as newly learned bonds */
+static volatile bool tlv_restore_active;
+
+static void tlv_rpt_push(uint32_t tag, const uint8_t *data, uint32_t size) {
+    if (tlv_restore_active) return;
+    uint32_t next = (tlv_rpt_head + 1) % TLV_RPT_RING;
+    if (next == tlv_rpt_tail) { diag_tlv_dropped++; return; }
+    tlv_rpt[tlv_rpt_head].tag = tag;
+    tlv_rpt[tlv_rpt_head].len = (uint16_t)size;
+    if (size) memcpy((void *)tlv_rpt[tlv_rpt_head].data, data, size);
+    __dmb();
+    tlv_rpt_head = next;
+    diag_tlv_queued++;
+}
+
 static int ram_tlv_store(void *ctx, uint32_t tag, const uint8_t *data, uint32_t size) {
     (void)ctx;
     ram_tlv_entry_t *e = ram_tlv_slot(tag);
@@ -556,6 +666,7 @@ static int ram_tlv_store(void *ctx, uint32_t tag, const uint8_t *data, uint32_t 
     e->tag = tag;
     e->len = (uint16_t)size;
     memcpy(e->data, data, size);
+    tlv_rpt_push(tag, data, size);
     return 0;
 }
 
@@ -564,6 +675,7 @@ static void ram_tlv_delete(void *ctx, uint32_t tag) {
     for (int i = 0; i < RAM_TLV_MAX_ENTRIES; i++) {
         if (ram_tlv[i].used && ram_tlv[i].tag == tag) ram_tlv[i].used = 0;
     }
+    tlv_rpt_push(tag, NULL, 0);
 }
 
 static const btstack_tlv_t ram_tlv_impl = {
@@ -708,6 +820,29 @@ void pk_bt_core1_step(void) {
                 /* classic link keys don't map onto ble bonds — the
                  * daemon may still push them; consume + ignore */
                 break;
+            case PK_MSG_BT_TLV: {
+                /* restore one persisted le_device_db tlv record. never
+                 * overwrite a present tag: a fresh bond landed on the
+                 * same index this boot must not regress to the
+                 * daemon's stale snapshot */
+                if (c.len < 4) break;
+                uint32_t tag = little_endian_read_32(
+                    (const uint8_t *)c.data, 0);
+                tlv_restore_active = true;
+                if (c.len == 4) {
+                    ram_tlv_delete(NULL, tag);
+                    le_device_db_tlv_configure(&ram_tlv_impl, NULL);
+                } else if (!ram_tlv_find(tag)) {
+                    ram_tlv_store(NULL, tag,
+                                  (const uint8_t *)c.data + 4,
+                                  c.len - 4);
+                    /* entry_map is a configure-time cache — rescan
+                     * so the restored record exists to the db */
+                    le_device_db_tlv_configure(&ram_tlv_impl, NULL);
+                }
+                tlv_restore_active = false;
+                break;
+            }
             case PK_MSG_BT_RECOVER:
                 if (c.len && c.data[0] == 1) {
                     recover_requested = true;
@@ -783,6 +918,10 @@ void pk_bt_lkey(const uint8_t *addr_key_type, size_t len) {
         pk_bt_post(PK_MSG_BT_LKEY, addr_key_type, 23);
 }
 
+void pk_bt_tlv(const uint8_t *record, size_t len) {
+    if (record && len >= 4) pk_bt_post(PK_MSG_BT_TLV, record, len);
+}
+
 void pk_bt_recover(uint8_t mode) {
     pk_bt_post(PK_MSG_BT_RECOVER, &mode, 1);
 }
@@ -812,6 +951,20 @@ void pk_bt_poll(void) {
         state_sent = true;
         memcpy(prev, st, sizeof(st));
         pk_uart_send(PK_MSG_BT_STATE, 0, st, sizeof(st));
+    }
+    /* bond db mutations → the zero persists them and pushes the
+     * snapshot back on the next arm (PK_MSG_BT_TLV) */
+    while (tlv_rpt_tail != tlv_rpt_head) {
+        uint8_t buf[4 + RAM_TLV_VALUE_SIZE];
+        uint32_t t = tlv_rpt_tail;
+        uint16_t l = tlv_rpt[t].len;
+        if (l > RAM_TLV_VALUE_SIZE) l = 0;
+        little_endian_store_32(buf, 0, tlv_rpt[t].tag);
+        if (l) memcpy(buf + 4, (const void *)tlv_rpt[t].data, l);
+        __dmb();
+        tlv_rpt_tail = (t + 1) % TLV_RPT_RING;
+        if (pk_uart_send(PK_MSG_BT_TLV_RPT, 0, buf, 4u + l))
+            diag_tlv_sent++;
     }
     if (led_pending) {
         uint8_t b = led_state_rpt;
@@ -852,4 +1005,20 @@ void pk_bt_conn_diag(uint8_t out[10]) {
     out[7] = diag_vendor_event;
     out[8] = diag_reset;
     out[9] = diag_recover;
+}
+
+/* packed adv diag for GET_STATUS[45]: full rc byte + call counter */
+uint8_t pk_bt_adv_diag(void) {
+    return diag_adv_rc;
+}
+
+uint8_t pk_bt_adv_calls_diag(void) {
+    return diag_adv_calls;
+}
+
+void pk_bt_tlv_diag(uint8_t out[4]) {
+    out[0] = (uint8_t)le_device_db_count();
+    out[1] = diag_tlv_queued;
+    out[2] = diag_tlv_sent;
+    out[3] = diag_tlv_dropped;
 }

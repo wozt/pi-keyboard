@@ -60,6 +60,8 @@ extern "C" {
 #define PK_MSG_UPDATE_CHUNK 0x21u
 #define PK_MSG_UPDATE_END 0x22u
 #define PK_MSG_UPDATE_STATUS 0x23u
+#define PK_MSG_BT_TLV 0x24u        /* zero -> pico: [tag u32][data] — restore one le bond tlv record */
+#define PK_MSG_BT_TLV_RPT 0x25u    /* pico -> zero: same layout; tag-only = record deleted */
 #define PK_MSG_ACK 0x7eu
 #define PK_MSG_NACK 0x7fu
 

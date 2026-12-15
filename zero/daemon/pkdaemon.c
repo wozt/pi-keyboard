@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/input.h>
 #include <linux/usbdevice_fs.h>
 #include <netdb.h>
@@ -963,6 +964,92 @@ static void btp_lkey_store(const uint8_t *addr, const uint8_t *key,
     fprintf(stderr, "pkdaemon: bt-pico link key stored for %s\n", mac);
 }
 
+/* ---------- bt-pico LE bond persistence ----------
+ * the pico's le_device_db lives in ram — it reports every tlv record
+ * mutation (PK_MSG_BT_TLV_RPT, [tag u32][data], tag-only = deleted)
+ * and we push the snapshot back after BT_UP (PK_MSG_BT_TLV). records
+ * are opaque index-tagged blobs; a pico reboot no longer costs a
+ * re-pair on the host. */
+#define BTP_TLV_PATH "/var/lib/pi-keyboard/btle"
+#define BTP_TLV_MAX 32
+#define BTP_TLV_DMAX 200
+static struct {
+    uint32_t tag;
+    uint16_t len;
+    uint8_t data[BTP_TLV_DMAX];
+} btp_tlv[BTP_TLV_MAX];
+static int btp_tlv_count;
+static bool btp_tlv_pushed = true;    /* snapshot pushed since last
+                                       * change / pico reboot */
+
+static int btp_tlv_find(uint32_t tag) {
+    for (int i = 0; i < btp_tlv_count; i++)
+        if (btp_tlv[i].tag == tag) return i;
+    return -1;
+}
+
+static void btp_tlv_save(void) {
+    mkdir("/var/lib/pi-keyboard", 0755);
+    FILE *f = fopen(BTP_TLV_PATH ".tmp", "w");
+    if (!f) return;
+    for (int i = 0; i < btp_tlv_count; i++) {
+        fprintf(f, "%08x\t", btp_tlv[i].tag);
+        for (int b = 0; b < btp_tlv[i].len; b++)
+            fprintf(f, "%02x", btp_tlv[i].data[b]);
+        fprintf(f, "\n");
+    }
+    fclose(f);
+    rename(BTP_TLV_PATH ".tmp", BTP_TLV_PATH);
+}
+
+static void btp_tlv_load(void) {
+    FILE *f = fopen(BTP_TLV_PATH, "r");
+    if (!f) return;
+    unsigned tag;
+    char hex[2 * BTP_TLV_DMAX + 1];
+    while (btp_tlv_count < BTP_TLV_MAX &&
+           fscanf(f, "%8x\t%2000s", &tag, hex) == 2) {
+        size_t n = strlen(hex);
+        if (n % 2 || n / 2 > BTP_TLV_DMAX) continue;
+        int i = btp_tlv_count++;
+        btp_tlv[i].tag = tag;
+        btp_tlv[i].len = (uint16_t)(n / 2);
+        for (size_t b = 0; b < n; b += 2)
+            sscanf(hex + b, "%2hhx", &btp_tlv[i].data[b / 2]);
+    }
+    fclose(f);
+}
+
+static void btp_tlv_report(const uint8_t *payload, int len) {
+    if (len < 4) return;
+    uint32_t tag = pk_get_u32le(payload);
+    if (len == 4) {                     /* tombstone */
+        int i = btp_tlv_find(tag);
+        if (i >= 0) {
+            memmove(&btp_tlv[i], &btp_tlv[i + 1],
+                    (btp_tlv_count - i - 1) * sizeof(*btp_tlv));
+            btp_tlv_count--;
+            btp_tlv_save();
+        }
+        return;
+    }
+    int dlen = len - 4;
+    if (dlen > BTP_TLV_DMAX) return;
+    int i = btp_tlv_find(tag);
+    if (i < 0) {
+        if (btp_tlv_count >= BTP_TLV_MAX) return;
+        i = btp_tlv_count++;
+        btp_tlv[i].tag = tag;
+        btp_tlv[i].len = 0;
+    }
+    if (btp_tlv[i].len == dlen &&
+        !memcmp(btp_tlv[i].data, payload + 4, dlen)) return;  /* echo */
+    memcpy(btp_tlv[i].data, payload + 4, dlen);
+    btp_tlv[i].len = (uint16_t)dlen;
+    btp_tlv_pushed = false;
+    btp_tlv_save();
+}
+
 static void btp_push_up(void);
 static void btp_solicit_sync(void) {
     int pi = -1;
@@ -1020,6 +1107,20 @@ static void btp_push_up(void) {
     fprintf(stderr, "pkdaemon: bt-pico push_up (%s)\n", btp_solicit_payload);
     send_frame(PK_MSG_BT_UP, (const uint8_t *)btp_solicit_payload,
                (uint16_t)strlen(btp_solicit_payload));
+    /* push the persisted LE bond snapshot when it changed or the pico
+     * rebooted — the pico applies records only for absent tags */
+    if (!btp_tlv_pushed) {
+        for (int i = 0; i < btp_tlv_count; i++) {
+            uint8_t pl[4 + BTP_TLV_DMAX];
+            pk_put_u32le(pl, btp_tlv[i].tag);
+            memcpy(pl + 4, btp_tlv[i].data, btp_tlv[i].len);
+            send_frame(PK_MSG_BT_TLV, pl, 4 + btp_tlv[i].len);
+        }
+        if (btp_tlv_count)
+            fprintf(stderr, "pkdaemon: bt-pico pushed %d LE bond records\n",
+                    btp_tlv_count);
+        btp_tlv_pushed = true;
+    }
     int li = btp_solicit_target[0] && strcmp(btp_solicit_target, "any")
                  ? btp_lkey_find(btp_solicit_target) : -1;
     if (li >= 0) {
@@ -2336,9 +2437,10 @@ static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
 static uint8_t pico_bt_ring;
-static uint8_t pico_bt_conn[13];
+static uint8_t pico_bt_conn[19];
 static int16_t pico_cyw_rc = -1;
 static uint8_t pico_boot_validated;
+static uint32_t pico_prev_boot_stage, pico_prev_panic_stage;
 static uint64_t pico_status_ms;   /* last GET_STATUS received */
 
 static void on_frame(void *context, const pk_frame_t *frame) {
@@ -2361,7 +2463,16 @@ static void on_frame(void *context, const pk_frame_t *frame) {
     } else if (frame->type == PK_MSG_GET_STATUS && frame->payload_len >= 12) {
         pico_usb_mounted = frame->payload[0];
         pico_hid_ready = frame->payload[1];
-        pico_uptime_ms = pk_get_u32le(frame->payload + 4);
+        uint32_t up = pk_get_u32le(frame->payload + 4);
+        if (up < pico_uptime_ms) {
+            /* pico rebooted: bt state and its le bond db are gone —
+             * force a fresh BT_UP before re-pushing the tlv snapshot */
+            btp_host_connected = false;
+            btp_tlv_pushed = false;
+            btp_solicit_key[0] = 0;
+            btp_solicit_sync();
+        }
+        pico_uptime_ms = up;
         pico_baud_seen = pk_get_u32le(frame->payload + 8);
         if (frame->payload_len >= 25) pico_boot_validated = frame->payload[24];
         if (frame->payload_len >= 30) {
@@ -2374,10 +2485,20 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         if (frame->payload_len >= 42) memcpy(pico_bt_conn + 6, frame->payload + 38, 4);
         if (frame->payload_len >= 44) memcpy(pico_bt_conn + 10, frame->payload + 42, 2);
         if (frame->payload_len >= 45) pico_bt_conn[12] = frame->payload[44];
+        if (frame->payload_len >= 47) {
+            pico_bt_conn[13] = frame->payload[45];
+            pico_bt_conn[14] = frame->payload[46];
+        }
+        if (frame->payload_len >= 51)
+            memcpy(pico_bt_conn + 15, frame->payload + 47, 4);
         pico_status_ms = route_now_ms();
     } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
         fw_hid_latency_max_us = pk_get_u32le(frame->payload + 28);
+        if (frame->payload_len >= 48) {
+            pico_prev_boot_stage = pk_get_u32le(frame->payload + 40);
+            pico_prev_panic_stage = pk_get_u32le(frame->payload + 44);
+        }
         fw_stats_fresh = true;
     } else if (frame->type == PK_MSG_HID_COMPLETE) {
         stat_completions++;
@@ -2407,6 +2528,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         }
     } else if (frame->type == PK_MSG_BT_LKEY_RPT && frame->payload_len >= 23) {
         btp_lkey_store(frame->payload, frame->payload + 6, frame->payload[22]);
+    } else if (frame->type == PK_MSG_BT_TLV_RPT && frame->payload_len >= 4) {
+        btp_tlv_report(frame->payload, frame->payload_len);
     } else if (frame->type == PK_MSG_HID_SYNC_REQUEST) {
         /* the pico requests the full state (boot, uart link
          * recovery, usb remount): re-emit all current reports */
@@ -3040,15 +3163,19 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "pico_hid_ready=%d\n", pico_hid_ready);
     n += snprintf(out + n, cap - n, "pico_led=%d\n", pico_led_ok);
     n += snprintf(out + n, cap - n, "pico_boot_validated=%d\n", pico_boot_validated);
+    n += snprintf(out + n, cap - n, "pico_prev=0x%08x/0x%08x\n",
+                  pico_prev_boot_stage, pico_prev_panic_stage);
     n += snprintf(out + n, cap - n, "pico_status_age_ms=%llu\n",
                   (unsigned long long)(pico_status_ms ? route_now_ms() - pico_status_ms : 999999));
     n += snprintf(out + n, cap - n,
-                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u hwerr=0x%02x vendor=0x%02x reset=0x%02x recover=0x%02x aclrx=0x%02x acltx=0x%02x aclq=0x%02x btp_host=%d btp_solicit=%d\n",
+                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u hwerr=0x%02x vendor=0x%02x reset=0x%02x recover=0x%02x smst=0x%02x irk=0x%02x smctx=0x%02x adv=0x%02x/%u tlv=%u/%u/%u/%u btp_host=%d btp_solicit=%d\n",
                   pico_bt_diag, pico_bt_ring, pico_bt_conn[0], pico_bt_conn[1],
                   pico_bt_conn[2], pico_bt_conn[3], pico_bt_conn[4],
                   pico_bt_conn[5], pico_bt_conn[6], pico_bt_conn[7],
                   pico_bt_conn[8], pico_bt_conn[9], pico_bt_conn[10],
-                  pico_bt_conn[11], pico_bt_conn[12],
+                  pico_bt_conn[11], pico_bt_conn[12], pico_bt_conn[13],
+                  pico_bt_conn[14], pico_bt_conn[15], pico_bt_conn[16],
+                  pico_bt_conn[17], pico_bt_conn[18],
                   btp_host_connected ? 1 : 0, btp_solicited ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);
@@ -4976,6 +5103,8 @@ int main(int argc, char **argv) {
     config_load(PKD_CONFIG_PATH);
     config_load(PKD_CONFIG_FALLBACK);
     btp_lkey_load();
+    btp_tlv_load();
+    btp_tlv_pushed = btp_tlv_count == 0;
     /* legacy migration: with no PC definition at all, everything relies on
      * the default usb pc — behavior strictly identical to pre-0004 */
     if (!router.pc_count) {
@@ -5045,6 +5174,7 @@ int main(int argc, char **argv) {
     send_frame(PK_MSG_HID_LED_QUERY, NULL, 0);
     send_frame(PK_MSG_GET_VERSION, NULL, 0);
     send_frame(PK_MSG_GET_STATUS, NULL, 0);
+    send_frame(PK_MSG_GET_STATS, NULL, 0);
     txbuf_drain();
 
     epoll_fd = epoll_create1(0);
@@ -5199,6 +5329,7 @@ int main(int argc, char **argv) {
             if (now_ms_q - last_pico_status_ms > 5000) {
                 last_pico_status_ms = now_ms_q;
                 send_frame(PK_MSG_GET_STATUS, NULL, 0);
+                send_frame(PK_MSG_GET_STATS, NULL, 0);
             }
             /* the pico answers GET_STATUS — a silent uart means it
              * rebooted or wedged: drop the flag so the first frame
@@ -5207,6 +5338,7 @@ int main(int argc, char **argv) {
                 now_ms_q - last_uart_rx_ms > 15000) {
                 fprintf(stderr, "pkdaemon: pico uart silent — marked dead\n");
                 wired_healthy = false;
+                btp_host_connected = false;
             }
             /* a solicited-but-unconnected bt-pico link re-asserts
              * BT_UP + bond/pairing every 15 s — covers frames lost

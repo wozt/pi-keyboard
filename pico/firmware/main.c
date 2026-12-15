@@ -285,7 +285,7 @@ static void send_capabilities(uint16_t sequence) {
 }
 
 static void send_status(uint16_t sequence) {
-    uint8_t payload[45];
+    uint8_t payload[51];
     memset(payload, 0, sizeof(payload));
     payload[0] = tud_mounted() ? 1u : 0u;
     payload[1] = tud_hid_n_ready(HID_INSTANCE_KEYBOARD) ? 1u : 0u;
@@ -307,6 +307,9 @@ static void send_status(uint16_t sequence) {
     payload[42] = (uint8_t)watchdog_hw->scratch[4];
     payload[43] = (uint8_t)watchdog_hw->scratch[5];
     payload[44] = (uint8_t)watchdog_hw->scratch[6];
+    payload[45] = pk_bt_adv_diag();
+    payload[46] = pk_bt_adv_calls_diag();
+    pk_bt_tlv_diag(payload + 47);
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
@@ -541,6 +544,9 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             break;
         case PK_MSG_BT_LKEY:
             pk_bt_lkey(frame->payload, frame->payload_len);
+            break;
+        case PK_MSG_BT_TLV:
+            pk_bt_tlv(frame->payload, frame->payload_len);
             break;
         case PK_MSG_BT_RECOVER:
             pk_bt_recover(frame->payload_len >= 1 ? frame->payload[0] : 0);
