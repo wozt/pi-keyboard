@@ -94,3 +94,32 @@ slicing), per-id Report characteristics with CCCDs handled by BlueZ.
   Zero reflash loses them, but both sides now self-heal stale bonds.
 - Same HOGP caveat as the Pico: only keyboard path exercised
   end-to-end so far.
+
+## Connection lifecycle (refonte — patchbay is the only truth)
+
+The daemon is the single source of truth for which pc may hold a bt
+link; nothing may connect or stay connected without solicitation.
+
+- **Strict peer gate** (`pkbt.c`, `pk_bt.c`): with a target mac set,
+  ONLY it may hold a connection — a bonded peer that lost its
+  solicitation is dropped like a stranger. On UP with a changed target
+  the current peer is dropped first, then the new one is admitted.
+  `scan_devices()` admits/rejects peers already Connected through the
+  same gate (restart window). `bt-pico`/`bt-zero` links must pin a
+  host mac — `pkm_agg_link_validate` rejects `any`/empty targets.
+- **Archive = BlueZ `Blocked`** (`pk-agent.c`): a de-solicited device
+  is disconnected and Blocked — the bond files stay put, reconnection
+  is refused in both directions, and restoring is a property write
+  (no file surgery racing bluetoothd). Re-soliciting the same pc
+  unblocks and reuses the existing bond — no new pairing. Per-device
+  remote addresses are remembered in `/var/lib/pi-keyboard/pk-agent.state`
+  (0600) so the right entry is managed even when the link is not
+  wanted; unsolicited fallbacks identify our peripherals by name
+  suffix `-pico`/`W66`/pico OUI resp. RPI-OUI+paired for the Zero.
+- **`solicit` in the graph**: agents act on the per-link `solicit`
+  field — not on the display `status`, which folds back to the route
+  projection once the peer is up (that was the restore/block flap).
+  `bstate`/`bpeer`/`benc`/`bbond`/`blast` report the real radio facts:
+  padlock = confirmed encryption, `blast` = last associated pc
+  (persisted daemon-side). The daemon never solicits a bt link whose
+  target is unpinned, so `any` can no longer open the gate.

@@ -69,8 +69,11 @@ and initiates connections — the Pico never dials.
 
 - `sm_set_authentication_requirements(SC | BONDING)`, IO: no-in/no-out
   (Just Works).
-- `want_host` from the BT_UP target MAC: connections from any other
-  non-bonded peer are dropped immediately.
+- `want_host` from the BT_UP target MAC: with a target set, ONLY that
+  peer may hold the link — a bonded peer that lost its solicitation is
+  dropped on retarget like any stranger; a solicited peer may always
+  (re)pair, which heals stale host bonds after a pico reboot wiped the
+  RAM bond store.
 - Just Works / numeric compare / authorization requests are only
   granted while the PAIR window is open or the peer is already bonded.
 
