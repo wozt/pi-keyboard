@@ -809,6 +809,7 @@ static void bt_solicit_sync(void) {
                 }
             if (!target[0] && strcmp(l->target, "any"))
                 snprintf(target, sizeof(target), "%s", l->target);
+            if (!target[0]) continue;    /* no pinned mac, no solicit */
             if (l->agg >= 0) {
                 snprintf(seed, sizeof(seed), "%s", m->agg[l->agg].id);
                 snprintf(name, sizeof(name), "%s", m->agg[l->agg].name);
@@ -964,6 +965,7 @@ static void btp_solicit_sync(void) {
                 }
             if (!target[0] && strcmp(l->target, "any"))
                 snprintf(target, sizeof(target), "%s", l->target);
+            if (!target[0]) continue;    /* no pinned mac, no solicit */
             if (l->agg >= 0) {
                 snprintf(seed, sizeof(seed), "%s", m->agg[l->agg].id);
                 snprintf(name, sizeof(name), "%s", m->agg[l->agg].name);

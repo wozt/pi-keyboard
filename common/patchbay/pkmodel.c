@@ -428,6 +428,15 @@ int pkm_agg_link_validate(const struct pkmodel *m, int agg_idx, int transport,
                    pkt_name(transport), 0);
         return PKL_ERR_UNSUPPORTED;
     }
+    /* a bt link without a pinned host adapter would let ANY bonded pc
+     * hold the radio — the rogue-reconnect hole the patchbay gate
+     * exists to close */
+    if ((transport == PKT_BT_ZERO || transport == PKT_BT_PICO) &&
+        (!target || !target[0] || !strcmp(target, "any"))) {
+        set_reason(reason, reason_len,
+                   "a bluetooth link must pin the host adapter mac", 0, 0, 0);
+        return PKL_ERR_BADARG;
+    }
     for (int i = 0; i < m->link_count; i++) {
         const struct pklink *l = &m->link[i];
         if (!l->active || l->agg != agg_idx) continue;
