@@ -20,7 +20,7 @@ if ((${#missing[@]})); then
   sudo apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build git curl ca-certificates python3 python3-serial \
     gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib \
-    libusb-1.0-0 pkg-config
+    libusb-1.0-0 pkg-config libcurl4-openssl-dev libglib2.0-dev
 else
   echo "Base Debian packages/tools already present"
 fi

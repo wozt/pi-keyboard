@@ -6,12 +6,13 @@ cd "$root"
 
 sh -n zero/security/pk-wg-zero zero/security/pk-tls-local \
   zero/security/enable-https.sh pc/security/pk-wg-peer tools/pk-remote.sh
-python3 -m py_compile pc/agent/pk-agent.py
+cc -fsyntax-only -Wall -Wextra pc/agent/pk-agent.c \
+  $(pkg-config --cflags gio-2.0 gio-unix-2.0 libcurl 2>/dev/null)
 
 # Sensitive clients must neither use the old HTTP endpoint nor turn off TLS
 # verification. SVG XML namespaces are intentionally outside this check.
 ! rg -q 'http://.*:8080|verify=False|CERT_NONE|curl -k' \
-  pc/agent/pk-agent.py pc/companion/pi-keyboard-companion.c tools/pk-remote.sh
+  pc/agent/pk-agent.c pc/companion/pi-keyboard-companion.c tools/pk-remote.sh
 rg -q -- '--bind 127\.0\.0\.1' zero/web/pkweb.service
 rg -Fq '{{PK_TLS_SITES}}' zero/security/Caddyfile
 rg -q 'https://\$PK_TLS_NAME:8443' zero/security/enable-https.sh

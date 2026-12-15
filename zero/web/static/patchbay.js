@@ -17,6 +17,18 @@ const PB = {
 const PB_COLORS = {'usb-pico':'#4ecb8d','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c','bt-pico':'#8fd4e0'};
 const PKFN_LABEL = {keyboard:'keyboard',mouse:'mouse',consumer:'multimedia',gamepad:'gamepad',joystick:'joystick',wheel:'wheel',tablet:'tablet'};
 const TR_LABEL = {'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtual','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP real','bt-pico':'Bluetooth — Pico'};
+
+/* padlock on transports whose traffic is provably protected:
+ * usb-pico = physical cable; bt-* = bonded LE-encrypted while the link
+ * is live; udp/usbip = pinned to the wireguard overlay (daemon only
+ * accepts reports from the peer's overlay address). */
+const PB_LOCK='<svg class="pb-lock" viewBox="0 0 16 16" width="11" height="11" aria-label="secured"><path fill="currentColor" d="M8 1a3 3 0 0 0-3 3v2H4a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-1V4a3 3 0 0 0-3-3Zm-1.5 5V4a1.5 1.5 0 1 1 3 0v2h-3Z"/></svg>';
+let PB_WG={};
+const trSecure=(tr,pc,live)=>{
+  if(tr==='usb-pico')return true;
+  if(tr==='bt-zero'||tr==='bt-pico')return live;
+  return PB_WG[pc]===1;
+};
 const DEV_ICON = {hid:'⌨',composite:'⌨',hub:'⎇',storage:'▣',video:'◉',audio:'♪',printer:'⎙',serial:'⇋',net:'⇄',proprietary:'⚙',other:'?'};
 const LSTATUS = {active:['active','active'],fallback:['active','fallback'],standby:['idle','standby'],unavailable:['down','unavailable'],connecting:['pend','connecting…']};
 
@@ -105,6 +117,8 @@ function pbRender(){
    *         active/fallback on the selected path) — wins over green
    * grey  : configured but unusable (link unavailable) */
   const selPc=(d.router&&d.router.active_pc)||'';
+  PB_WG={};
+  (d.pcs||[]).forEach(p=>{PB_WG[p.id]=p.wg_active===1?1:0});
   const selSwitching=!!(d.router&&d.router.pc_switching);
   /* orange while the daemon is mid-swap; green once it settles */
   const selCls=selSwitching?' hl-pending':' hl-sel';
@@ -251,8 +265,10 @@ function pbRender(){
         :realInstSel.has(k)?' hl-real'
         :(liveInst.has(k)||realInstFar.has(k))?' hl-live':selInst.has(k)?' hl-sel':(t.ep&&!t.epOk?' hl-off':'');
       const pcName=((d.pcs||[]).find(p=>p.id===t.pc)||{}).name||t.pc;
+      const lnk=(d.links||[]).find(l=>l.pc===t.pc&&l.transport===t.tr);
+      const lk=trSecure(t.tr,t.pc,lnk&&(lnk.status==='active'||lnk.status==='connecting'||lnk.status==='fallback'))?PB_LOCK:'';
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
-        `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}</div>`+
+        `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}${lk}</div>`+
         `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${t.ep&&!t.epOk?' · disabled':''}</div>`+
         `<div class="pb-row"><span class="pb-port in" data-port="tin:${iid}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${iid}"></span></div>`);
       y=ny+110;
@@ -279,7 +295,8 @@ function pbRender(){
       const pill=c.s==='active'?'<span class="pill pill-active">active</span>'
         :c.s==='available'?'<span class="pill pill-available">available</span>'
         :`<span class="pill pill-dim"${why}>${c.s}</span>`;
-      rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}</span>${pill}</div>`);
+      const lk=trSecure(tr,pc.id,c.s==='active')?PB_LOCK:'';
+      rows.push(`<div class="pb-row"${why}><span class="pb-port in${cls}" data-port="pcin:${pc.id}@${tr}"></span><span class="pb-fn">${TR_LABEL[tr]||tr}${lk}</span>${pill}</div>`);
     }
     const meta=(pc.addr?' · '+esc(pc.addr):'')+(pc.os?' · '+esc(pc.os):'')+(pc.companion_online?' · ⬤':''  );
     mk('pc:'+pc.id,x,ny,205,'pb-pc'+(pc.id===selPc?selCls:''),

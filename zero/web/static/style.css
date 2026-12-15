@@ -153,6 +153,7 @@ main { padding: 0 14px 20px; max-width: none; }
 .pb-port.raw { border-color: #e0a64e; }
 .pb-port.add { border-style: dashed; opacity: .7; }
 .pb-dim { color: #66738c; font-style: italic; }
+.pb-lock { color: #4ecb8d; vertical-align: -1px; margin-left: 2px; }
 /* sober cables: one color per transport, no permanent glow —
  * highlighting is reserved for hover and selection */
 .pb-cable { fill: none; stroke-width: 3; opacity: .8; cursor: pointer; }

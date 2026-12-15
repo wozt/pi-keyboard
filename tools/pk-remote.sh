@@ -244,18 +244,21 @@ secure)
     # on a developer checkout being present on an appliance.
     if [ -r "$PAYLOAD/pk-wg-peer" ]; then
         cp "$PAYLOAD/pk-wg-peer" "$tmpd/pk-wg-peer"
-        cp "$PAYLOAD/pk-agent.py" "$PAYLOAD/pk-agent.service" "$tmpd/"
+        cp "$PAYLOAD/pk-agent.c" "$PAYLOAD/pk-agent.service" "$PAYLOAD/pk-agent-build.sh" "$tmpd/"
     else
         cp "$SRC/pc/security/pk-wg-peer" "$tmpd/pk-wg-peer"
-        cp "$SRC/pc/agent/pk-agent.py" "$SRC/pc/agent/pk-agent.service" "$tmpd/"
+        cp "$SRC/pc/agent/pk-agent.c" "$SRC/pc/agent/pk-agent.service" "$tmpd/"
+        cp "$SRC/pc/agent/build.sh" "$tmpd/pk-agent-build.sh"
     fi
     tar -cz -C "$tmpd" . | ssh -o ConnectTimeout=8 -o BatchMode=yes \
         -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
         "rm -rf /tmp/pk-security-inst && mkdir -p /tmp/pk-security-inst && tar -xz -C /tmp/pk-security-inst && \
-         sudo -n apt-get update -qq && sudo -n apt-get install -y -qq wireguard-tools curl python3-dbus python3-gi libnss3-tools && \
+         sudo -n apt-get update -qq && sudo -n apt-get install -y -qq wireguard-tools curl gcc pkg-config libcurl4-openssl-dev libglib2.0-dev libnss3-tools && \
          sudo -n install -d -m700 /etc/pi-keyboard/wireguard && sudo -n install -d -m755 /usr/local/lib/pi-keyboard && \
          sudo -n install -m700 /tmp/pk-security-inst/pk-wg-peer /usr/local/lib/pi-keyboard/pk-wg-peer && \
-         sudo -n install -m755 /tmp/pk-security-inst/pk-agent.py /usr/local/bin/pk-agent.py && \
+         gcc -O2 -o /tmp/pk-security-inst/pk-agent /tmp/pk-security-inst/pk-agent.c \
+             \$(pkg-config --cflags --libs gio-2.0 gio-unix-2.0 libcurl) && \
+         sudo -n install -m755 /tmp/pk-security-inst/pk-agent /usr/local/bin/pk-agent && \
          sudo -n install -m644 /tmp/pk-security-inst/pk-agent.service /etc/systemd/system/pk-agent.service && \
          sudo -n systemctl daemon-reload && sudo -n systemctl enable pk-agent && \
          sudo -n /usr/local/lib/pi-keyboard/pk-wg-peer prepare"
@@ -339,6 +342,25 @@ uninstall)
                  rm -f ~/.local/bin/pi-keyboard-companion \
                     ~/.config/systemd/user/pi-keyboard-companion.service 2>/dev/null; \
                  echo uninstalled=companion"
+            ;;
+        agent|secure)
+            # full deprovisioning: agent service + wireguard overlay +
+            # trust anchor + agent/receiver conf — the secure op can
+            # then be re-tested from scratch
+            ssh -o ConnectTimeout=8 -o BatchMode=yes \
+                -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes \
+                -i "$KEY" -p "$port" "$target" \
+                "sudo -n systemctl disable --now pk-agent 2>/dev/null; \
+                 sudo -n rm -f /usr/local/bin/pk-agent /usr/local/bin/pk-agent.py \
+                    /etc/systemd/system/pk-agent.service; \
+                 sudo -n systemctl disable --now wg-quick@pk0 2>/dev/null; \
+                 sudo -n rm -f /etc/wireguard/pk0.conf \
+                    /etc/pi-keyboard-agent.conf /etc/pi-keyboard/receiver.env; \
+                 sudo -n rm -rf /etc/pi-keyboard/wireguard /etc/pi-keyboard/ca.crt \
+                    /etc/pi-keyboard/ca.key; \
+                 sudo -n rm -f /usr/local/lib/pi-keyboard/pk-wg-peer; \
+                 sudo -n systemctl daemon-reload; sudo -n systemctl try-restart pkrecv || true; \
+                 echo uninstalled=agent"
             ;;
         *) echo "error=unknown-component"; exit 2 ;;
     esac
