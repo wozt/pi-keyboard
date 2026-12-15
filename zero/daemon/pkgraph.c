@@ -697,6 +697,11 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                 const char *peer = tz ? st->bt_peer : st->btp_peer;
                 int enc = tz ? st->bt_peer_enc : st->btp_peer_enc;
                 const char *last = tz ? st->bt_last_pc : st->btp_last_pc;
+                /* solicitation is the truth the agents act on — it
+                 * must not depend on the display status, which folds
+                 * back to the route projection once a peer is up */
+                int sol = (tz ? st->bt_solicit : st->btp_solicit) &&
+                          !strcmp(m->pc[l->pc].id, r->active_pc);
                 const char *ast = "";
                 int abond = 0;
                 if (st->caps)
@@ -713,9 +718,9 @@ int pkg_json(const struct pkmodel *m, const struct pkrouter *r,
                          !strcmp(ls, "active")) bs = "connecting";
                 char lp[PKM_ID_LEN * 2]; jesc(lp, sizeof(lp), last);
                 n += snprintf(buf + n, cap - n,
-                              ",\"bstate\":\"%s\",\"bpeer\":\"%s\",\"benc\":%d,"
+                              ",\"solicit\":%d,\"bstate\":\"%s\",\"bpeer\":\"%s\",\"benc\":%d,"
                               "\"bbond\":%d,\"blast\":\"%s\"",
-                              bs, peer[0] ? peer : "",
+                              sol, bs, peer[0] ? peer : "",
                               peer[0] && enc &&
                                   !strcasecmp(peer, l->target) ? 1 : 0,
                               abond, lp);

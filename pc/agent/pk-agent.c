@@ -138,6 +138,13 @@ static int obj_str(const char *obj, const char *key, char *out, size_t cap) {
     return 1;
 }
 
+static int obj_int(const char *obj, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(obj, pat);
+    return p ? (int)strtol(p + strlen(pat), NULL, 10) : 0;
+}
+
 /* iterate top-level objects inside the array named `key`; cb(obj) */
 static void json_array_objs(const char *doc, const char *key,
                             void (*cb)(const char *obj, void *ud), void *ud) {
@@ -192,10 +199,15 @@ static void link_cb(const char *obj, void *ud) {
     if (!obj_str(obj, "pc", pc, sizeof(pc))) return;
     if (strcmp(pc, cfg_get("pc_id"))) return;
     if (!obj_str(obj, "status", status, sizeof(status))) return;
-    if (strcmp(status, "connecting") && strcmp(status, "active")) return;
     if (!obj_str(obj, "transport", tr, sizeof(tr))) return;
     if (strcmp(tr, "bt-zero") && strcmp(tr, "bt-pico") &&
         strcmp(tr, "usbip-virt") && strcmp(tr, "usbip-real")) return;
+    /* bt links key off "solicit" — their display status folds back to
+     * standby once the peer is up, but the solicitation stands */
+    int bt = !strncmp(tr, "bt-", 3);
+    if (bt ? !obj_int(obj, "solicit")
+           : (strcmp(status, "connecting") && strcmp(status, "active")))
+        return;
     struct wanted *w = &wanted_v[wanted_n];
     snprintf(w->transport, sizeof(w->transport), "%s", tr);
     obj_str(obj, "target", w->target, sizeof(w->target));
@@ -365,19 +377,29 @@ static void prop_str(GVariant *props, const char *key, char *out, size_t cap) {
 struct dev_info { char path[128]; char name[64]; char alias[64];
                   char addr[24]; gboolean paired, trusted, connected, resolved, blocked; };
 
+/* our ble peripherals keep a recognisable identity even when the link
+ * is not solicited and nothing was learned yet: the pico always
+ * advertises "<agg>-pico" (older firmwares: "W66…") from the rpi-oui
+ * range, the zero advertises "<agg>" on an rpi-oui adapter.  only
+ * paired devices qualify for the unsolicited fallbacks — a never-bonded
+ * foreign device is none of our business. */
+static int is_pico_named(const char *nm, const char *al) {
+    return (nm[0] && (g_str_has_suffix(nm, "-pico") || strstr(nm, "W66"))) ||
+           (al[0] && g_str_has_suffix(al, "-pico"));
+}
+
 /* device scan.  identity order: the learned remote bdaddr first (a
  * name is only the advertised alias — an aggregator rename must not
  * look like a new device), then the wanted advertised name, then the
- * rpi oui for bt-zero.  want_name NULL → addr match only (never touch
- * foreign devices) */
+ * per-transport peripheral identity so an unsolicited device we
+ * previously paired is still found and blocked. */
 static int find_dev(const char *want_name, const char *want_addr,
-                    struct dev_info *out) {
+                    int is_pico, struct dev_info *out) {
     GVariant *mo = g_dbus_connection_call_sync(
         bus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
         "GetManagedObjects", NULL, NULL, G_DBUS_CALL_FLAGS_NONE,
         5000, NULL, NULL);
     if (!mo) return 0;
-    int is_pico = want_name && g_str_has_suffix(want_name, "-pico");
     GVariant *objs = g_variant_get_child_value(mo, 0);
     GVariantIter *it = g_variant_iter_new(objs);
     gchar *path; GVariant *ifaces;
@@ -391,12 +413,19 @@ static int find_dev(const char *want_name, const char *want_addr,
             prop_str(props, "Name", nm, sizeof(nm));
             prop_str(props, "Alias", al, sizeof(al));
             prop_str(props, "Address", ad, sizeof(ad));
+            int paired = prop_bool(props, "Paired");
             int match = 0, by_addr = 0;
             if (want_addr[0] && !strcasecmp(ad, want_addr)) {
                 match = by_addr = 1;
             } else if (want_name && (!strcmp(nm, want_name) ||
-                                     !strcmp(al, want_name) ||
-                                     (!is_pico && !strncmp(ad, RPI_OUI, 8)))) {
+                                     !strcmp(al, want_name))) {
+                match = 1;
+            } else if (is_pico &&
+                       (is_pico_named(nm, al) ||
+                        (paired && !strncmp(ad, "2C:CF:67", 8)))) {
+                match = 1;
+            } else if (!is_pico && paired && !strncmp(ad, RPI_OUI, 8) &&
+                       !is_pico_named(nm, al)) {
                 match = 1;
             }
             if (match) {
@@ -665,7 +694,8 @@ static void bt_tick(const char *doc) {
         /* when unsolicited we only ever touch the device we previously
          * learned — never a foreign one */
         int have = find_dev(l->want ? l->want_name : NULL,
-                            l->remote_addr, &d);
+                            l->remote_addr,
+                            !strcmp(l->transport, "bt-pico"), &d);
         if (!have) {
             if (l->want) {
                 missing = 1;
@@ -712,7 +742,8 @@ static void bt_tick(const char *doc) {
                     d.path, l->want_name);
             call_noarg(d.path, "Pair");
             struct dev_info d2 = {0};
-            if (find_dev(l->want_name, l->remote_addr, &d2) && d2.paired)
+            if (find_dev(l->want_name, l->remote_addr,
+                         !strcmp(l->transport, "bt-pico"), &d2) && d2.paired)
                 fprintf(stderr, "pk-agent: paired %s\n", d.path);
             else {
                 /* stale host key vs reborn device — forget, re-pair

@@ -781,6 +781,41 @@ static void dev_eval_connected(const char *path, gboolean connected) {
     reeval_hoststate();
 }
 
+/* hosts can connect while we are down (restart) or in the window
+ * before our signal subscription — re-evaluate every Device1 already
+ * Connected through the same gate: the solicited peer is admitted,
+ * anything else is dropped */
+static void scan_devices(void) {
+    GError *err = NULL;
+    GVariant *mo = g_dbus_connection_call_sync(bus, "org.bluez", "/",
+        "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+        NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
+    if (!mo) { if (err) g_error_free(err); return; }
+    GVariant *objs = g_variant_get_child_value(mo, 0);
+    GVariantIter *it = g_variant_iter_new(objs);
+    gchar *path; GVariant *ifaces;
+    while (g_variant_iter_next(it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
+        if (strncmp(path, ADAPTER "/dev_", strlen(ADAPTER) + 5)) {
+            g_variant_unref(ifaces);
+            continue;
+        }
+        GVariant *props = g_variant_lookup_value(ifaces,
+                                               "org.bluez.Device1", NULL);
+        if (props) {
+            GVariant *cv = g_variant_lookup_value(props, "Connected",
+                                                  G_VARIANT_TYPE_BOOLEAN);
+            if (cv && g_variant_get_boolean(cv))
+                dev_eval_connected(path, TRUE);
+            if (cv) g_variant_unref(cv);
+            g_variant_unref(props);
+        }
+        g_variant_unref(ifaces);
+    }
+    g_variant_iter_free(it);
+    g_variant_unref(objs);
+    g_variant_unref(mo);
+}
+
 static void on_props_changed(GDBusConnection *conn, const gchar *sender,
     const gchar *path, const gchar *iface, const gchar *signal,
     GVariant *params, gpointer data) {
@@ -983,6 +1018,7 @@ static void solicit_up(const uint8_t *pl, int len) {
     if (adv_registered && renamed) adv_unregister();
     if (!adv_registered && !adv_retry_timer)
         adv_retry_timer = g_timeout_add(500, adv_retry, NULL);
+    scan_devices();       /* a peer may already hold the link */
 }
 
 static void solicit_down(void) {
@@ -1293,6 +1329,7 @@ int main(void) {
 
     if (bluez_register()) {
         bluez_up = TRUE;
+        scan_devices();
     } else {
         fprintf(stderr, "pkbt: bluez unavailable — background retries\n");
         retry_timer = g_timeout_add(3000, bluez_retry, NULL);
