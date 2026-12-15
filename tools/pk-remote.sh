@@ -235,7 +235,9 @@ secure)
     # SSH is the authenticated bootstrap channel.  Only public WireGuard
     # keys cross it; each private key is generated and stays on its own host.
     target=${1:?user@host required}; pcid=${2:?pc id}; peer_ip=${3:?overlay ip}; port=${4:-22}
+    remote_user=${target%@*}
     case "$pcid:$peer_ip" in *[!A-Za-z0-9_.:\-]*|*..*) echo "error=invalid-peer"; exit 2;; esac
+    case "$remote_user" in *[!A-Za-z0-9_.-]*|"") echo "error=invalid-user"; exit 2;; esac
     [ -x /usr/local/lib/pi-keyboard/pk-wg-zero ] || { echo "error=zero-security-not-installed"; exit 2; }
     tmpd=$(mktemp -d)
     # The deployer installs these fixed payloads on the Zero.  Do not depend
@@ -250,7 +252,7 @@ secure)
     tar -cz -C "$tmpd" . | ssh -o ConnectTimeout=8 -o BatchMode=yes \
         -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
         "rm -rf /tmp/pk-security-inst && mkdir -p /tmp/pk-security-inst && tar -xz -C /tmp/pk-security-inst && \
-         sudo -n apt-get update -qq && sudo -n apt-get install -y -qq wireguard-tools curl python3-dbus python3-gi && \
+         sudo -n apt-get update -qq && sudo -n apt-get install -y -qq wireguard-tools curl python3-dbus python3-gi libnss3-tools && \
          sudo -n install -d -m700 /etc/pi-keyboard/wireguard && sudo -n install -d -m755 /usr/local/lib/pi-keyboard && \
          sudo -n install -m700 /tmp/pk-security-inst/pk-wg-peer /usr/local/lib/pi-keyboard/pk-wg-peer && \
          sudo -n install -m755 /tmp/pk-security-inst/pk-agent.py /usr/local/bin/pk-agent.py && \
@@ -288,6 +290,16 @@ secure)
         -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
         "sudo -n install -d -m755 /etc/pi-keyboard && sudo -n tee /etc/pi-keyboard/ca.crt >/dev/null && sudo -n chmod 644 /etc/pi-keyboard/ca.crt" \
         < /etc/pi-keyboard/tls/ca.crt
+    # Firefox keeps a separate NSS trust store on many Debian desktops.
+    # Install the public CA in every existing profile; the CA private key
+    # never leaves the Zero.
+    ssh -o ConnectTimeout=8 -o BatchMode=yes -o UserKnownHostsFile="$KH" \
+        -o StrictHostKeyChecking=yes -i "$KEY" -p "$port" "$target" \
+        "for p in /home/$remote_user/.mozilla/firefox/*.default*; do \
+           [ -d \"\$p\" ] || continue; \
+           sudo -n -u $remote_user certutil -d sql:\"\$p\" -D -n 'pi-keyboard local CA' 2>/dev/null || true; \
+           sudo -n -u $remote_user certutil -d sql:\"\$p\" -A -n 'pi-keyboard local CA' -t 'C,,' -i /etc/pi-keyboard/ca.crt; \
+         done"
     secret=$(pc_secret "$pcid") || exit 1
     # Existing web password stays untouched. The pairing secret follows the
     # verified SSH channel on stdin, never command arguments or JSON.
