@@ -1016,8 +1016,60 @@ function pbShowInspector(){
     '<p class="hint"><b>Pan</b>: middle button or Shift+drag. <b>Zoom</b>: wheel.</p>';
 }
 function pbToast(s){const e=document.getElementById('pb-toast');e.textContent=s;e.classList.add('show');clearTimeout(pbToast.h);pbToast.h=setTimeout(()=>e.classList.remove('show'),4200)}
+/* just-in-time selection polling — no fixed-rate traffic. The 4s graph
+ * refresh and local actions that can switch routing arm a short "hot"
+ * window; each PCSTATE reply that still shows a switch in flight
+ * re-arms it (ping-pong). When nothing moves, nothing pings. */
+let selLast=null,trLast='',hotUntil=0,hotTimer=0,pendTimer=0;
+function pbPatchVisible(){
+  return !document.hidden &&
+    !!document.getElementById('tab-patchbay')?.classList.contains('active');
+}
+function pbHot(ms){
+  hotUntil=Date.now()+ms;
+  if(!hotTimer) hotTimer=setTimeout(pbHotTick,250);
+}
+async function pbHotTick(){
+  hotTimer=0;
+  if(Date.now()>=hotUntil)return;
+  if(!PB.data||PB.data.error||PB.dragCable||PB.dragNode||PB.rubber||!pbPatchVisible()){
+    if(Date.now()<hotUntil) hotTimer=setTimeout(pbHotTick,400);
+    return;
+  }
+  try{
+    const r=await api('/api/pc-cmd',{json:{cmd:'PCSTATE'}});
+    const st=JSON.parse((r?.reply||'{}').trim());
+    const sel=st.active_pc||'';
+    const tr=st.tr_switching?(st.tr_pending||'')
+      :(st.tr_override||st.cur_tr||'');
+    const sw=!!st.pc_switching||!!st.tr_switching;
+    if(sel){
+      const trKey=sel+'|'+tr;
+      const changed=sel!==selLast||trKey!==trLast;
+      selLast=sel;trLast=trKey;
+      if(changed&&PB.data.router){
+        PB.data.router.active_pc=sel;
+        PB.data.router.pc_switching=st.pc_switching?1:0;
+        PB.data.router.tr_switching=tr?1:0;
+        PB.data.router.tr_pending=tr;
+        pbRender();                        /* instant orange repaint */
+        clearTimeout(pendTimer);
+        pendTimer=setTimeout(pbRefresh,450); /* settle → real states */
+      }
+      if(sw||changed) pbHot(1200);         /* still moving — ping again */
+    }
+  }catch(_){/* daemon offline — the 4s full poll reports it */}
+  if(Date.now()<hotUntil) hotTimer=setTimeout(pbHotTick,400);
+}
+
 async function pbRefresh(){
   try{PB.data=await api('/api/graph')}catch(_){PB.data={error:'offline'}}
+  /* idle-path detection: the graph reply carries the same router facts
+   * as PCSTATE — a keyboard-triggered switch caught here arms the hot
+   * window once, so idle state costs zero requests */
+  const r=PB.data?.router;
+  if(r&&(r.pc_switching||r.tr_switching||r.active_pc!==selLast))
+    pbHot(2000);
   pbRender();
 }
 
@@ -1059,41 +1111,5 @@ function pbInit(){
   document.getElementById('pb-add-ureal').onclick=()=>pbEpAdd('usbip-real');
   document.getElementById('pb-add-bt').onclick=()=>pbEpAdd('bt-zero');
   document.getElementById('pb-add-btp').onclick=()=>pbEpAdd('bt-pico');
-  /* fast selection poll: PCSTATE is a ~60-byte reply. On a shortcut
-   * the daemon flips active_pc right away — repaint the selection
-   * highlight pending-orange from the cached graph immediately, then
-   * pull a full refresh which carries the real swap/link state (the
-   * swap itself is near-instant, so the orange is a fixed flash) */
-  let lastSel=null,lastTr='',pendTimer=0;
-  setInterval(async()=>{
-    if(document.hidden||!PB.data||PB.data.error||PB.dragCable||PB.dragNode||PB.rubber)return;
-    try{
-      const r=await api('/api/pc-cmd',{json:{cmd:'PCSTATE'}});
-      const st=JSON.parse((r?.reply||'{}').trim());
-      if(!st.active_pc)return;
-      const sel=st.active_pc;
-      /* transport to flash: the requested one while tr_switching,
-       * the manual override while it holds (a bt link can take
-       * seconds to emit — the request must stay visible), the
-       * resolved emitting one in auto */
-      const tr=st.tr_switching?(st.tr_pending||'')
-        :(st.tr_override||st.cur_tr||'');
-      const trKey=sel+'|'+tr;
-      if(lastSel===null){lastSel=sel;lastTr=trKey;return;}
-      const sw=!!st.pc_switching||!!st.tr_switching;
-      if(sel===lastSel&&trKey===lastTr&&!sw)return;
-      const selChanged=sel!==lastSel;
-      lastSel=sel;lastTr=trKey;
-      if(PB.data.router){
-        PB.data.router.active_pc=sel;
-        PB.data.router.pc_switching=(selChanged||st.pc_switching)?1:0;
-        PB.data.router.tr_switching=tr?1:0;
-        PB.data.router.tr_pending=tr;
-        pbRender();                        /* instant orange repaint */
-        clearTimeout(pendTimer);
-        pendTimer=setTimeout(pbRefresh,450); /* settle → real states → green/yellow */
-      }
-    }catch(_){/* daemon offline — the 4s full poll reports it */}
-  },500);
   pbRefresh();
 }

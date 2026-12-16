@@ -335,10 +335,15 @@ setInterval(() => {
 
 /* ---------- PCs & multi-transport routing ---------- */
 
+/* commands that can move routing — each arms a short PCSTATE watch
+ * window (just-in-time ping-pong in patchbay.js) */
+const ROUTE_CMDS = /^(PCSELECT|PCTR|BTPAIR|PCEPADD|PCEPDEL|PCADD|PCDEL|DEVRESET|PCUSB)\b/;
+
 async function pcCmd(cmd) {
   const r = await api('/api/pc-cmd', { json: { cmd } });
   const res = document.getElementById('pcs-result');
   if (res) res.textContent = (r.reply || '').split('\n')[0];
+  if (ROUTE_CMDS.test(cmd) && typeof pbHot === 'function') pbHot(2500);
   return r;
 }
 
