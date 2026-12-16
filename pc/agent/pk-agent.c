@@ -730,10 +730,10 @@ static void conn_params_update(const char *addr) {
     if (handle < 0) return;
     char cmd[256];
     snprintf(cmd, sizeof cmd,
-             "hcitool -i hci0 lecup --handle %d --min 10 --max 12 "
+             "hcitool -i hci0 lecup --handle %d --min 6 --max 8 "
              "--latency 0 --timeout 400 >/dev/null 2>&1", handle);
     if (system(cmd) == 0)
-        fprintf(stderr, "pk-agent: conn params 12.5-15ms on %s "
+        fprintf(stderr, "pk-agent: conn params 7.5-10ms on %s "
                 "(handle %d)\n", addr, handle);
 }
 
