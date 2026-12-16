@@ -689,10 +689,14 @@ struct btlink {
     char want_name[64];       /* advertised name while solicited */
     int  want;
     int  bonded;              /* Paired at last sight — for PKCAP1 */
+    int  reconnect;           /* link dropped while wanted — the next
+                             * Connect gets a preemptive hci0 cycle:
+                             * reconnecting over a just-dropped link
+                             * wedges this initiator systematically */
 };
 static struct btlink btl[] = {
-    { "bt-zero", "btz", BTL_IDLE, "", "", 0, 0 },
-    { "bt-pico", "btp", BTL_IDLE, "", "", 0, 0 },
+    { "bt-zero", "btz", BTL_IDLE, "", "", 0, 0, 0 },
+    { "bt-pico", "btp", BTL_IDLE, "", "", 0, 0, 0 },
 };
 
 static const char *btl_name(enum btl_state s) {
@@ -960,6 +964,12 @@ static void bt_tick(const char *doc) {
         if (!l->want) {
             /* not solicited: nothing may hold this link — disconnect,
              * then archive = Blocked (bond kept, reconnect refused) */
+            if (l->st == BTL_CONNECTED || l->st == BTL_DISCONNECTING)
+                l->reconnect = 1;   /* was up — next Connect precycles;
+                                     * the remote may have already
+                                     * dropped the link on un-solicit,
+                                     * so key on our own state, not
+                                     * d.connected */
             if (d.connected) {
                 btl_set(l, BTL_DISCONNECTING);
                 call_noarg(d.path, "Disconnect");
@@ -1063,6 +1073,8 @@ static void bt_tick(const char *doc) {
             continue;
         }
         if (!d.connected) {
+            if (l->st == BTL_CONNECTED || l->st == BTL_DISCONNECTING)
+                l->reconnect = 1;   /* just dropped — see btlink */
             struct hidwatch *hw = hidwatch_get(d.addr);
             if (hw) hidwatch_drop(hw);
             int64_t now = now_ms();
@@ -1070,6 +1082,10 @@ static void bt_tick(const char *doc) {
                 snprintf(connect_busy_path, sizeof(connect_busy_path),
                          "%s", d.path);
                 connect_busy_until = now + CONNECT_SETTLE_MS;
+                if (l->reconnect) {
+                    l->reconnect = 0;
+                    adapter_power_cycle();
+                }
                 call_noarg(d.path, "Connect");  /* they dial us, but a
                                         nudge heals post-bounce links */
             }
