@@ -8,7 +8,11 @@ if ! command -v wg >/dev/null 2>&1; then
   apt-get install -y wireguard-tools
 fi
 install -d -m 755 /etc/pi-keyboard
-install -d -m 700 /etc/pi-keyboard/wireguard /etc/pi-keyboard/tls
+install -d -m 700 /etc/pi-keyboard/wireguard
+# enable-https hands tls to the caddy group (root:caddy 750).  Re-running this
+# installer must not downgrade an already-provisioned dir back to root:root 700,
+# or caddy loses access to the certificates and fails to start on next boot.
+[ -d /etc/pi-keyboard/tls ] || install -d -m 700 /etc/pi-keyboard/tls
 install -d -m 755 /usr/local/lib/pi-keyboard
 install -d -m 755 /usr/local/share/pi-keyboard/provision
 install -m 700 "$DIR/pk-wg-zero" /usr/local/lib/pi-keyboard/pk-wg-zero
