@@ -280,6 +280,14 @@ static inline int pkt_priority(int transport)
     }
 }
 
+/* only the cable and udp may be picked automatically — bt and usbip
+ * links stay usable but require an explicit manual selection; they
+ * never enter the failover order on their own */
+static inline int pkt_auto_eligible(int transport)
+{
+    return transport == PKT_USB_PICO || transport == PKT_UDP_ZERO;
+}
+
 void pkm_project(struct pkmodel *m, const struct pkm_env *env);
 
 #endif

@@ -646,7 +646,8 @@ void pkm_project(struct pkmodel *m, const struct pkm_env *env)
                         pkcap_fn_support(fn, l->transport) < PKS_IMPLEMENTED)
                         continue;
                     if (want >= 0 && l->transport == want) { chosen = i; break; }
-                    if (pkt_priority(l->transport) < best) {
+                    if (pkt_auto_eligible(l->transport) &&
+                        pkt_priority(l->transport) < best) {
                         best = pkt_priority(l->transport); chosen = i;
                     }
                 }

@@ -69,7 +69,9 @@ logical duplicate.
 - Single mode: one active PC, selected by config/shortcut/API.
 - Broadcast mode: every PC flagged broadcast receives a copy, via its
   best healthy transport.
-- Per-PC priority: usb > udp > usbip > bt, configurable sub-order.
+- Per-PC priority: automatic failover picks usb > udp only; bt and
+  usbip stay usable via explicit manual selection (PCTR/shortcuts)
+  but are never chosen nor promoted by the failover logic.
 - Hysteresis on preferred-transport return: configurable stability
   delay (default 3 s) before promotion, atomic transitions.
 

@@ -3865,6 +3865,7 @@ static void engine_recompile(void) {
             if (o->pstatus == PKLS_ACTIVE || o->pstatus == PKLS_FALLBACK)
                 covered = 1;
             else if (o->pstatus == PKLS_STANDBY && link_ep[k] != -3 &&
+                     pkt_auto_eligible(o->transport) &&
                      pkt_priority(o->transport) < best_prio) {
                 best_prio = pkt_priority(o->transport);
                 best = k;

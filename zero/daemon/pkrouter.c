@@ -132,6 +132,7 @@ static int transport_prio(const struct pkrouter *r, const struct pkrt_pc *pc,
     if (transport < 0 || transport >= pc->ep_count) return -1;
     const struct pkrt_endpoint *ep = &pc->ep[transport];
     if (!ep->enabled || !pc->ep_healthy[transport]) return -1;
+    if (ep->type != PKRT_UDP_ZERO) return -1;   /* bt/usbip: manual only */
     if (ep->type == PKRT_UDP_ZERO && !r->udp_enabled) return -1;
     if (require_settled && now_ms - pc->ep_healthy_since[transport] < r->settle_ms) return -1;
     /* score = category (fixed global order) then configurable sub-priority */

@@ -17,8 +17,9 @@
 #define PKRT_TARGET_LEN 96
 
 /* transport types: the category (usb/udp/usbip/bt) fixes the
- * global order USB > UDP > USB/IP > BT; each endpoint's configurable
- * sub-priority allows reordering within a category. all network
+ * automatic failover only ever picks USB > UDP — bt and usbip are
+ * manual-selection transports: usable and keepable, but never chosen
+ * nor promoted by the failover logic on their own. all network
  * transports are emitted by the zero — the pico is only the physical
  * usb bridge now (pico transports: dead end). */
 enum pkrt_type {
