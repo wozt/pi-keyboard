@@ -589,6 +589,23 @@ static int cmd_status(const char *port, int baud) {
                pk_get_u32le(st->payload + 4), pk_get_u32le(st->payload + 8),
                pk_get_u32le(st->payload + 12), pk_get_u32le(st->payload + 16),
                pk_get_u32le(st->payload + 20));
+        printf("status raw[%u]:", st->payload_len);
+        for (uint16_t i = 0; i < st->payload_len; i++) printf(" %02x", st->payload[i]);
+        printf("\n");
+        if (st->payload_len >= 64) {
+            printf("  target_part=%u pt_rc=%d pick_rc=%d chain_rc=%d,%d parts=%d,%d chain_attempts=%u last_boot_type=%u\n"
+                   "  control: valid=%u req=%u active=%d boot_attempts=%u\n"
+                   "  flash_update_base=0x%08x prev_stage=0x%08x prev_panic=0x%08x prev_chain=0x%08x\n",
+                   st->payload[2], (int32_t)pk_get_u32le(st->payload + 24),
+                   (int32_t)pk_get_u32le(st->payload + 28),
+                   (int32_t)pk_get_u32le(st->payload + 32), (int32_t)pk_get_u32le(st->payload + 36),
+                   st->payload[40], st->payload[41], st->payload[42], st->payload[43],
+                   pk_get_u32le(st->payload + 44) & 0xff, (pk_get_u32le(st->payload + 44) >> 8) & 0xff,
+                   (int8_t)((pk_get_u32le(st->payload + 44) >> 16) & 0xff),
+                   pk_get_u32le(st->payload + 44) >> 24,
+                   pk_get_u32le(st->payload + 48), pk_get_u32le(st->payload + 52),
+                   pk_get_u32le(st->payload + 56), pk_get_u32le(st->payload + 60));
+        }
     }
     const pk_frame_t *stats = uart_request(&u, PK_MSG_GET_STATS, NULL, 0, PK_MSG_GET_STATS, 1.0, NULL);
     if (stats && stats->payload_len >= 32) {
