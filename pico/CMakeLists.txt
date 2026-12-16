@@ -113,4 +113,4 @@ endfunction()
 # single app slot at 0x10000 — the TBYB ("0001b") variant existed only
 # for the A/B boot scheme and produced a UF2 that is not a standalone
 # executable (picotool: "not a valid RP2 executable image")
-add_pk_firmware(pk_firmware_0001a "PI-KEYBOARD 0001-A" 1 0)
+add_pk_firmware(pk_firmware_0001a "PI-KEYBOARD 0001-A" 1 1)
