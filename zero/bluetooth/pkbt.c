@@ -94,6 +94,7 @@ static uint8_t cur_gamepad[8][16];
  * report-id. */
 static uint8_t pend_kbd, pend_cons, pend_mouse, pend_gp;
 static int pend_mx, pend_my, pend_mw;
+static int64_t hb_last_ms;
 /* stream rx buffer for the daemon socket (frames may split across reads) */
 static uint8_t rxbuf[4096];
 static size_t rxlen;
@@ -599,21 +600,37 @@ static int8_t clamp_i8(int v) {
  * the freshest state rather than queueing stale packets */
 static gboolean flush_tick(gpointer data) {
     (void)data;
+    gboolean sent = FALSE;
     /* latency-sensitive first: gamepads and mouse, then keyboard
      * state (already complete bitmaps) and consumer keys */
     for (int i = 0; i < 8 && pend_gp; i++)
-        if ((pend_gp & (1u << i)) && hid_send(4 + i, cur_gamepad[i], 16))
+        if ((pend_gp & (1u << i)) && hid_send(4 + i, cur_gamepad[i], 16)) {
             pend_gp &= ~(1u << i);
+            sent = TRUE;
+        }
     if (pend_mouse) {
         int ex = clamp_i8(pend_mx), ey = clamp_i8(pend_my), ew = clamp_i8(pend_mw);
         uint8_t m[4] = { cur_mouse[0], (uint8_t)ex, (uint8_t)ey, (uint8_t)ew };
         if (hid_send(3, m, 4)) {
             pend_mx -= ex; pend_my -= ey; pend_mw -= ew;
             pend_mouse = (pend_mx || pend_my || pend_mw);
+            sent = TRUE;
         }
     }
-    if (pend_kbd && hid_send(1, cur_kbd, 17)) pend_kbd = 0;
-    if (pend_cons && hid_send(2, cur_consumer, 2)) pend_cons = 0;
+    if (pend_kbd && hid_send(1, cur_kbd, 17)) { pend_kbd = 0; sent = TRUE; }
+    if (pend_cons && hid_send(2, cur_consumer, 2)) { pend_cons = 0; sent = TRUE; }
+    /* heartbeat: while the host subscribes, emit a benign consumer
+     * report every ~2s so the pc agent can prove the notify path is
+     * live end-to-end — hogp's silent partial-attach drops reports
+     * with no other host-visible symptom, and an idle user produces
+     * no traffic to tell the two apart. usage 0 = nothing pressed */
+    int64_t now = g_get_monotonic_time() / 1000;
+    if (sent) hb_last_ms = now;
+    if (now - hb_last_ms > 2000 && report_in[2] && report_in[2]->notifying) {
+        hb_last_ms = now;
+        uint8_t z[2] = {0, 0};
+        hid_send(2, z, 2);
+    }
     return G_SOURCE_CONTINUE;
 }
 

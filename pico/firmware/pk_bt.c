@@ -82,6 +82,8 @@ typedef struct {
 static volatile hid_qitem report_q[REPORT_QUEUE_SIZE];
 static volatile uint32_t q_head, q_tail;   /* head=writer(tail=reader, same core) */
 static atomic_bool send_pending;
+static uint32_t last_report_ms;            /* last report activity — drives
+                                            * the heartbeat below */
 
 /* led output report, core1 -> core0 single slot (PK_MSG_HID_LED) */
 static volatile bool led_pending;
@@ -878,6 +880,7 @@ void pk_bt_core1_step(void) {
                     report_q[q_head].len = (uint8_t)(c.len - 1);
                     __dmb();
                     q_head = next;
+                    last_report_ms = to_ms_since_boot(get_absolute_time());
                     if (!atomic_exchange(&send_pending, true)) {
                         att_server_request_can_send_now_event(con_handle);
                     }
@@ -892,6 +895,27 @@ void pk_bt_core1_step(void) {
     if (recover_requested) {
         recover_requested = false;
         pk_bt_recover_cyw43();
+    }
+    /* heartbeat: while the host has the consumer report subscribed,
+     * emit a benign usage-0 report every ~2s so the pc agent can
+     * prove the notify path is live end-to-end — hogp's silent
+     * partial-attach drops reports with no other host-visible
+     * symptom, and an idle user produces no traffic to tell the
+     * two apart */
+    if (host_connected && link_encrypted &&
+        con_handle != HCI_CON_HANDLE_INVALID) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if ((int32_t)(now - last_report_ms) >= 2000) {
+            last_report_ms = now;
+            static const uint8_t zero[2] = {0, 0};
+            for (int i = 0; i < num_ble_reports; i++)
+                if (ble_reports[i].id == 2 && ble_reports[i].type == 1 &&
+                    (ble_reports[i].cccd_state & 1u)) {
+                    att_server_notify(con_handle,
+                                      ble_reports[i].value_handle, zero, 2);
+                    break;
+                }
+        }
     }
     if (bt_inited) cyw43_arch_poll();
 }

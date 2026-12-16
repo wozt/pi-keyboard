@@ -38,6 +38,7 @@
 #include <gio/gio.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -480,12 +481,13 @@ static int find_dev(const char *want_name, const char *want_addr,
  * looks alive but bluez drops every notification. dbus Notifying is
  * NOT usable here: it only tracks external dbus notify sessions,
  * hogp's internal subscriptions never set it */
-static int hid_streaming(const char *remote_addr) {
-    if (!remote_addr[0]) return 0;
+static const char *uhid_devname(const char *remote_addr, char *out,
+                                size_t out_sz) {
+    if (!remote_addr[0]) return NULL;
     GDir *dir = g_dir_open("/sys/bus/hid/devices", 0, NULL);
-    if (!dir) return 1;             /* can't tell — don't heal on a lie */
+    if (!dir) return NULL;
     const gchar *e;
-    int yes = 0;
+    const char *found = NULL;
     while ((e = g_dir_read_name(dir))) {
         char p[300], buf[4096];
         snprintf(p, sizeof(p), "/sys/bus/hid/devices/%s/uevent", e);
@@ -501,13 +503,93 @@ static int hid_streaming(const char *remote_addr) {
             u += 10;
             char uniq[32] = {0};
             sscanf(u, "%31[^\r\n]", uniq);
-            if (!strcasecmp(uniq, remote_addr)) { yes = 1; break; }
+            if (!strcasecmp(uniq, remote_addr)) {
+                snprintf(out, out_sz, "%s", e);
+                found = out;
+                break;
+            }
         }
     }
     g_dir_close(dir);
-    return yes;
+    return found;
+}
+static int hid_streaming(const char *remote_addr) {
+    char tmp[48];
+    return uhid_devname(remote_addr, tmp, sizeof(tmp)) != NULL;
 }
 
+/* stream probe: uhid presence proves the attach RAN, not that it
+ * completed — hogp can create the device yet never wire its report
+ * callbacks, then every notification dies silently at hci0. the
+ * peripherals heartbeat a benign consumer report every ~2s while
+ * subscribed, so sustained hidraw silence past the attach window is
+ * proof of a dead path rather than an idle user */
+#define STREAM_DEAD_MS 10000u
+#define STREAM_HEAL_MS 60000u
+struct hidwatch {
+    char addr[18];          /* remote bdaddr — empty = free slot */
+    char uhid[48];          /* sysfs dev id, e.g. 0005:2E8A:6155.00ED */
+    int fd;                 /* O_RDONLY|O_NONBLOCK /dev/hidrawN */
+    int64_t last_rx;        /* ms of last byte seen (0 = never) */
+    int64_t last_heal;      /* ms of last forced re-attach */
+};
+static struct hidwatch hw_v[8];
+
+static struct hidwatch *hidwatch_get(const char *addr) {
+    for (int i = 0; i < 8; i++)
+        if (!strcmp(hw_v[i].addr, addr)) return &hw_v[i];
+    for (int i = 0; i < 8; i++)
+        if (!hw_v[i].addr[0]) {
+            snprintf(hw_v[i].addr, sizeof(hw_v[i].addr), "%s", addr);
+            hw_v[i].fd = -1;
+            return &hw_v[i];
+        }
+    return NULL;
+}
+
+static void hidwatch_drop(struct hidwatch *w) {
+    if (w->fd >= 0) close(w->fd);
+    w->fd = -1;
+    w->uhid[0] = 0;
+    w->last_rx = 0;
+}
+
+/* refresh the watch: re-scan the uhid, (re)open its hidraw node,
+ * drain whatever reports arrived */
+static void hidwatch_refresh(struct hidwatch *w, int64_t now) {
+    char dev[48];
+    if (!uhid_devname(w->addr, dev, sizeof(dev))) {
+        hidwatch_drop(w);
+        return;
+    }
+    if (strcmp(w->uhid, dev)) {
+        hidwatch_drop(w);
+        snprintf(w->uhid, sizeof(w->uhid), "%s", dev);
+        w->last_rx = now;               /* attach grace window */
+    }
+    if (w->fd < 0) {
+        char dp[300];
+        snprintf(dp, sizeof(dp), "/sys/bus/hid/devices/%s/hidraw", w->uhid);
+        GDir *d = g_dir_open(dp, 0, NULL);
+        if (d) {
+            const gchar *e = g_dir_read_name(d);
+            if (e) {
+                snprintf(dp, sizeof(dp), "/dev/%s", e);
+                w->fd = open(dp, O_RDONLY | O_NONBLOCK);
+            }
+            g_dir_close(d);
+        }
+    }
+    if (w->fd >= 0) {
+        uint8_t buf[256];
+        while (read(w->fd, buf, sizeof(buf)) > 0)
+            w->last_rx = now;
+    }
+}
+
+static int radio_wedge;     /* a failed Connect/Pair is the just-in-time
+                             * proof the initiator is wedged — recover
+                             * immediately instead of ageing a timer */
 static void call_noarg(const char *path, const char *method) {
     GError *err = NULL;
     GVariant *r = g_dbus_connection_call_sync(
@@ -515,6 +597,8 @@ static void call_noarg(const char *path, const char *method) {
         NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 30000, NULL, &err);
     if (err) {
         g_printerr("pk-agent: %s %s failed: %s\n", method, path, err->message);
+        if (!strcmp(method, "Connect") || !strcmp(method, "Pair"))
+            radio_wedge = 1;
         g_clear_error(&err);
     }
     if (r) g_variant_unref(r);
@@ -699,8 +783,12 @@ static void radio_recover_tick(int any_wanted, int any_connected) {
         return;
     }
     int64_t now = now_ms();
-    if (now - radio_fail_since < RADIO_FAIL_MS || now < radio_recover_until)
+    /* a failed Connect/Pair is the just-in-time proof the initiator is
+     * wedged — recover at once; otherwise fall back to the timeout */
+    if (!radio_wedge &&
+        (now - radio_fail_since < RADIO_FAIL_MS || now < radio_recover_until))
         return;
+    radio_wedge = 0;
     radio_fail_since = now;
     radio_recover_until = now + RADIO_RECOVER_MS;
     if (radio_stage++ == 0 || adapter_usb_replug() != 0)
@@ -899,6 +987,24 @@ static void bt_tick(const char *doc) {
             }
             any_connected = 1;
             btl_set(l, BTL_CONNECTED);
+            /* stream probe: a uhid that stays silent past its grace
+             * window means hogp attached without wiring the notify
+             * path — force a fresh attach, rate-limited */
+            struct hidwatch *hw = hidwatch_get(d.addr);
+            if (hw) {
+                int64_t now = now_ms();
+                hidwatch_refresh(hw, now);
+                if (hw->last_rx && now - hw->last_rx > STREAM_DEAD_MS &&
+                    now - hw->last_heal > STREAM_HEAL_MS) {
+                    fprintf(stderr, "pk-agent: %s attached but no "
+                            "traffic (%llds silent) — fresh attach\n",
+                            l->transport,
+                            (long long)((now - hw->last_rx) / 1000));
+                    hw->last_heal = now;
+                    hw->last_rx = now;   /* grace for the re-attach */
+                    call_noarg(d.path, "Disconnect");
+                }
+            }
             continue;
         }
         /* solicited but never streaming: NEVER remove the device —
@@ -919,6 +1025,8 @@ static void bt_tick(const char *doc) {
             continue;
         }
         if (!d.connected) {
+            struct hidwatch *hw = hidwatch_get(d.addr);
+            if (hw) hidwatch_drop(hw);
             int64_t now = now_ms();
             if (now >= connect_busy_until) {
                 snprintf(connect_busy_path, sizeof(connect_busy_path),
