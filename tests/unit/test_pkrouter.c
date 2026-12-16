@@ -35,7 +35,7 @@ static void setup_default(struct pkrouter *r) {
     struct pkrt_pc *pc = pkrt_pc_add(r, "default", "PC principal");
     pc->usb_owner = 1;
     pc->broadcast = 1;
-    pkrt_ep_add(pc, PKRT_UDP_ZERO, "192.168.2.100:7210");
+    pkrt_ep_add(pc, PKRT_UDP_ZERO, "192.168.1.100:7210");
     snprintf(r->active_pc, sizeof(r->active_pc), "default");
 }
 

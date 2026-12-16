@@ -2,7 +2,7 @@
 
 # Experimental validation — phase 0001
 
-Date: 2026-12-11. Board: Raspberry Pi Pico 2 W, RP2350 revision A2, 4 MiB flash, chip `b77e0f083cf7a174`. UART host: Raspberry Pi Zero aarch64 at `192.168.2.62`, `/dev/serial0 -> ttyAMA0`, 115200 baud.
+Date: 2026-12-11. Board: Raspberry Pi Pico 2 W, RP2350 revision A2, 4 MiB flash, chip `b77e0f083cf7a174`. UART host: Raspberry Pi Zero aarch64 at `<zero-ip>`, `/dev/serial0 -> ttyAMA0`, 115200 baud.
 
 ## Measured results
 

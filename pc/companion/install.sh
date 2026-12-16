@@ -13,7 +13,7 @@ mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
 cp pi-keyboard.svg "$HOME/.local/share/icons/hicolor/scalable/apps/"
 gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 mkdir -p "$HOME/.local/share/applications"
-cp pi-keyboard-companion.desktop "$HOME/.local/share/applications/dev.wozt.pi-keyboard-companion.desktop"
+cp pi-keyboard-companion.desktop "$HOME/.local/share/applications/dev.pikeyboard.companion.desktop"
 rm -f "$HOME/.local/share/applications/pi-keyboard-companion.desktop"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 echo "compagnon installe: menu applications + ~/.local/bin/pi-keyboard-companion"

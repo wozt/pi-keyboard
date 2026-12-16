@@ -5,9 +5,9 @@ Physical input devices are captured on the Zero, routed through a
 declarative patchbay to per-PC transports, and delivered to target
 machines over wired USB, Wi-Fi UDP, BLE HID or USB/IP.
 
-- **Pico 2 W** = wired USB HID bridge: UART reports in, composite USB
-  HID out (NKRO keyboard + consumer + mouse), LED back-channel, A/B
-  update bootloader.
+- **Pico 2 W** = wired USB HID bridge: UART reports in (IRQ ring, 240 MHz),
+  composite USB HID out (NKRO keyboard + consumer + mouse + gamepads),
+  LED back-channel, single-slot update bootloader.
 - **Zero 2 W** = all intelligence: evdev capture, routing/failover,
   all wireless transports, web UI, firmware updater.
 
@@ -15,10 +15,10 @@ See `docs/architecture.md` for the full picture.
 
 ## Transports
 
-`usb-pico` (wired, ~1.5–2 ms) · `udp-zero` (Wi-Fi) · `bt-zero` /
-`bt-pico` (BLE HOGP) · `usbip-virt` / `usbip-real` (real USB device
+`usb-pico` (wired, <1 ms daemon path) · `udp-zero` (Wi-Fi) · `bt-zero` /
+`bt-pico` (BLE HOGP @7.5 ms) · `usbip-virt` / `usbip-real` (real USB device
 over TCP). Switch with Pause+N on the keyboard or `PCTR` on the
-control socket.
+control socket. All transports are functional and verified.
 
 ## Build & flash
 
@@ -31,7 +31,7 @@ control socket.
 On the Zero (`tools/build/build-zero.sh` to compile on-device):
 
 ```sh
-pi-keyboard-flash update build/pico/pk_firmware_0001b.bin
+pi-keyboard-flash update build/pico/pk_firmware_0001a.bin
 pi-keyboard-flash reboot
 ```
 

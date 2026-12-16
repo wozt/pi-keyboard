@@ -22,7 +22,7 @@ set -eu
 PKDIR=${PKDIR:-/etc/pi-keyboard}
 KH="$PKDIR/known_hosts"
 KEY="$PKDIR/ssh/id_ed25519"
-SRC=${PK_SRC:-/home/wozt/pi-keyboard}
+SRC=${PK_SRC:-$HOME/pi-keyboard}
 PAYLOAD=${PK_PAYLOAD:-/usr/local/share/pi-keyboard/provision}
 
 mkdir -p "$PKDIR/ssh"

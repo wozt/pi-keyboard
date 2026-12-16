@@ -1090,7 +1090,7 @@ int main(int argc, char **argv) {
             return 0;
         }
     gtk_window_set_default_icon_name("pi-keyboard");
-    GtkApplication *app = gtk_application_new("dev.wozt.pi-keyboard-companion", G_APPLICATION_DEFAULT_FLAGS);
+    GtkApplication *app = gtk_application_new("dev.pikeyboard.companion", G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
     int rc = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);

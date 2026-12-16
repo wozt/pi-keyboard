@@ -170,7 +170,7 @@ counters, provisioning, activation); real udp pico transport card;
 `/api/picowifi` api. Deployed and md5-verified on the zero (v0004d1).
 
 **Validation state**: path tested end-to-end on real hardware —
-association, dhcp (`192.168.2.164` obtained), udp v2 emission received by
+association, dhcp (`<pc-ip>` obtained), udp v2 emission received by
 pkrecv. Abandoned for hardware instability (see verdict above).
 Daemon redeployed without the experimental code, `udp-pico` endpoints
 disabled, `pico_wifi_enabled=0` in `pkdaemon.conf`.

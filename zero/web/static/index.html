@@ -94,9 +94,9 @@
           <h3>Add a PC — SSH access</h3>
           <div class="svc-row"><span class="nm">Identifier</span><input id="add-id" placeholder="bureau"></div>
           <div class="svc-row"><span class="nm">Name</span><input id="add-name" placeholder="Office PC"></div>
-          <div class="svc-row"><span class="nm">Address</span><input id="add-host" placeholder="192.168.2.10"></div>
+          <div class="svc-row"><span class="nm">Address</span><input id="add-host" placeholder="192.168.1.10"></div>
           <div class="svc-row"><span class="nm">SSH port</span><input id="add-port" value="22" style="width:60px">
-            <span class="nm" style="width:auto">User</span><input id="add-user" placeholder="wozt"></div>
+            <span class="nm" style="width:auto">User</span><input id="add-user" placeholder="user"></div>
           <div class="svc-row">
             <button id="add-scan" class="mini">1. Scan host key</button>
             <span id="add-scan-out" class="hint"></span>
@@ -146,7 +146,7 @@
     <h2>UDP transport — default target</h2>
     <table class="sc-table"><tbody>
       <tr><td>UDP enabled</td><td><select id="net-udp"><option value="1">yes</option><option value="0">no</option></select></td></tr>
-      <tr><td>Target (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.2.100:7210"></td></tr>
+      <tr><td>Target (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.1.100:7210"></td></tr>
     </tbody></table>
     <button id="net-save" class="action">Save</button>
     <span id="net-result"></span>

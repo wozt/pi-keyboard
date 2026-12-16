@@ -3,7 +3,7 @@
 # and systemd unit, enable and start the service.
 set -eu
 
-ZERO_HOST=${ZERO_HOST:-wozt@192.168.2.62}
+ZERO_HOST=${ZERO_HOST:?set ZERO_HOST=user@your-zero-host}
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 
 ssh "$ZERO_HOST" 'mkdir -p pi-keyboard/daemon pi-keyboard/protocol'

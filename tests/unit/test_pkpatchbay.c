@@ -40,8 +40,8 @@ int main(void)
     pad_fn   = pkm_fn_add(&m, "xbox:pad", PKFN_GAMEPAD, xbox, "gamepad") - m.fn;
     CK(m.fn_count == 5, "5 functions");
 
-    int pc1 = pkm_pc_add(&m, "main", "PC principal", "192.168.2.100") - m.pc;
-    int pc2 = pkm_pc_add(&m, "laptop", "Portable", "192.168.2.50") - m.pc;
+    int pc1 = pkm_pc_add(&m, "main", "PC principal", "192.168.1.100") - m.pc;
+    int pc2 = pkm_pc_add(&m, "laptop", "Portable", "192.168.1.50") - m.pc;
     CK(m.pc_count == 2, "2 pcs");
 
     /* --- matrice : acceptations --- */
@@ -60,12 +60,12 @@ int main(void)
     /* --- liaisons logiques --- */
     rc = pkm_link_add(&m, -1, kbd_fn, PKT_USB_PICO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == 0, "kbd→pico→pc1 linked");
-    rc = pkm_link_add(&m, -1, mouse_fn, PKT_UDP_ZERO, pc2, 0, "192.168.2.50:7210", reason, sizeof(reason));
+    rc = pkm_link_add(&m, -1, mouse_fn, PKT_UDP_ZERO, pc2, 0, "192.168.1.50:7210", reason, sizeof(reason));
     CK(rc == 1, "mouse→udp→pc2 linked");
 
     /* one function → one pc: broadcast to a second pc is refused —
      * multi-transport failover groups replace it */
-    rc = pkm_link_add(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, "192.168.2.100:7210", reason, sizeof(reason));
+    rc = pkm_link_add(&m, -1, lk, PKT_UDP_ZERO, pc1, 0, "192.168.1.100:7210", reason, sizeof(reason));
     CK(rc == 2, "logi:kbd→pc1");
     rc = pkm_link_validate(&m, -1, lk, PKT_UDP_ZERO, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP_INJECT, "logi:kbd→pc2 refused (one pc per fn)");
@@ -88,18 +88,18 @@ int main(void)
      * allowed (the engine emits on one transport at a time) */
     rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, "", reason, sizeof(reason));
     CK(rc == PKL_OK, "kbd→udp→pc1 accepted (failover group)");
-    rc = pkm_link_add(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, "192.168.2.100:7210", reason, sizeof(reason));
+    rc = pkm_link_add(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0, "192.168.1.100:7210", reason, sizeof(reason));
     CK(rc == 3, "kbd→udp→pc1 added");
     /* double injection: same fn to a second pc — refused */
     rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP_INJECT, "kbd→pc2 refused (one pc per source)");
     /* exact duplicate refused — same transport+pc+target */
     rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0,
-                           "192.168.2.100:7210", reason, sizeof(reason));
+                           "192.168.1.100:7210", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP, "kbd→udp→pc1 twice → refused");
     /* same transport + pc, different target = another instance → allowed */
     rc = pkm_link_validate(&m, -1, kbd_fn, PKT_UDP_ZERO, pc1, 0,
-                           "192.168.2.100:7211", reason, sizeof(reason));
+                           "192.168.1.100:7211", reason, sizeof(reason));
     CK(rc == PKL_OK, "kbd→udp→pc1 other port = instance ok");
 
     /* exclusive real export */
@@ -169,7 +169,7 @@ int main(void)
     rc = pkm_agg_input_add(&m, pads_i, pad_fn, reason, sizeof(reason));
     CK(rc >= 0, "gamepad input accepted by gamepad aggregator");
     rc = pkm_agg_link_add(&m, pads_i, PKT_UDP_ZERO, pc2, 0,
-                          "192.168.2.50:7210", 1, reason, sizeof(reason));
+                          "192.168.1.50:7210", 1, reason, sizeof(reason));
     CK(rc >= 0, "gamepad aggregator→udp accepted");
     rc = pkm_agg_link_validate(&m, pads_i, PKT_USB_PICO, pc2, 0, "", reason, sizeof(reason));
     CK(rc == PKL_OK, "gamepad aggregator→Pico accepted");
@@ -183,8 +183,8 @@ int main(void)
     int mf2 = pkm_fn_add(&m2, "logi:mouse", PKFN_MOUSE, mo2, "mouse") - m2.fn;
     int gp2 = pkm_dev_add(&m2, "xbox", "1-1.2", PKDEV_PROPRIETARY, 0x045e, 0x0b12, "Xbox") - m2.dev;
     int gf2 = pkm_fn_add(&m2, "xbox:gamepad", PKFN_GAMEPAD, gp2, "gamepad") - m2.fn;
-    int p2a = pkm_pc_add(&m2, "main", "Principal", "192.168.2.100") - m2.pc;
-    int p2b = pkm_pc_add(&m2, "lap", "Portable", "192.168.2.50") - m2.pc;
+    int p2a = pkm_pc_add(&m2, "main", "Principal", "192.168.1.100") - m2.pc;
+    int p2b = pkm_pc_add(&m2, "lap", "Portable", "192.168.1.50") - m2.pc;
     struct pkagg *ag = pkm_agg_add(&m2, "compat", "Migrated", PKAGG_HID_COMPOSITE, 1, 0);
     int agi = (int)(ag - m2.agg);
     /* wildcard: all functions accepted by the profile */
@@ -202,15 +202,15 @@ int main(void)
      * a link toward a different pc on the same agg is refused */
     rc = pkm_agg_link_add(&m2, agi, PKT_USB_PICO, p2a, 0, "", 0, reason, sizeof(reason));
     CK(rc >= 0, "agg→pico→pc1");
-    rc = pkm_agg_link_add(&m2, agi, PKT_UDP_ZERO, p2a, 0, "192.168.2.100:7210", 0, reason, sizeof(reason));
+    rc = pkm_agg_link_add(&m2, agi, PKT_UDP_ZERO, p2a, 0, "192.168.1.100:7210", 0, reason, sizeof(reason));
     CK(rc >= 0, "agg→udp→pc1 same pc accepted");
     rc = pkm_agg_link_add(&m2, agi, PKT_BT_ZERO, p2a, 0, "", 0, reason, sizeof(reason));
     CK(rc >= 0, "agg→bt→pc1 same pc accepted");
     rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2a, 0,
-                               "192.168.2.100:7210", reason, sizeof(reason));
+                               "192.168.1.100:7210", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP, "agg→udp→pc1 twice refused");
     rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2a, 0,
-                               "192.168.2.100:7211", reason, sizeof(reason));
+                               "192.168.1.100:7211", reason, sizeof(reason));
     CK(rc == PKL_OK, "agg→udp→pc1 other port = instance ok");
     rc = pkm_agg_link_validate(&m2, agi, PKT_UDP_ZERO, p2b, 0, "", reason, sizeof(reason));
     CK(rc == PKL_ERR_DUP_INJECT, "agg→pc2 refused (one pc per agg)");
@@ -220,7 +220,7 @@ int main(void)
     int ag2i = (int)(ag2 - m2.agg);
     rc = pkm_agg_input_add(&m2, ag2i, PKM_FN_WILDCARD, reason, sizeof(reason));
     CK(rc >= 0, "agg2 wildcard accepted");
-    rc = pkm_agg_link_add(&m2, ag2i, PKT_UDP_ZERO, p2b, 0, "192.168.2.50:7210", 0, reason, sizeof(reason));
+    rc = pkm_agg_link_add(&m2, ag2i, PKT_UDP_ZERO, p2b, 0, "192.168.1.50:7210", 0, reason, sizeof(reason));
     CK(rc >= 0, "agg2→udp→pc2 accepted");
 
     struct pkm_env env = { .usb_owner_pc = p2a, .usb_healthy = 1,
@@ -280,7 +280,7 @@ int main(void)
     /* aggregator with no effective input → unavailable links */
     struct pkagg *empty = pkm_agg_add(&m2, "vide", "Vide", PKAGG_KEYBOARD, 1, 0);
     int ei = (int)(empty - m2.agg);
-    rc = pkm_agg_link_add(&m2, ei, PKT_UDP_ZERO, p2a, 0, "192.168.2.100:7210", 0,
+    rc = pkm_agg_link_add(&m2, ei, PKT_UDP_ZERO, p2a, 0, "192.168.1.100:7210", 0,
                           reason, sizeof(reason));
     CK(rc >= 0, "empty agg→udp allowed at config");
     pkm_project(&m2, &env);

@@ -8,9 +8,9 @@ being discoverable and stopped connecting entirely:
 
 - `hcitool -i hci0 inq` on debian-pc: zero results (the Pico does not
   respond to inquiry).
-- `hcitool cc 2C:CF:67:DD:39:E4`: `Input/output error` (page timeout).
+- `hcitool cc 2C:CF:67:xx:xx:xx`: `Input/output error` (page timeout).
 - btmon on the PC during the Pico's dial loop: no inbound connection
-  attempts from `2C:CF:67:DD:39:E4` at all.
+  attempts from `2C:CF:67:xx:xx:xx` at all.
 - Pico-side diag (`GET_STATUS`): `btp_diag=0x17` (want_armed, stack
   inited, armed, hci_working all true), `ev=0x6e`
   (HCI_EVENT_TRANSPORT_PACKET_SENT — outgoing packets flow), a forced
@@ -25,7 +25,7 @@ being discoverable and stopped connecting entirely:
   (diag counters + `disc_until_ms` flag confirm the discoverable window
   is open per `hci_stack->discoverable`).
 - **PC adapter**: bluez on debian-pc issues real HCI Inquiry commands
-  and successfully pages the Zero's radio (`B8:27:EB:FF:BC:77`).
+  and successfully pages the Zero's radio (`B8:27:EB:xx:xx:xx`).
   A `power off/on` cycle on the adapter was needed once — it had its
   own wedge returning empty inquiries.
 - **Software reset**: `pkflash reboot` and full firmware reflash do
@@ -85,7 +85,7 @@ without changing the Pico bootloader or its USB HID configuration:
   `HCI_STATE_WORKING`, but forced `Write_Scan_Enable(3)` still read back
   zero. No HCI hardware-error or vendor event was reported.
 - On debian-pc, inquiry still found no Pico and a privileged direct page
-  to `2C:CF:67:DD:39:E4` failed with `Input/output error`; the same host
+  to `2C:CF:67:xx:xx:xx` failed with `Input/output error`; the same host
   continued to discover other nearby devices.
 - A subsequent manual Pico reboot reproduced the same sequence from a
   cold controller: the radio reached `HCI_STATE_WORKING`, `HCI_Reset`

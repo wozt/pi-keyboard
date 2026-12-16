@@ -19,7 +19,7 @@ validated on hardware, then the Python components removed.
 | `common/sha256/` | C | hash for updater and web auth |
 | `*.sh` scripts | shell | build/install only |
 
-## Installation (system paths, no more /home/wozt hardcoding)
+## Installation (system paths, no more /home/<user> hardcoding)
 
 - `/usr/local/bin/pkweb`, `/usr/local/bin/pkflash`,
   `/usr/local/bin/pi-keyboard-flash` (shell wrapper),

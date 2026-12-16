@@ -28,16 +28,47 @@ PC side: pk-agent (pairing/attach healer) + pkrecv
 
 | Transport | Path | Status | Notes |
 |---|---|---|---|
-| `usb-pico` | UART→Pico→USB | production | ~1.5–2 ms end-to-end median |
-| `udp-zero` | Wi-Fi UDP :7210 | production | PK02 full-state frames, idempotent |
-| `bt-zero` | pkbt ↔ BlueZ peripheral | production | HOGP, needs `ExchangeMTU=513` + patched PC bluetoothd (`pc/bluez/`) |
-| `bt-pico` | UART→core1 btstack | production | HOGP, bonds are RAM-only |
-| `usbip-virt` | configfs gadget→VUDC→usbipd | validated bench | real USB device on the PC (`docs/usbip.md`) |
-| `usbip-real` | `usbip bind` whole device | validated bench | exclusivity rules in patchbay |
+| `usb-pico` | UART→Pico→USB | functional | 1 ms poll floor; IRQ uart rx, deltas accumulated (never lost) |
+| `udp-zero` | Wi-Fi UDP :7210 | functional | PK02 full-state frames, idempotent |
+| `bt-zero` | pkbt ↔ BlueZ peripheral | functional | HOGP @7.5 ms conn interval, unbatched notifies; needs `ExchangeMTU=513` + patched PC bluetoothd (`pc/bluez/`) |
+| `bt-pico` | UART→core1 btstack | functional | HOGP, bonds are RAM-only |
+| `usbip-virt` | configfs gadget→VUDC→usbipd | functional (bench) | real USB device on the PC (`docs/usbip.md`) |
+| `usbip-real` | `usbip bind` whole device | functional (bench) | exclusivity rules in patchbay |
 
 Failover policy: automatic promotion only between `usb`/`udp`; `bt` and
 `usbip` are reachable by explicit selection (PCTR / Pause+N) and never
 auto-promoted.
+
+## Latency engineering
+
+The input path is kept at its physical floors; each layer was measured
+and hardened:
+
+- **Zero daemon** — `SCHED_FIFO` prio 50 (systemd unit), so housekeeping
+  (web polls, graph rebuilds, health evals) can never preempt the
+  evdev→UART loop. The USB sysfs inventory is cached and only rebuilt
+  on hotplug/mutations/30 s staleness — it used to cost ~2.3 ms per
+  recompile and per dashboard poll. `TIMED` instrumentation logs any
+  loop section >2 ms to the journal (`pkdaemon: stall …`).
+- **Zero SoC** — `arm_freq=1300` + `over_voltage=4` in
+  `/boot/firmware/config.txt` (Zero 2 W, quad A53).
+- **UART link** — 2 Mbaud; pico RX is IRQ-driven into a 2 KiB ring
+  (`pk_uart.c`) so the 32-byte hardware FIFO can never overflow during
+  loop stalls (was the source of `rx_errors`/lost deltas).
+- **Pico firmware** — 240 MHz (`vreg 1.20 V`); relative mouse deltas are
+  accumulated and chunked at ±127 per report — nothing is ever dropped.
+  Mouse emits first when several HID kinds are dirty on the same poll.
+- **USB gadget** — `bInterval=1` (1 ms floor) on keyboard/mouse/consumer;
+  gamepads poll at 4 ms so the hub TT can't dilute the mouse.
+- **BLE** — PC pushes `lecup` for 7.5 ms interval (BLE floor) and no
+  longer advertises `NFY_MULTI`, so server notifications are sent
+  immediately instead of being batched for 10 ms (`pc/bluez/` patches:
+  hog-lib multi-notify demux + input queue + retry on transient GATT
+  errors).
+
+Floors: USB FS frame = 1 ms; BLE conn interval min = 7.5 ms. The
+end-to-end path adds <3 ms worst case on top of the source device's
+own report rate.
 
 ## Routing model
 
