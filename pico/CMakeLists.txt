@@ -100,6 +100,16 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     # rom_pick_ab_partition() exige un IMAGE_DEF "verified" (sinon
     # BOOTROM_ERROR_NOT_FOUND): ajoute un hash SHA-256 comme l'exemple OTA
     pico_hash_binary(${target})
+    # l'app vit a l'offset 0x10000 (slot unique, saut vector-table du
+    # bootloader — pas de chain bootrom): on la link a son adresse reelle.
+    # le path override doit preceder celui genere par le sdk pour gagner.
+    get_target_property(_ld_paths ${target} PICO_TARGET_LINKER_SCRIPT_OVERRIDE_PATHS)
+    if(NOT _ld_paths)
+        set(_ld_paths "")
+    endif()
+    set_target_properties(${target} PROPERTIES
+        PICO_TARGET_LINKER_SCRIPT_OVERRIDE_PATHS "${CMAKE_CURRENT_LIST_DIR}/linker_app;${_ld_paths}")
+    pico_add_linker_script_override_path(${target} ${CMAKE_CURRENT_LIST_DIR}/linker_app FILES pico_flash_region.ld)
     pico_add_extra_outputs(${target})
 endfunction()
 

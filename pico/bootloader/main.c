@@ -18,7 +18,11 @@
 
 #define BOOTLOADER_VERSION "PI-KEYBOARD-BOOT 0001"
 #define BOOT_WINDOW_MS 700u
-#define PARTITION_A 0u
+/* single app slot: the image sits right after the bootloader and below
+ * the boot-control block. no partition table, no a/b pick — every boot
+ * chains this fixed region, updates always rewrite it. */
+#define PK_APP_BASE 0x00010000u
+#define PK_APP_SIZE (PK_BOOT_CONTROL_OFFSET - PK_APP_BASE)
 #define WORKAREA_SIZE 4096u
 #define UPDATE_MAX_IMAGE_SIZE (1536u * 1024u)
 
@@ -37,9 +41,7 @@ typedef struct {
 
 static update_state_t update_state;
 static bool update_mode;
-static bool reboot_pending;
 static bool reboot_normal_pending;
-static uint32_t reboot_update_base;
 static uint32_t tx_frames;
 static uint32_t rx_crc_errors;
 static uint32_t rx_frames;
@@ -68,71 +70,54 @@ static int flash_op(uint32_t op, uintptr_t addr, uint32_t size, uint8_t *buf) {
     return rom_flash_op(flags, addr, size, buf);
 }
 
-static bool partition_location(uint partition, uint32_t *storage_start, uint32_t *storage_size) {
-    uint32_t info[3] = {0};
-    int rc = rom_get_partition_table_info(info, 3,
-        PT_INFO_PARTITION_LOCATION_AND_FLAGS | PT_INFO_SINGLE_PARTITION | (partition << 24));
-    if (rc < 0) return false;
-    uint16_t first_sector = (uint16_t)((info[1] & PICOBIN_PARTITION_LOCATION_FIRST_SECTOR_BITS) >> PICOBIN_PARTITION_LOCATION_FIRST_SECTOR_LSB);
-    uint16_t last_sector = (uint16_t)((info[1] & PICOBIN_PARTITION_LOCATION_LAST_SECTOR_BITS) >> PICOBIN_PARTITION_LOCATION_LAST_SECTOR_LSB);
-    if (last_sector < first_sector) return false;
-    *storage_start = (uint32_t)first_sector * 4096u;
-    *storage_size = ((uint32_t)last_sector + 1u) * 4096u - *storage_start;
+/* the app image is linked at PK_APP_BASE (its real storage address),
+ * so no bootrom chain/partition pick is needed: a plain vector-table
+ * handoff starts it. sanity-check SP + reset vector first — a bad or
+ * half-written image falls back to update mode instead of jumping
+ * into garbage. */
+static bool app_image_present(void) {
+    const uint32_t *vt = (const uint32_t *)(XIP_BASE + PK_APP_BASE);
+    uint32_t sp = vt[0];
+    uint32_t reset = vt[1];
+    if (sp < 0x20000000u || sp > 0x20082000u || (sp & 3u)) return false;
+    if (reset < XIP_BASE + PK_APP_BASE ||
+        reset >= XIP_BASE + PK_APP_BASE + PK_APP_SIZE || !(reset & 1u))
+        return false;
     return true;
 }
 
-static int choose_existing_boot_partition(void) {
-    return rom_pick_ab_partition_during_update((uint32_t *)boot_workarea, sizeof(boot_workarea), PARTITION_A);
-}
-
-static uint8_t choose_update_partition(int8_t active_slot) {
-    if (active_slot == 0) return 1;
-    if (active_slot == 1) return 0;
-    int existing = choose_existing_boot_partition();
-    if (existing == 0) return 1;
-    if (existing == 1) return 0;
-    return 0;
-}
-
-/* rom_chain_image only returns when the chain has failed, so a failure
- * leaves the bootloader in control and the other partition can be tried. */
-static void try_chain_partition(int partition, uint32_t flash_update_base) {
-    uint32_t start = 0;
-    uint32_t size = 0;
-    if (chain_attempts < 2) last_chain_part[chain_attempts] = (int8_t)partition;
-    if (!partition_location((uint)partition, &start, &size)) {
-        if (chain_attempts < 2) last_chain_rc[chain_attempts] = -1000;
+static void try_chain_app(void) {
+    watchdog_hw->scratch[7] = 0x4b434800u | (uint32_t)chain_attempts;
+    if (chain_attempts < 2) last_chain_part[chain_attempts] = 0;
+    if (!app_image_present()) {
+        watchdog_hw->scratch[7] = 0x4b4340e9u;
+        if (chain_attempts < 2) last_chain_rc[chain_attempts] = -1001;
         chain_attempts++;
         return;
     }
-    uint32_t region_base = XIP_BASE + start;
-    if (flash_update_base == region_base) region_base = (uint32_t)(-(int32_t)region_base);
-    memset(boot_workarea, 0, sizeof(boot_workarea));
-    watchdog_hw->scratch[7] = 0x4b434800u | ((uint32_t)(uint8_t)partition << 8) |
-                              (uint32_t)chain_attempts;
-    int rc = rom_chain_image(boot_workarea, sizeof(boot_workarea), region_base, size);
-    watchdog_hw->scratch[7] = 0x4b434000u | ((uint32_t)(uint8_t)partition << 8) |
-                              ((uint32_t)(uint8_t)-rc << 16);
-    if (chain_attempts < 2) last_chain_rc[chain_attempts] = rc;
+    if (chain_attempts < 2) last_chain_rc[chain_attempts] = 0;
     chain_attempts++;
+    uint32_t sp = *(const uint32_t *)(XIP_BASE + PK_APP_BASE);
+    uint32_t entry = *(const uint32_t *)(XIP_BASE + PK_APP_BASE + 4u);
+    scb_hw->vtor = XIP_BASE + PK_APP_BASE;
+    __asm volatile(
+        "cpsid i\n"
+        "msr msp, %0\n"
+        "bx %1\n"
+        :
+        : "r"(sp), "r"(entry)
+        : "memory");
+    __builtin_unreachable();
 }
 
 static bool chain_to_application(void) {
     boot_info_t boot_info;
     memset(&boot_info, 0, sizeof(boot_info));
     rom_get_boot_info(&boot_info);
-    uint32_t flash_update_base = 0;
     if (rom_get_last_boot_type() == BOOT_TYPE_FLASH_UPDATE) {
-        flash_update_base = boot_info.reboot_params[0];
+        last_flash_update_base = boot_info.reboot_params[0];
     }
-    last_flash_update_base = flash_update_base;
-    int partition = rom_pick_ab_partition_during_update((uint32_t *)boot_workarea, sizeof(boot_workarea), PARTITION_A);
-    last_pick_rc = partition;
-    if (partition < 0 || partition > 1) return false;
-    try_chain_partition(partition, flash_update_base);
-    /* first choice failed (corrupt, interrupted update, invalid image):
-     * fall back to the other A/B partition before giving up */
-    try_chain_partition(partition == 0 ? 1 : 0, flash_update_base);
+    try_chain_app();
     return false;
 }
 
@@ -221,7 +206,11 @@ static bool image_marker_present(const uint8_t *data, size_t len) {
     uint32_t sp = pk_get_u32le(data);
     uint32_t reset = pk_get_u32le(data + 4);
     if (sp < 0x20000000u || sp > 0x20082000u || (sp & 3u)) return false;
-    if ((reset & 0xff000001u) != 0x10000001u) return false;
+    /* the slot image is linked at PK_APP_BASE — its reset vector must
+     * land inside the slot */
+    if (reset < XIP_BASE + PK_APP_BASE ||
+        reset >= XIP_BASE + PK_APP_BASE + PK_APP_SIZE || !(reset & 1u))
+        return false;
     for (size_t i = 8; i + 4 <= len; i += 4) {
         if (pk_get_u32le(data + i) == PICOBIN_BLOCK_MARKER_START) return true;
     }
@@ -236,20 +225,17 @@ static void abort_update(void) {
 static bool begin_update(const uint8_t *payload, uint16_t len, int8_t control_active_slot) {
     if (len != 36) return false;
     abort_update();
+    (void)control_active_slot;
     uint32_t total_size = pk_get_u32le(payload);
     if (total_size < 256u || total_size > UPDATE_MAX_IMAGE_SIZE) return false;
-    uint8_t target = choose_update_partition(control_active_slot);
-    uint32_t start = 0;
-    uint32_t size = 0;
-    if (!partition_location(target, &start, &size)) return false;
-    if (total_size > size) return false;
-    update_state.target_partition = target;
-    update_state.storage_start = start;
-    update_state.storage_size = size;
+    if (total_size > PK_APP_SIZE) return false;
+    update_state.target_partition = 0;
+    update_state.storage_start = PK_APP_BASE;
+    update_state.storage_size = PK_APP_SIZE;
     update_state.total_size = total_size;
     memcpy(update_state.expected_sha, payload + 4, 32);
     uint32_t erase_size = (total_size + 4095u) & ~4095u;
-    if (flash_op(CFLASH_OP_VALUE_ERASE, XIP_BASE + start, erase_size, NULL) != 0) {
+    if (flash_op(CFLASH_OP_VALUE_ERASE, XIP_BASE + PK_APP_BASE, erase_size, NULL) != 0) {
         memset(&update_state, 0, sizeof(update_state));
         return false;
     }
@@ -260,7 +246,6 @@ static bool begin_update(const uint8_t *payload, uint16_t len, int8_t control_ac
     }
     update_state.active = true;
     update_mode = true;
-    reboot_update_base = XIP_BASE + start;
     return true;
 }
 
@@ -297,8 +282,9 @@ static bool finish_update(void) {
     uint32_t total = update_state.total_size;
     update_state.active = false;
     if (!ok) return false;
-    reboot_update_base = XIP_BASE + update_state.storage_start;
-    reboot_pending = true;
+    /* normal reboot: the next boot's window ends in the vector jump —
+     * no flash-update bootrom path needed for a single slot */
+    reboot_normal_pending = true;
     (void)target;
     (void)total;
     return true;
@@ -412,9 +398,8 @@ int main(void) {
 
     int pt_rc = rom_load_partition_table(boot_workarea, sizeof(boot_workarea), false);
     last_pt_rc = pt_rc;
-    if (pt_rc < 0 && pt_rc != BOOTROM_ERROR_INVALID_STATE) {
-        update_mode = true;
-    }
+    /* a missing/corrupt partition table is expected now — the app slot
+     * is a fixed region, so the boot must never depend on the PT */
 
     uint32_t request = 0;
     uint32_t control_sequence = 0;
@@ -446,23 +431,24 @@ int main(void) {
     }
 
     if (!update_mode) {
+        /* arm the watchdog before chaining: if rom_chain_image wedges
+         * (e.g. chaining a TBYB image outside a flash-update boot) or
+         * the application dies before its own watchdog_enable, the
+         * reset brings us back here instead of leaving the chip
+         * silent until a power cycle */
+        watchdog_enable(8000, true);
         if (!chain_to_application()) {
             update_mode = true;
         }
+    } else {
+        watchdog_enable(8000, true);
     }
 
     update_mode = true;
-    watchdog_enable(8000, true);
     for (;;) {
         watchdog_update();
         pk_uart_pump(&parser);
         pk_status_led_task(update_state.active ? PK_LED_UPDATE_FAST : PK_LED_OFF);
-        if (reboot_pending) {
-            uart_tx_wait_blocking(uart0);
-            sleep_ms(30);
-            rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS,
-                       20, reboot_update_base, 0);
-        }
         if (reboot_normal_pending) {
             uart_tx_wait_blocking(uart0);
             sleep_ms(30);
