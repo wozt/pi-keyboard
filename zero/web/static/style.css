@@ -247,20 +247,20 @@ pre.probe-out { background:#10141d; border:1px solid #2a3040; border-radius:6px;
  * by text labels and line styles, never the only signal. */
 /* state = halo; the border keeps the node's own color (--trc =
  * transport color on transport boxes, state hue elsewhere) */
-.pb-node.hl-sel { border-color:var(--trc,#4ecb8d); box-shadow:0 0 16px 2px #4ecb8dcc; }
-.pb-node.hl-pending { border-color:var(--trc,#f0932b); box-shadow:0 0 16px 2px #f0932bcc; }
-.pb-node.hl-conn { border-color:var(--trc,#eab543); box-shadow:0 0 16px 2px #eab543cc; }
-.pb-node.hl-live { border-color:var(--trc,#e8c547); box-shadow:0 0 20px 3px #e8c547dd; }
-.pb-node.hl-real { border-color:var(--trc,#ff5c9e); box-shadow:0 0 20px 3px #ff5c9edd; }
+.pb-node.hl-sel { border-color:var(--trc,#4ecb8d); box-shadow:0 0 9px 1px #4ecb8dcc; }
+.pb-node.hl-pending { border-color:var(--trc,#f0932b); box-shadow:0 0 9px 1px #f0932bcc; }
+.pb-node.hl-conn { border-color:var(--trc,#eab543); box-shadow:0 0 9px 1px #eab543cc; }
+.pb-node.hl-live { border-color:var(--trc,#e8c547); box-shadow:0 0 11px 2px #e8c547dd; }
+.pb-node.hl-real { border-color:var(--trc,#ff5c9e); box-shadow:0 0 11px 2px #ff5c9edd; }
 .pb-node.hl-off { opacity:.65; }
-.pb-cable.hl-sel { filter:drop-shadow(0 0 3px #4ecb8d) drop-shadow(0 0 9px #4ecb8d); }
+.pb-cable.hl-sel { filter:drop-shadow(0 0 2px #4ecb8d) drop-shadow(0 0 5px #4ecb8d); }
 .pb-cable.hl-pending { stroke:#f0932b; stroke-dasharray:7 5;
-  filter:drop-shadow(0 0 8px #f0932b); }
+  filter:drop-shadow(0 0 4px #f0932b); }
 .pb-cable.hl-conn { stroke:#eab543; stroke-dasharray:7 5;
-  filter:drop-shadow(0 0 8px #eab543); }
-.pb-cable.hl-live { filter:drop-shadow(0 0 3px #e8c547) drop-shadow(0 0 11px #e8c547); }
+  filter:drop-shadow(0 0 4px #eab543); }
+.pb-cable.hl-live { filter:drop-shadow(0 0 2px #e8c547) drop-shadow(0 0 6px #e8c547); }
 .pb-cable.hl-real { stroke:#ff5c9e; stroke-width:4.5;
-  filter:drop-shadow(0 0 3px #ff5c9e) drop-shadow(0 0 9px #ff5c9e); }
+  filter:drop-shadow(0 0 2px #ff5c9e) drop-shadow(0 0 5px #ff5c9e); }
 .pb-cable.hl-off { stroke:#3a4256; stroke-dasharray:6 4; }
 .pb-port.hl-sel { border-color:#4ecb8d; background:#173a28; }
 .pb-port.hl-pending { border-color:#f0932b; background:#3a2a14; }
