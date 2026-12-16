@@ -474,6 +474,40 @@ static int find_dev(const char *want_name, const char *want_addr,
     return nmatch > 1 ? -1 : found;
 }
 
+/* hogp health: a uhid device bound to this remote's bdaddr means the
+ * attach completed (report map parsed, device created). connected +
+ * resolved with no uhid means the attach silently failed — the link
+ * looks alive but bluez drops every notification. dbus Notifying is
+ * NOT usable here: it only tracks external dbus notify sessions,
+ * hogp's internal subscriptions never set it */
+static int hid_streaming(const char *remote_addr) {
+    if (!remote_addr[0]) return 0;
+    GDir *dir = g_dir_open("/sys/bus/hid/devices", 0, NULL);
+    if (!dir) return 1;             /* can't tell — don't heal on a lie */
+    const gchar *e;
+    int yes = 0;
+    while ((e = g_dir_read_name(dir))) {
+        char p[300], buf[4096];
+        snprintf(p, sizeof(p), "/sys/bus/hid/devices/%s/uevent", e);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        if (!n) continue;
+        buf[n] = 0;
+        char *u = strstr(buf, "\nHID_UNIQ=");
+        if (!u && !strncmp(buf, "HID_UNIQ=", 9)) u = buf - 1;
+        if (u) {
+            u += 10;
+            char uniq[32] = {0};
+            sscanf(u, "%31[^\r\n]", uniq);
+            if (!strcasecmp(uniq, remote_addr)) { yes = 1; break; }
+        }
+    }
+    g_dir_close(dir);
+    return yes;
+}
+
 static void call_noarg(const char *path, const char *method) {
     GError *err = NULL;
     GVariant *r = g_dbus_connection_call_sync(
@@ -857,7 +891,7 @@ static void bt_tick(const char *doc) {
             prop_set_bool(d.path, "org.bluez.Device1", "Trusted", TRUE);
             fprintf(stderr, "pk-agent: trusted %s\n", d.path);
         }
-        if (d.connected && d.resolved) {
+        if (d.connected && d.resolved && hid_streaming(d.addr)) {
             strike_clear(d.path);
             if (!strcasecmp(connect_busy_path, d.path)) {
                 connect_busy_until = 0;
@@ -876,8 +910,9 @@ static void bt_tick(const char *doc) {
          * which overwrites the bond in place on both sides. */
         int si = strike_get(d.path);
         if (si >= 0 && ++strike_v[si].n >= STALE_STRIKES) {
-            fprintf(stderr, "pk-agent: %s paired but never resolves "
-                    "(%d ticks) — reconnecting\n", l->transport, strike_v[si].n);
+            fprintf(stderr, "pk-agent: %s paired but never streams "
+                    "(conn=%d res=%d, %d ticks) — reconnecting\n",
+                    l->transport, d.connected, d.resolved, strike_v[si].n);
             strike_clear(d.path);
             btl_set(l, BTL_ERROR);
             if (d.connected) call_noarg(d.path, "Disconnect");
