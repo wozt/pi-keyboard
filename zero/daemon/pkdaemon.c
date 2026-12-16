@@ -351,6 +351,18 @@ static uint64_t now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
+/* stall instrumentation: any loop section slower than PKD_STALL_US is
+ * logged with its name — locates what freezes the evdev->uart path */
+#define PKD_STALL_US 2000
+#define TIMED(name, expr) do { \
+    uint64_t t0_ = now_us(); \
+    expr; \
+    uint64_t d_ = now_us() - t0_; \
+    if (d_ > PKD_STALL_US) \
+        fprintf(stderr, "pkdaemon: stall %s %lluus\n", \
+                name, (unsigned long long)d_); \
+} while (0)
+
 /* ---------- UART ---------- */
 
 static speed_t baud_constant(uint32_t baud) {
@@ -3936,9 +3948,10 @@ static void engine_recompile(void) {
     struct eng_out prev_out[ENG_MAX_OUT];
     int prev_out_count = eng_out_count;
     memcpy(prev_out, eng_out, sizeof(prev_out));
+    uint64_t r0_ = now_us();
     eng_valid = false;
     eng_out_count = 0;
-    graph_build_current(&eng_model, &st);
+    TIMED("recompile:graph", graph_build_current(&eng_model, &st));
     struct pkmodel *m = &eng_model;
 
     struct pkm_env env = {
@@ -4168,10 +4181,12 @@ static void engine_recompile(void) {
     /* the decisions are settled — assert the bt adapter's power:
      * up when a bt link is solicited on the selected pc, off else */
     gp_count_sync();
-    bt_solicit_sync();
-    btp_solicit_sync();
-    uv_solicit_sync();
-    usb_id_sync();
+    TIMED("recompile:solicit", {
+        bt_solicit_sync();
+        btp_solicit_sync();
+        uv_solicit_sync();
+        usb_id_sync();
+    });
     /* usbip-real: a wired dev link exports the whole device — the
      * armed busid is bound to usbip-host (reset-surviving retries
      * inside pkuv). NEVER a captured input: the model already
@@ -4197,6 +4212,10 @@ static void engine_recompile(void) {
         }
         uvr_wanted(uvr_master ? want : NULL);
     }
+    uint64_t rd_ = now_us() - r0_;
+    if (rd_ > PKD_STALL_US)
+        fprintf(stderr, "pkdaemon: stall recompile %lluus\n",
+                (unsigned long long)rd_);
 }
 
 /* ---------- usb-pico identity + presence ----------
@@ -5492,39 +5511,40 @@ int main(int argc, char **argv) {
         for (int i = 0; i < n; i++) {
             uint32_t tag = events[i].data.u32;
             if (tag == 0x200) {
-                uart_read_available();
+                TIMED("uart-rx", uart_read_available());
                 continue;
             }
             if (tag == 0x400) {
-                control_accept();
+                TIMED("ctl-accept", control_accept());
                 continue;
             }
             if (tag == 0x500) {
-                hotplug_pump();
+                TIMED("hotplug", hotplug_pump());
                 continue;
             }
             if ((tag & 0x300) == 0x300) {
-                control_client_io((int)(tag & 0xff));
+                TIMED("ctl-io", control_client_io((int)(tag & 0xff)));
                 continue;
             }
             if ((tag & 0x600) == 0x600) {
-                udp_recv_ack((int)(tag & 0xff));
+                TIMED("udp-ack", udp_recv_ack((int)(tag & 0xff)));
                 continue;
             }
             if (tag == 0x700) {
-                discovery_pump();
+                TIMED("discovery", discovery_pump());
                 continue;
             }
             if (tag == 0x800) {
-                bt_client_io();
+                TIMED("bt-client", bt_client_io());
                 continue;
             }
             if (tag == 0x900) {
-                caps_pump();
+                TIMED("caps", caps_pump());
                 continue;
             }
             int idx = (int)(tag & 0xff);
             if (idx >= PKD_MAX_INPUTS || inputs[idx].fd < 0) continue;
+            uint64_t in0_ = now_us();
             struct input_event iev[32];
             bool dead = false;
             for (;;) {
@@ -5567,10 +5587,14 @@ int main(int argc, char **argv) {
                 }
             }
             if (dead) input_forget(epoll_fd, idx);
+            uint64_t ind_ = now_us() - in0_;
+            if (ind_ > PKD_STALL_US)
+                fprintf(stderr, "pkdaemon: stall input:%s %lluus\n",
+                        inputs[idx].name, (unsigned long long)ind_);
         }
         /* pico telemetry (web "usb bridge" card): light status every
          * 5 s — the uart is shared with the hid path, low cadence */
-        {
+        TIMED("telemetry", {
             static uint64_t last_pico_status_ms;
             uint64_t now_ms_q = route_now_ms();
             if (now_ms_q - last_pico_status_ms > 5000) {
@@ -5598,12 +5622,12 @@ int main(int argc, char **argv) {
                     btp_push_up();
                 }
             }
-        }
-        udp_health_evaluate();
-        backend_health_enforce();
+        });
+        TIMED("udp-health", udp_health_evaluate());
+        TIMED("be-health", backend_health_enforce());
         /* a health transition (usb, udp/bt endpoint) changes the
          * projection: recompile to activate fallbacks */
-        {
+        TIMED("health-sig", {
             static uint8_t health_sig[PKRT_MAX_PCS * PKRT_MAX_EPS + 3];
             uint8_t sig[sizeof(health_sig)];
             int n = 0;
@@ -5619,16 +5643,16 @@ int main(int argc, char **argv) {
                 memcpy(health_sig, sig, sizeof(sig));
                 engine_recompile();
             }
-        }
-        bt_client_connect();   /* no-op if connected or recently attempted */
+        });
+        TIMED("bt-connect", bt_client_connect());   /* no-op if connected or recently attempted */
         /* keyboards that never emit the Pause release event would otherwise
          * leave the modifier latched forever: expire it after 2s of silence.
          * Repeat events keep it alive while genuinely held on sane hardware. */
         if (pause_held && now_us() - pause_last_event_us > 2000000ull) {
             pause_held = false;
         }
-        flush_reports();
-        txbuf_drain();
+        TIMED("flush", flush_reports());
+        TIMED("txbuf", txbuf_drain());
 
         /* incident-0001 cause 3: the pico reboots at 115200 without
          * warning. no frame received for 10s → full baud renegotiation.
@@ -5636,6 +5660,7 @@ int main(int argc, char **argv) {
          * (termios/driver state): close+reopen gives a clean tty. */
         static uint64_t last_resync_ms;
         static unsigned resync_failures;
+        TIMED("uart-resync",
         if (route_now_ms() - last_uart_rx_ms > 10000 &&
             route_now_ms() - last_resync_ms > 15000) {
             last_resync_ms = route_now_ms();
@@ -5661,7 +5686,7 @@ int main(int argc, char **argv) {
              * the full state back (reports are idempotent) */
             engine_sync();
             txbuf_drain();
-        }
+        });
     }
 
     release_all();
