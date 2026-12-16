@@ -704,11 +704,38 @@ struct btlink {
                              * Connect gets a preemptive hci0 cycle:
                              * reconnecting over a just-dropped link
                              * wedges this initiator systematically */
+    int  params_done;         /* lecup pushed once per connection */
 };
 static struct btlink btl[] = {
-    { "bt-zero", "btz", BTL_IDLE, "", "", 0, 0, 0 },
-    { "bt-pico", "btp", BTL_IDLE, "", "", 0, 0, 0 },
+    { "bt-zero", "btz", BTL_IDLE, "", "", 0, 0, 0, 0 },
+    { "bt-pico", "btp", BTL_IDLE, "", "", 0, 0, 0, 0 },
 };
+
+/* pkbt advertises no PPCP bluez will read (it only honours 0x2a04
+ * inside the GAP service, which bluez itself owns) — so the link
+ * comes up on the kernel defaults (~30-50ms) and the mouse feels
+ * steppy. the central may always update the parameters itself;
+ * push the same 12.5-15ms window the pico negotiates. */
+static void conn_params_update(const char *addr) {
+    FILE *p = popen("hcitool -i hci0 con 2>/dev/null", "r");
+    if (!p) return;
+    char line[256];
+    int handle = -1;
+    while (fgets(line, sizeof line, p)) {
+        char *h;
+        if (strstr(line, addr) && (h = strstr(line, "handle ")))
+            sscanf(h + 7, "%d", &handle);
+    }
+    pclose(p);
+    if (handle < 0) return;
+    char cmd[256];
+    snprintf(cmd, sizeof cmd,
+             "hcitool -i hci0 lecup --handle %d --min 10 --max 12 "
+             "--latency 0 --timeout 400 >/dev/null 2>&1", handle);
+    if (system(cmd) == 0)
+        fprintf(stderr, "pk-agent: conn params 12.5-15ms on %s "
+                "(handle %d)\n", addr, handle);
+}
 
 static const char *btl_name(enum btl_state s) {
     static const char *const n[] = {
@@ -975,12 +1002,12 @@ static void bt_tick(const char *doc) {
         if (!l->want) {
             /* not solicited: nothing may hold this link — disconnect,
              * then archive = Blocked (bond kept, reconnect refused) */
-            if (l->st == BTL_CONNECTED || l->st == BTL_DISCONNECTING)
-                l->reconnect = 1;   /* was up — next Connect precycles;
-                                     * the remote may have already
-                                     * dropped the link on un-solicit,
-                                     * so key on our own state, not
-                                     * d.connected */
+            if (l->st != BTL_IDLE && l->st != BTL_BLOCKED)
+                l->reconnect = 1;   /* was up or coming up — next
+                                     * Connect precycles; the remote
+                                     * may have already dropped the
+                                     * link on un-solicit, so key on
+                                     * our own state, not d.connected */
             if (d.connected) {
                 btl_set(l, BTL_DISCONNECTING);
                 call_noarg(d.path, "Disconnect");
@@ -1033,6 +1060,10 @@ static void bt_tick(const char *doc) {
             fprintf(stderr, "pk-agent: trusted %s\n", d.path);
         }
         if (d.connected && d.resolved && hid_streaming(d.addr)) {
+            if (!l->params_done) {
+                l->params_done = 1;
+                conn_params_update(d.addr);
+            }
             strike_clear(d.path);
             if (!strcasecmp(connect_busy_path, d.path)) {
                 connect_busy_until = 0;
@@ -1088,8 +1119,11 @@ static void bt_tick(const char *doc) {
             continue;
         }
         if (!d.connected) {
-            if (l->st == BTL_CONNECTED || l->st == BTL_DISCONNECTING)
-                l->reconnect = 1;   /* just dropped — see btlink */
+            if (l->st != BTL_IDLE && l->st != BTL_BLOCKED)
+                l->reconnect = 1;   /* dropped or fell mid-attach —
+                                     * see btlink; a mid-attach drop
+                                     * wedges this initiator the same */
+            l->params_done = 0;
             struct hidwatch *hw = hidwatch_get(d.addr);
             if (hw) hidwatch_drop(hw);
             int64_t now = now_ms();
@@ -1107,6 +1141,9 @@ static void bt_tick(const char *doc) {
             /* else an attempt is still settling inside bluetoothd —
              * hci0 initiates one le link at a time and a concurrent
              * Connect only returns InProgress, so wait it out */
+        } else if (!l->params_done) {
+            l->params_done = 1;
+            conn_params_update(d.addr);
         }
         btl_set(l, BTL_CONNECTING);
     }
