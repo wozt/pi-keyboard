@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <unistd.h>
 #include <curl/curl.h>
 #include <gio/gio.h>
@@ -48,6 +49,17 @@
 #define USBIP_DEF_PORT "3250"
 #define USBIP_DEF_DEV  "usbip-vudc.0"
 #define STALE_STRIKES 8
+
+/* hci0 initiates one le connection at a time and bluetoothd keeps
+ * dialling long after our synchronous Connect call has timed out —
+ * overlapping attempts on different links only come back InProgress.
+ * gate Connect/Pair calls so a wedged link cannot starve the others,
+ * and recover the adapter itself when wanted links never converge:
+ * a stuck usb dongle accepts hci commands yet never completes a
+ * connection, and only a re-enumeration heals it. */
+#define CONNECT_SETTLE_MS 45000u
+#define RADIO_FAIL_MS     90000u
+#define RADIO_RECOVER_MS  120000u
 
 /* ---------- config ---------- */
 static char cfg[64][2][128];
@@ -588,6 +600,78 @@ static void spawn_log(char **argv, const char *what) {
     g_free(so); g_free(se);
 }
 
+/* ---------- adapter recovery ----------
+ * one in-flight le attempt at a time across every link, then adapter
+ * self-healing when nothing converges.  stage1 is a controller power
+ * cycle; stage2 toggles the usb device's `authorized` — a full
+ * re-enumeration, the exact equivalent of a physical replug, which is
+ * the only fix for a dongle wedged hard enough to fail every
+ * connection while still answering hci. */
+static int64_t now_ms(void) {
+    return g_get_monotonic_time() / 1000;
+}
+
+static int64_t connect_busy_until;
+static char    connect_busy_path[128];
+static int64_t radio_fail_since;          /* 0 = converged or idle */
+static int64_t radio_recover_until;
+static int     radio_stage;
+
+static int write_str(const char *path, const char *val) {
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fputs(val, f);
+    return fclose(f);
+}
+
+static void adapter_power_cycle(void) {
+    fprintf(stderr, "pk-agent: hci0 power cycle (radio recovery)\n");
+    char *a[] = {"hciconfig", "hci0", "reset", NULL};
+    spawn_log(a, "hciconfig hci0 reset");
+    prop_set_bool(ADAPTER_PATH, "org.bluez.Adapter1", "Powered", FALSE);
+    usleep(300000);
+    prop_set_bool(ADAPTER_PATH, "org.bluez.Adapter1", "Powered", TRUE);
+}
+
+/* /sys/class/bluetooth/hci0/device → …/usbX/<dev>/<dev>:<if> — the
+ * parent is the usb device whose `authorized` re-enumerates it. */
+static int adapter_usb_replug(void) {
+    char dev[PATH_MAX];
+    if (!realpath("/sys/class/bluetooth/hci0/device", dev)) return -1;
+    char *slash = strrchr(dev, '/');
+    if (!slash || !strchr(slash, ':')) return -1;   /* not a usb if */
+    *slash = 0;
+    char auth[PATH_MAX + 16];
+    snprintf(auth, sizeof(auth), "%s/authorized", dev);
+    if (access(auth, W_OK) != 0) return -1;
+    fprintf(stderr, "pk-agent: usb replug %s (radio recovery)\n", dev);
+    if (write_str(auth, "0\n") != 0) return -1;
+    sleep(2);
+    return write_str(auth, "1\n");
+}
+
+static void radio_recover_tick(int any_wanted, int any_connected) {
+    if (any_wanted && !any_connected) {
+        if (!radio_fail_since) radio_fail_since = now_ms();
+    } else {
+        radio_fail_since = 0;
+        radio_stage = 0;
+        return;
+    }
+    int64_t now = now_ms();
+    if (now - radio_fail_since < RADIO_FAIL_MS || now < radio_recover_until)
+        return;
+    radio_fail_since = now;
+    radio_recover_until = now + RADIO_RECOVER_MS;
+    if (radio_stage++ == 0 || adapter_usb_replug() != 0)
+        adapter_power_cycle();
+    /* the dongle re-enumerates: every bluez path and strike record is
+     * stale — next tick rebuilds from scratch */
+    strike_n = 0;
+    connect_busy_until = 0;
+    connect_busy_path[0] = 0;
+}
+
 /* vhci port per exported device: {'usbip-vudc.0': '00'} */
 static int usbip_port_of(const char *dev, char *port, size_t cap) {
     gchar *out = NULL;
@@ -679,10 +763,11 @@ static void bt_tick(const char *doc) {
             snprintf(allowed[allowed_n++ % 16], 64, "%s", l->want_name);
         }
     }
-    int missing = 0;
+    int missing = 0, any_wanted = 0, any_connected = 0;
     for (int t = 0; t < 2; t++) {
         struct btlink *l = &btl[t];
         struct dev_info d = {0};
+        if (l->want) any_wanted = 1;
         /* when unsolicited we only ever touch the device we previously
          * learned — never a foreign one */
         int have = find_dev(l->want ? l->want_name : NULL,
@@ -730,6 +815,13 @@ static void bt_tick(const char *doc) {
             missing = 1;
             discovery(TRUE);
             btl_set(l, BTL_PAIRING);
+            int64_t now = now_ms();
+            if (now < connect_busy_until) continue;   /* another link is
+                        mid-attempt — pairing also needs an le link;
+                        retry next tick instead of failing on a busy
+                        initiator */
+            snprintf(connect_busy_path, sizeof(connect_busy_path), "%s", d.path);
+            connect_busy_until = now + CONNECT_SETTLE_MS;
             fprintf(stderr, "pk-agent: pairing %s (%s)\n",
                     d.path, l->want_name);
             call_noarg(d.path, "Pair");
@@ -753,6 +845,11 @@ static void bt_tick(const char *doc) {
         }
         if (d.connected && d.resolved) {
             strike_clear(d.path);
+            if (!strcasecmp(connect_busy_path, d.path)) {
+                connect_busy_until = 0;
+                connect_busy_path[0] = 0;
+            }
+            any_connected = 1;
             btl_set(l, BTL_CONNECTED);
             continue;
         }
@@ -772,12 +869,23 @@ static void bt_tick(const char *doc) {
             if (d.connected) call_noarg(d.path, "Disconnect");
             continue;
         }
-        if (!d.connected)
-            call_noarg(d.path, "Connect");  /* they dial us, but a nudge
-                                             * heals post-bounce links */
+        if (!d.connected) {
+            int64_t now = now_ms();
+            if (now >= connect_busy_until) {
+                snprintf(connect_busy_path, sizeof(connect_busy_path),
+                         "%s", d.path);
+                connect_busy_until = now + CONNECT_SETTLE_MS;
+                call_noarg(d.path, "Connect");  /* they dial us, but a
+                                        nudge heals post-bounce links */
+            }
+            /* else an attempt is still settling inside bluetoothd —
+             * hci0 initiates one le link at a time and a concurrent
+             * Connect only returns InProgress, so wait it out */
+        }
         btl_set(l, BTL_CONNECTING);
     }
     if (!missing) discovery(FALSE);
+    radio_recover_tick(any_wanted, any_connected);
 }
 
 static void uv_tick(const char *doc) {
