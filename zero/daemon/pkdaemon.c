@@ -2517,7 +2517,7 @@ static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
 static uint8_t pico_bt_ring;
-static uint8_t pico_bt_conn[19];
+static uint8_t pico_bt_conn[21];
 static int16_t pico_cyw_rc = -1;
 static uint8_t pico_boot_validated;
 static uint32_t pico_prev_boot_stage, pico_prev_panic_stage;
@@ -2576,6 +2576,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
             memcpy(pico_bt_conn + 15, frame->payload + 47, 4);
         if (frame->payload_len >= 52)
             pico_tlv_applied = frame->payload[51];
+        if (frame->payload_len >= 54)
+            memcpy(pico_bt_conn + 19, frame->payload + 52, 2); /* hid tx/fail */
         pico_status_ms = route_now_ms();
         /* tlv snapshot restore: a push only counts once the pico
          * confirms it applied the records — the fw applied counter
@@ -3284,7 +3286,7 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "pico_status_age_ms=%llu\n",
                   (unsigned long long)(pico_status_ms ? route_now_ms() - pico_status_ms : 999999));
     n += snprintf(out + n, cap - n,
-                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u hwerr=0x%02x vendor=0x%02x reset=0x%02x recover=0x%02x smst=0x%02x irk=0x%02x smctx=0x%02x adv=0x%02x/%u tlv=%u/%u/%u/%u btp_host=%d btp_solicit=%d\n",
+                  "pico_bt_diag=0x%02x ring=0x%02x ev=0x%02x sub=0x%02x st=0x%02x disc=0x%02x lkey=%u/%u hwerr=0x%02x vendor=0x%02x reset=0x%02x recover=0x%02x smst=0x%02x irk=0x%02x smctx=0x%02x adv=0x%02x/%u tlv=%u/%u/%u/%u hidtx=%u/%u btp_host=%d btp_solicit=%d\n",
                   pico_bt_diag, pico_bt_ring, pico_bt_conn[0], pico_bt_conn[1],
                   pico_bt_conn[2], pico_bt_conn[3], pico_bt_conn[4],
                   pico_bt_conn[5], pico_bt_conn[6], pico_bt_conn[7],
@@ -3292,6 +3294,7 @@ static size_t build_status(char *out, size_t cap) {
                   pico_bt_conn[11], pico_bt_conn[12], pico_bt_conn[13],
                   pico_bt_conn[14], pico_bt_conn[15], pico_bt_conn[16],
                   pico_bt_conn[17], pico_bt_conn[18],
+                  pico_bt_conn[19], pico_bt_conn[20],
                   btp_host_connected ? 1 : 0, btp_solicited ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dirty=%d\n", mouse_dirty ? 1 : 0);
     n += snprintf(out + n, cap - n, "mouse_dx=%d\n", mouse_dx);

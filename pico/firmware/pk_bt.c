@@ -319,6 +319,8 @@ static void build_adv(void) {
 }
 
 static volatile uint8_t diag_adv_rc;     /* [opcode<<4 | status] of last adv hci cmd */
+static volatile uint8_t diag_hid_tx;         /* att notifications accepted */
+static volatile uint8_t diag_hid_fail;       /* notify err / missing handle */
 static volatile uint8_t diag_adv_calls;  /* advertisements_on invocations */
 
 static void advertisements_on(void) {
@@ -341,11 +343,13 @@ static void typing_can_send_now(void) {
                 vh = ble_reports[i].value_handle;
                 break;
             }
-        if (!vh) { q_tail = (q_tail + 1) % REPORT_QUEUE_SIZE; continue; }
+        if (!vh) { diag_hid_fail++; q_tail = (q_tail + 1) % REPORT_QUEUE_SIZE; continue; }
         uint8_t st = att_server_notify(con_handle, vh, it.data, it.len);
         if (st == ERROR_CODE_SUCCESS) {
+            diag_hid_tx++;
             q_tail = (q_tail + 1) % REPORT_QUEUE_SIZE;
         } else {
+            diag_hid_fail++;
             att_server_request_can_send_now_event(con_handle);
             return;
         }
@@ -1032,4 +1036,9 @@ void pk_bt_tlv_diag(uint8_t out[4]) {
 
 uint8_t pk_bt_tlv_applied_diag(void) {
     return diag_tlv_applied;
+}
+
+void pk_bt_hid_diag(uint8_t out[2]) {
+    out[0] = diag_hid_tx;
+    out[1] = diag_hid_fail;
 }

@@ -285,7 +285,7 @@ static void send_capabilities(uint16_t sequence) {
 }
 
 static void send_status(uint16_t sequence) {
-    uint8_t payload[52];
+    uint8_t payload[54];
     memset(payload, 0, sizeof(payload));
     payload[0] = tud_mounted() ? 1u : 0u;
     payload[1] = tud_hid_n_ready(HID_INSTANCE_KEYBOARD) ? 1u : 0u;
@@ -311,6 +311,7 @@ static void send_status(uint16_t sequence) {
     payload[46] = pk_bt_adv_calls_diag();
     pk_bt_tlv_diag(payload + 47);
     payload[51] = pk_bt_tlv_applied_diag();
+    pk_bt_hid_diag(payload + 52);
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
