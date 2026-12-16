@@ -14,7 +14,7 @@ const PB = {
   cables: [],               /* svg paths {id,segs:[{el,from,to}]} */
   raf: 0, space: false,
 };
-const PB_COLORS = {'usb-pico':'#4ecb8d','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c','bt-pico':'#8fd4e0'};
+const PB_COLORS = {'usb-pico':'#4fc3f7','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c','bt-pico':'#8fd4e0'};
 const PKFN_LABEL = {keyboard:'keyboard',mouse:'mouse',consumer:'multimedia',gamepad:'gamepad',joystick:'joystick',wheel:'wheel',tablet:'tablet'};
 const TR_LABEL = {'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtual','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP real','bt-pico':'Bluetooth — Pico'};
 
@@ -108,10 +108,10 @@ function pbRender(){
   if(d._daemon==='offline'||d.error){
     document.getElementById('pb-inspector').innerHTML='<h3>daemon offline</h3><p class="hint">The graph will be available once pkdaemon responds.</p>';return;
   }
-  const mk=(id,x,y,w,cls,html)=>{
+  const mk=(id,x,y,w,cls,html,extra)=>{
     const e=document.createElement('div');
     e.className='pb-node '+cls;
-    e.style.cssText=`left:${x}px;top:${y}px;width:${w}px`;
+    e.style.cssText=`left:${x}px;top:${y}px;width:${w}px;${extra||''}`;
     e.dataset.nid=id;e.innerHTML=html;layer.appendChild(e);
     e.querySelectorAll('.pb-port').forEach(p=>p.addEventListener('pointerdown',ev=>pbPortDown(ev,p)));
     e.addEventListener('contextmenu',ev=>{ev.preventDefault();pbNodeMenu(ev,e.dataset.nid)});
@@ -274,7 +274,8 @@ function pbRender(){
     mk('tr:'+t.id,x,ny,175,'pb-tr pb-tr-base'+trCls,
       `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.id]};padding-left:7px">${TR_LABEL[t.id]||t.id}</div>`+
       `<div class="pb-sub">${t.available?'available':'unavailable'}</div>`+
-      `<div class="pb-row"><span class="pb-port in" data-port="tin:${t.id}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${t.id}"></span></div>`);
+      `<div class="pb-row"><span class="pb-port in" data-port="tin:${t.id}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${t.id}"></span></div>`,
+      `--trc:${PB_COLORS[t.id]}`);
     y=ny+110;
   });
   if(PB.instances.length){y+=8;
@@ -296,7 +297,8 @@ function pbRender(){
       mk('tr:'+iid,x,ny,175,'pb-tr'+trCls,
         `<div class="pb-title" style="border-left:3px solid ${PB_COLORS[t.tr]};padding-left:7px">${TR_LABEL[t.tr]||t.tr}${lk}</div>`+
         `<div class="pb-sub">${esc(pcName)}${t.target?' · '+esc(t.target):''}${btSub}${t.ep&&!t.epOk?' · disabled':''}</div>`+
-        `<div class="pb-row"><span class="pb-port in" data-port="tin:${iid}"></span><span class="pb-fn">input</span><span class="pb-port out" data-port="tout:${iid}"></span></div>`);
+        `<div class="pb-row"><span class="pb-port in" data-port="tin:${iid}"></span><span class="pb-port out" data-port="tout:${iid}"></span></div>`,
+        `--trc:${PB_COLORS[t.tr]}`);
       y=ny+110;
     });
   }

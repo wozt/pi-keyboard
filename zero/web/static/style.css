@@ -245,11 +245,13 @@ pre.probe-out { background:#10141d; border:1px solid #2a3040; border-radius:6px;
 /* runtime highlighting — green: selected path, yellow: emitting
  * transport (wins over green), grey: unavailable. colors are doubled
  * by text labels and line styles, never the only signal. */
-.pb-node.hl-sel { border-color:#4ecb8d; box-shadow:0 0 10px #4ecb8d44; }
-.pb-node.hl-pending { border-color:#f0932b; box-shadow:0 0 10px #f0932b55; }
-.pb-node.hl-conn { border-color:#eab543; box-shadow:0 0 10px #eab54355; }
-.pb-node.hl-live { border-color:#e8c547; box-shadow:0 0 12px #e8c54755; }
-.pb-node.hl-real { border-color:#ff5c9e; box-shadow:0 0 12px #ff5c9e55; }
+/* state = halo; the border keeps the node's own color (--trc =
+ * transport color on transport boxes, state hue elsewhere) */
+.pb-node.hl-sel { border-color:var(--trc,#4ecb8d); box-shadow:0 0 10px #4ecb8d66; }
+.pb-node.hl-pending { border-color:var(--trc,#f0932b); box-shadow:0 0 10px #f0932b66; }
+.pb-node.hl-conn { border-color:var(--trc,#eab543); box-shadow:0 0 10px #eab54366; }
+.pb-node.hl-live { border-color:var(--trc,#e8c547); box-shadow:0 0 12px #e8c54766; }
+.pb-node.hl-real { border-color:var(--trc,#ff5c9e); box-shadow:0 0 12px #ff5c9e66; }
 .pb-node.hl-off { opacity:.65; }
 .pb-cable.hl-sel { filter:drop-shadow(0 0 5px #4ecb8d); }
 .pb-cable.hl-pending { stroke:#f0932b; stroke-dasharray:7 5; }
