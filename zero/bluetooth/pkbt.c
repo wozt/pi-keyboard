@@ -913,7 +913,15 @@ static void on_props_changed(GDBusConnection *conn, const gchar *sender,
         GVariant *sv = g_variant_lookup_value(changed, "ServicesResolved",
                                               G_VARIANT_TYPE_BOOLEAN);
         if (sv) {
-            if (g_variant_get_boolean(sv)) peer_svc_resolved = TRUE;
+            /* the flag alone is dead code: without the re-eval,
+             * restore_notify() never runs — a bonded peer whose CCCDs
+             * bluez restored silently (no StartNotify) stayed at
+             * notify=0 forever, no heartbeat flowed, and the agent
+             * heal-bounced the link every ~60s */
+            if (g_variant_get_boolean(sv)) {
+                peer_svc_resolved = TRUE;
+                reeval_hoststate();
+            }
             g_variant_unref(sv);
         }
     }
