@@ -1022,8 +1022,9 @@ function pbToast(s){const e=document.getElementById('pb-toast');e.textContent=s;
  * re-arms it (ping-pong). When nothing moves, nothing pings. */
 let selLast=null,trLast='',hotUntil=0,hotTimer=0,pendTimer=0;
 function pbPatchVisible(){
-  return !document.hidden &&
-    !!document.getElementById('tab-patchbay')?.classList.contains('active');
+  return typeof tabActive === 'function' ? tabActive('patchbay')
+    : !document.hidden &&
+      !!document.getElementById('tab-patchbay')?.classList.contains('active');
 }
 function pbHot(ms){
   hotUntil=Date.now()+ms;

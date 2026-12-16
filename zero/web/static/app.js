@@ -92,6 +92,21 @@ document.getElementById('chp-confirm').addEventListener('keydown', e => {
 });
 document.getElementById('adm-logout').addEventListener('click', logout);
 
+/* poll gating — a poller only runs while its tab is the visible one
+ * and the page itself is in front. any api failure still marks the
+ * connection pill offline without a dedicated heartbeat. */
+function tabActive(name) {
+  return !document.hidden &&
+    document.getElementById('screen-app').style.display !== 'none' &&
+    !!document.getElementById('tab-' + name)?.classList.contains('active');
+}
+function connMark(ok) {
+  const c = document.getElementById('conn');
+  if (!c) return;
+  c.textContent = ok ? 'daemon connected' : 'daemon offline';
+  c.className = 'pill ' + (ok ? 'pill-ok' : 'pill-bad');
+}
+
 async function api(path, opts = {}) {
   opts.headers = Object.assign({}, opts.headers || {}, authHeaders());
   if (opts.json) {
@@ -100,20 +115,31 @@ async function api(path, opts = {}) {
     opts.body = JSON.stringify(opts.json);
     delete opts.json;
   }
-  const r = await fetch(path, opts);
+  let r;
+  try {
+    r = await fetch(path, opts);
+  } catch (e) {
+    connMark(false);
+    throw e;
+  }
+  connMark(true);
   if (r.status === 401 && document.getElementById('screen-app').style.display !== 'none') {
     logout();
   }
   return r.json();
 }
 
-// tabs
+// tabs — activating a tab refreshes its data once, then its poller
+// takes over while it stays in front
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', () => {
     const id = 'tab-' + btn.dataset.tab;
     document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === btn));
     document.querySelectorAll('.tab-pane').forEach(x => x.classList.toggle('active', x.id === id));
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (btn.dataset.tab === 'diag') { refresh(); refreshLogs(); }
+    else if (btn.dataset.tab === 'patchbay') { if (typeof pbRefresh === 'function') pbRefresh(); }
+    else if (btn.dataset.tab === 'machines') refreshPcs();
   });
 });
 
@@ -321,17 +347,15 @@ document.getElementById('fw-upload').addEventListener('click', async () => {
 });
 
 boot();
+/* each poller only fires while its tab is in front — nothing runs in
+ * the background, and nothing runs for a tab that isn't open */
+setInterval(() => { if (tabActive('diag')) refresh(); }, 2500);
 setInterval(() => {
-  if (document.getElementById('screen-app').style.display !== 'none') refresh();
-}, 2500);
-setInterval(() => {
-  if (document.getElementById('screen-app').style.display !== 'none' &&
-      typeof pbRefresh === 'function' &&
+  if (tabActive('patchbay') &&
       !PB.dragCable && !PB.dragNode && !PB.rubber) pbRefresh();
 }, 4000);
-setInterval(() => {
-  if (document.getElementById('screen-app').style.display !== 'none') refreshLogs();
-}, 8000);
+setInterval(() => { if (tabActive('diag')) refreshLogs(); }, 8000);
+setInterval(() => { if (tabActive('machines')) refreshPcs(); }, 6000);
 
 /* ---------- PCs & multi-transport routing ---------- */
 
@@ -721,8 +745,7 @@ document.getElementById('add-save').addEventListener('click', async () => {
   MACH.sel = id; refreshPcs();
 });
 
-const machinesTab = document.querySelector('[data-tab="machines"]');
-if (machinesTab) machinesTab.addEventListener('click', refreshPcs);
+/* tab-activation refreshes are handled by the nav click handler above */
 
 /* ---------- bluetooth ---------- */
 let btWindowTimer = null;
@@ -743,48 +766,5 @@ if (btPairBtn) btPairBtn.addEventListener('click', async () => {
 });
 
 
-/* ---------- real transports ----------
- * wired usb (pico) / udp zero / bluetooth zero with their effective
- * states, usbip zero marked as to-be-developed */
-function renderTransportCards(d) {
-  const box = document.getElementById('tp-cards');
-  if (!box) return;
-  const cards = [];
-  const usbOk = d.usbHealthy === '1';
-  const usbActive = d.pcs.some(pc => pc.cur === -2);
-  cards.push({
-    name: 'USB wired (Pico)', state: usbActive ? 'active' : usbOk ? 'available' : 'error',
-    detail: usbOk ? 'uart link operational' : 'uart link faulty', cur: usbActive,
-  });
-  const udp = [], bt = [];
-  for (const pc of d.pcs) for (const e of pc.eps) {
-    const isCur = pc.cur === e.idx;
-    if (e.type === 'udp-zero') udp.push({ ...e, isCur, pc: pc.id });
-    if (e.type === 'bt-zero') bt.push({ ...e, isCur, pc: pc.id });
-  }
-  const bestUdp = udp.find(e => e.isCur) || udp[0];
-  cards.push(bestUdp ? {
-    name: 'UDP Zero', state: bestUdp.isCur ? 'active' : !bestUdp.enabled ? 'disabled' : bestUdp.state,
-    detail: bestUdp.target + (udp.length > 1 ? ` (+${udp.length - 1})` : ''), cur: bestUdp.isCur,
-  } : { name: 'UDP Zero', state: 'disabled', detail: 'no endpoint configured' });
-  const bestBt = bt.find(e => e.isCur) || bt[0];
-  cards.push(bestBt ? {
-    name: 'Bluetooth Zero', state: bestBt.isCur ? 'active' : !bestBt.enabled ? 'disabled' : bestBt.state,
-    detail: bestBt.target, cur: bestBt.isCur,
-  } : { name: 'Bluetooth Zero', state: 'disabled', detail: 'no endpoint — see bluetooth section' });
-  cards.push({ name: 'USB/IP Zero', state: 'disabled', detail: 'to be developed (0004-F)', ni: true });
-  const lbl = { active: 'active', proven: 'proven', available: 'available', degraded: 'degraded', error: 'error', disabled: 'not implemented' };
-  box.innerHTML = cards.map(c =>
-    `<div class="tp-card${c.cur ? ' active-tp' : ''}"><h3>${c.name}` +
-    `<span class="pill pill-${c.state === 'active' ? 'active' : c.state === 'proven' ? 'proven' : c.state === 'available' ? 'available' : c.state === 'degraded' ? 'degraded' : c.state === 'error' ? 'error' : 'dim'}">${c.ni ? 'not implemented' : (lbl[c.state] || c.state)}</span></h3>` +
-    `<div class="detail">${c.detail}</div></div>`).join('');
-}
-
-async function refreshTransports() {
-  const r = await api('/api/pcs');
-  if (!r.raw) return;
-  renderTransportCards(parsePcs(r.raw));
-}
-
-setInterval(refreshTransports, 5000);
-refreshTransports();
+/* transport cards were removed with the old layout — the machines tab
+ * components table and the patchbay graph are the live views now */
