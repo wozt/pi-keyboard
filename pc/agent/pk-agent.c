@@ -610,11 +610,11 @@ static void hidwatch_refresh(struct hidwatch *w, int64_t now) {
 static int radio_wedge;     /* a failed Connect/Pair is the just-in-time
                              * proof the initiator is wedged — recover
                              * immediately instead of ageing a timer */
-static void call_noarg(const char *path, const char *method) {
+static void call_noarg_to(const char *path, const char *method, int timeout_ms) {
     GError *err = NULL;
     GVariant *r = g_dbus_connection_call_sync(
         bus, "org.bluez", path, "org.bluez.Device1", method,
-        NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 30000, NULL, &err);
+        NULL, NULL, G_DBUS_CALL_FLAGS_NONE, timeout_ms, NULL, &err);
     if (err) {
         g_printerr("pk-agent: %s %s failed: %s\n", method, path, err->message);
         if (!strcmp(method, "Connect") || !strcmp(method, "Pair"))
@@ -622,6 +622,14 @@ static void call_noarg(const char *path, const char *method) {
         g_clear_error(&err);
     }
     if (r) g_variant_unref(r);
+}
+/* Connect gets a short leash: a healthy le connect lands in <3s once
+ * the peripheral advertises; when the hci initiator is wedged the call
+ * hangs ~19s before abort-by-local, stalling the whole tick — timing
+ * out at 8s trips the radio-wedge recovery that actually fixes it */
+static void call_noarg(const char *path, const char *method) {
+    call_noarg_to(path, method,
+                  !strcmp(method, "Connect") ? 8000 : 30000);
 }
 
 static gboolean discovering;
