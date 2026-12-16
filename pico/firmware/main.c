@@ -5,7 +5,9 @@
 #include "pico/stdlib.h"
 #include "pico/bootrom.h"
 #include "boot/picoboot_constants.h"
+#include "hardware/clocks.h"
 #include "hardware/uart.h"
+#include "hardware/vreg.h"
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
 #include "pico/flash.h"
@@ -229,6 +231,18 @@ static int8_t clamp_i8(int v) {
 
 static void hid_pump(void) {
     if (!tud_mounted()) return;
+    /* mouse first: relative deltas lose shape when batched behind a
+     * keyboard emit on the same poll window */
+    if (mouse_dirty && tud_hid_n_ready(HID_INSTANCE_MOUSE)) {
+        int8_t dx = clamp_i8(mouse_dx);
+        int8_t dy = clamp_i8(mouse_dy);
+        int8_t w  = clamp_i8(mouse_wheel);
+        if (tud_hid_n_mouse_report(HID_INSTANCE_MOUSE, 0, mouse_buttons, dx, dy, w, 0)) {
+            mouse_dx -= dx; mouse_dy -= dy; mouse_wheel -= w;
+            if (!mouse_dx && !mouse_dy && !mouse_wheel)
+                mouse_dirty = false;
+        }
+    }
     if (kbd_dirty && tud_hid_n_ready(HID_INSTANCE_KEYBOARD)) {
         bool sent;
         if (kbd_boot_protocol) {
@@ -253,17 +267,6 @@ static void hid_pump(void) {
     if (consumer_dirty && tud_hid_n_ready(HID_INSTANCE_CONSUMER)) {
         if (tud_hid_n_report(HID_INSTANCE_CONSUMER, 0, consumer_report, sizeof(consumer_report))) {
             consumer_dirty = false;
-        }
-    }
-    if (mouse_dirty && tud_hid_n_ready(HID_INSTANCE_MOUSE)) {
-        int8_t dx = clamp_i8(mouse_dx);
-        int8_t dy = clamp_i8(mouse_dy);
-        int8_t w  = clamp_i8(mouse_wheel);
-        if (tud_hid_n_mouse_report(HID_INSTANCE_MOUSE, 0, mouse_buttons,
-                                   dx, dy, w, 0)) {
-            mouse_dx -= dx; mouse_dy -= dy; mouse_wheel -= w;
-            if (!mouse_dx && !mouse_dy && !mouse_wheel)
-                mouse_dirty = false;
         }
     }
     for (unsigned i = 0; i < HID_GAMEPADS; i++) {
@@ -700,6 +703,9 @@ int main(void) {
     prev_panic_stage = watchdog_hw->scratch[2];
     watchdog_hw->scratch[1] = 0;
     watchdog_hw->scratch[2] = 0;
+    /* 240MHz — the usb/uart loop tightens (emit window, fifo drain) */
+    vreg_set_voltage(VREG_VOLTAGE_1_20);
+    set_sys_clock_khz(240000, true);
     stdio_init_all();
     pk_uart_init(PK_UART_DEFAULT_BAUD);
     watchdog_enable(2000, true);

@@ -9,6 +9,11 @@ User=root
 ExecStart=/usr/local/bin/pkdaemon --baud 2000000
 Restart=always
 RestartSec=1
+# realtime scheduling — the evdev->uart path must never be preempted
+# by housekeeping/web processes (the "qwak" stalls)
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=50
+CPUSchedulingResetOnFork=true
 # the daemon restores the UART baud on clean exit; SIGKILL leaves the Pico
 # at 2 Mbaud, which pkdaemon handles at startup anyway
 
