@@ -557,10 +557,6 @@ struct hidwatch {
                              * arming completes, so a grace that starts
                              * at device creation heals links whose
                              * notify path was about to come up) */
-    int learned_dead;       /* this link's first attach is known dead —
-                             * skip detection, bounce as soon as armed */
-    int bounced;            /* preemptive bounce already fired this
-                             * solicit cycle (reset at restoring) */
     int64_t last_rx;        /* ms of last byte seen (0 = never) */
     int64_t last_heal;      /* ms of last forced re-attach */
 };
@@ -737,9 +733,6 @@ static void ledger_save(void) {
     fchmod(fileno(f), 0600);
     for (int t = 0; t < 2; t++)
         fprintf(f, "%s\t%s\n", btl[t].transport, btl[t].remote_addr);
-    for (int i = 0; i < 8; i++)
-        if (hw_v[i].addr[0] && hw_v[i].learned_dead)
-            fprintf(f, "dead\t%s\n", hw_v[i].addr);
     fclose(f);
     rename(BTL_LEDGER ".tmp", BTL_LEDGER);
 }
@@ -748,19 +741,11 @@ static void ledger_load(void) {
     FILE *f = fopen(BTL_LEDGER, "r");
     if (!f) return;
     char tr[24], addr[24];
-    while (fscanf(f, "%23s %23s", tr, addr) == 2) {
-        if (!strcmp(tr, "dead")) {
-            /* the learned-dead mark survives restarts so a link whose
-             * first attach is always dead keeps the instant bounce */
-            struct hidwatch *w = hidwatch_get(addr);
-            if (w) w->learned_dead = 1;
-            continue;
-        }
+    while (fscanf(f, "%23s %23s", tr, addr) == 2)
         for (int t = 0; t < 2; t++)
             if (!strcmp(btl[t].transport, tr) && addr[0])
                 snprintf(btl[t].remote_addr, sizeof(btl[t].remote_addr),
                          "%s", addr);
-    }
     fclose(f);
 }
 
@@ -1011,9 +996,6 @@ static void bt_tick(const char *doc) {
              * pairing — the link keys were never touched */
             prop_set_bool(d.path, "org.bluez.Device1", "Blocked", FALSE);
             btl_set(l, BTL_RESTORING);
-            struct hidwatch *hwr = hidwatch_get(d.addr);
-            if (hwr) hwr->bounced = 0;   /* new solicit — the next
-                                          * fresh attach may bounce */
             fprintf(stderr, "pk-agent: %s restoring %s\n",
                     l->transport, d.path);
             continue;
@@ -1071,17 +1053,6 @@ static void bt_tick(const char *doc) {
                     hw->last_rx = now;   /* resolved just flipped —
                                           * heartbeat needs one period
                                           * before silence is proof */
-                    if (hw->learned_dead && !hw->bounced &&
-                        !hw->rx_seen &&
-                        now - hw->last_heal > STREAM_HEAL_MS) {
-                        fprintf(stderr, "pk-agent: %s fresh attach — "
-                                "known-dead, preemptive re-attach\n",
-                                l->transport);
-                        hw->bounced = 1;
-                        hw->last_heal = now;
-                        hw->last_rx = now;
-                        call_noarg(d.path, "Disconnect");
-                    }
                 }
                 if (hw->last_rx &&
                     now - hw->last_rx >
@@ -1091,10 +1062,6 @@ static void bt_tick(const char *doc) {
                             "traffic (%llds silent) — fresh attach\n",
                             l->transport,
                             (long long)((now - hw->last_rx) / 1000));
-                    if (!hw->rx_seen && !hw->learned_dead) {
-                        hw->learned_dead = 1;
-                        ledger_save();
-                    }
                     hw->last_heal = now;
                     hw->last_rx = now;   /* grace for the re-attach */
                     hw->rx_seen = 0;
