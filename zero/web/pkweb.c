@@ -425,6 +425,49 @@ static bool safe_remote_arg(const char *s) {
     return s[0] != '-';
 }
 
+/* feeds a probe output back into the daemon's capability model — same
+ * parser as PKCAP1 companion reports. also publishes os/ssh facts. */
+static void absorb_probe(const char *pcid, const char *host,
+                         const char *user, const char *port,
+                         const char *out) {
+    if (!pcid[0] || !strstr(out, "os_id=")) return;
+    char oscopy[96] = {0}, *o = strstr(out, "os_id=");
+    sscanf(o + 6, "%95[^\n]", oscopy);
+    char cmd[1200], rep[512];
+    snprintf(cmd, sizeof(cmd), "PCMETA %s|%s|%s|%s|%s", pcid, host, oscopy, user, port);
+    daemon_cmd(cmd, rep, sizeof(rep));
+    snprintf(cmd, sizeof(cmd), "PCSSHOK %s 1", pcid);
+    daemon_cmd(cmd, rep, sizeof(rep));
+    char fields[900] = {0}, *fp = fields, tmp[96];
+    const char *k;
+    if ((k = strstr(out, "arch=")) && sscanf(k + 5, "%95[^\n]", tmp) == 1)
+        fp += sprintf(fp, "arch=%.15s;", tmp);
+    if ((k = strstr(out, "machine_id=")) && sscanf(k + 11, "%95[^\n]", tmp) == 1)
+        fp += sprintf(fp, "mid=%.39s;", tmp);
+    if ((k = strstr(out, "pico=")))
+        fp += sprintf(fp, "pico=%c;", k[5] == 'y' ? '1' : '0');
+    int u_i = strstr(out, "pkrecv_bin=/") != NULL;
+    int u_c = strstr(out, "pkrecv_unit=enabled") != NULL ||
+              strstr(out, "pkrecv_unit=disabled") != NULL;
+    int u_a = strstr(out, "pkrecv_active=active") != NULL;
+    fp += sprintf(fp, "udp=%d,%d,%d;", u_i, u_c, u_a);
+    int v_i = strstr(out, "usbip_bin=/") != NULL;
+    int v_c = strstr(out, "vhci_hcd=yes") != NULL;
+    fp += sprintf(fp, "usbipv=%d,%d,0;usbipr=%d,0,0;", v_i, v_c, v_i);
+    int b_i = strstr(out, "bt_adapter=hci") != NULL;
+    int b_c = strstr(out, "bt_powered=yes") != NULL;
+    fp += sprintf(fp, "bt=%d,%d,0;", b_i, b_c);
+    int a_i = strstr(out, "agent_bin=/") != NULL ||
+              strstr(out, "wg_conf=yes") != NULL;
+    int a_c = strstr(out, "wg_conf=yes") != NULL;
+    int a_a = strstr(out, "agent_active=active") != NULL &&
+              strstr(out, "wg_up=yes") != NULL;
+    fp += sprintf(fp, "wg=%d,%d,%d;", a_i, a_c, a_a);
+    fp += sprintf(fp, "comp=%s;", strstr(out, "companion=/") ? "installed" : "");
+    snprintf(cmd, sizeof(cmd), "PCCAP %s|%s", pcid, fields);
+    daemon_cmd(cmd, rep, sizeof(rep));
+}
+
 typedef struct {
     int fd;
     char method[8];
@@ -875,54 +918,35 @@ static void route_api(request_t *r) {
         memset(pw, 0, sizeof(pw));
 
         /* post-op bookkeeping toward the daemon */
-        if (!strcmp(op, "probe") && strstr(out, "os_id=") && pcid[0]) {
-            char oscopy[96] = {0}, *o = strstr(out, "os_id=");
-            sscanf(o + 6, "%95[^\n]", oscopy);
-            char cmd[1200], rep[512];
-            snprintf(cmd, sizeof(cmd), "PCMETA %s|%s|%s|%s|%s", pcid, host, oscopy, user, port);
-            daemon_cmd(cmd, rep, sizeof(rep));
-            snprintf(cmd, sizeof(cmd), "PCSSHOK %s 1", pcid);
-            daemon_cmd(cmd, rep, sizeof(rep));
-            /* publish discovered facts as capabilities — the probe
-             * output is trusted (ssh, strict host key) so it feeds the
-             * same parser as PKCAP1 companion reports */
-            char fields[900] = {0}, *fp = fields, tmp[96];
-            const char *k;
-            if ((k = strstr(out, "arch=")) && sscanf(k + 5, "%95[^\n]", tmp) == 1)
-                fp += sprintf(fp, "arch=%.15s;", tmp);
-            if ((k = strstr(out, "machine_id=")) && sscanf(k + 11, "%95[^\n]", tmp) == 1)
-                fp += sprintf(fp, "mid=%.39s;", tmp);
-            if ((k = strstr(out, "pico=")))
-                fp += sprintf(fp, "pico=%c;", k[5] == 'y' ? '1' : '0');
-            int u_i = strstr(out, "pkrecv_bin=/") != NULL;
-            int u_c = strstr(out, "pkrecv_unit=enabled") != NULL ||
-                      strstr(out, "pkrecv_unit=disabled") != NULL;
-            int u_a = strstr(out, "pkrecv_active=active") != NULL;
-            fp += sprintf(fp, "udp=%d,%d,%d;", u_i, u_c, u_a);
-            int v_i = strstr(out, "usbip_bin=/") != NULL;
-            int v_c = strstr(out, "vhci_hcd=yes") != NULL;
-            fp += sprintf(fp, "usbipv=%d,%d,0;usbipr=%d,0,0;", v_i, v_c, v_i);
-            int b_i = strstr(out, "bt_adapter=hci") != NULL;
-            int b_c = strstr(out, "bt_powered=yes") != NULL;
-            fp += sprintf(fp, "bt=%d,%d,0;", b_i, b_c);
-            if ((k = strstr(out, "companion=/")))
-                fp += sprintf(fp, "comp=installed;");
-            snprintf(cmd, sizeof(cmd), "PCCAP %s|%s", pcid, fields);
-            daemon_cmd(cmd, rep, sizeof(rep));
-        }
+        if (!strcmp(op, "probe"))
+            absorb_probe(pcid, host, user, port, out);
         if (!strcmp(op, "secure") && pcid[0] && wg_ip[0] &&
             strstr(out, "secure=ok")) {
             char cmd[128], rep[512];
             snprintf(cmd, sizeof(cmd), "PCWG %s|%s", pcid, wg_ip);
             daemon_cmd(cmd, rep, sizeof(rep));
         }
-        if ((*comp && (!strcmp(op, "install") || !strcmp(op, "svc") ||
-                       !strcmp(op, "uninstall"))) && pcid[0] && strstr(out, "=")) {
-            /* a managed component changed — refresh ssh reachability;
-             * caps themselves come from the next probe/companion report */
-            char cmd[96], rep[256];
-            snprintf(cmd, sizeof(cmd), "PCSSHOK %s 1", pcid);
-            daemon_cmd(cmd, rep, sizeof(rep));
+        if (pcid[0] && (!strcmp(op, "install") || !strcmp(op, "svc") ||
+                        !strcmp(op, "uninstall") || !strcmp(op, "secure"))) {
+            /* a managed component changed — re-probe immediately so the
+             * install-state tracking reflects the new reality */
+            char pargv[6][160];
+            char *pav[8];
+            snprintf(pargv[0], 160, "%s", PKREMOTE);
+            snprintf(pargv[1], 160, "probe");
+            snprintf(pargv[2], 160, "%s", target);
+            snprintf(pargv[3], 160, "%s", port);
+            pav[0] = pargv[0]; pav[1] = pargv[1]; pav[2] = pargv[2];
+            pav[3] = pargv[3]; pav[4] = NULL;
+            char pout[12288];
+            if (target[0] &&
+                run_capture(pav, pout, sizeof(pout), 15) > 0)
+                absorb_probe(pcid, host, user, port, pout);
+            else {
+                char cmd[96], rep[256];
+                snprintf(cmd, sizeof(cmd), "PCSSHOK %s 1", pcid);
+                daemon_cmd(cmd, rep, sizeof(rep));
+            }
         }
 
         char esc[24700];

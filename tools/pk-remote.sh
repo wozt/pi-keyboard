@@ -115,8 +115,12 @@ echo "vhci_hcd=$(lsmod 2>/dev/null | awk '/vhci_hcd/{print "yes"}' | head -1)"
 echo "usbip_host=$(lsmod 2>/dev/null | awk '/usbip_host/{print "yes"}' | head -1)"
 echo "bt_adapter=$(hciconfig 2>/dev/null | awk '/^hci/{print $1}' | head -1)"
 echo "bt_powered=$(bluetoothctl show 2>/dev/null | awk '/Powered:/{print $2}' | head -1)"
-echo "companion=$(command -v pi-keyboard-companion || echo no)"
+echo "companion=$(command -v pi-keyboard-companion || command -v "$HOME/.local/bin/pi-keyboard-companion" 2>/dev/null || echo no)"
 echo "companion_svc=$(systemctl --user is-active pi-keyboard-companion 2>/dev/null || echo unknown)"
+echo "agent_bin=$(command -v pk-agent || echo no)"
+echo "agent_active=$(systemctl is-active pk-agent 2>/dev/null || echo inactive)"
+echo "wg_conf=$(sudo -n test -f /etc/wireguard/pk0.conf 2>/dev/null && echo yes || echo no)"
+echo "wg_up=$(sudo -n wg show interfaces 2>/dev/null | grep -qw pk0 && echo yes || echo no)"
 # pico usb detection: pid.codes vid + our product id
 pico=no
 for d in /sys/bus/usb/devices/*/idVendor; do
@@ -219,8 +223,34 @@ install)
             exit $rc
             ;;
         companion)
-            echo "error=companion-install-not-yet (install via package)"
-            exit 2
+            # upload the prebuilt binary + desktop assets — user-level
+            # install (no sudo except the optional polkit rule)
+            tmpd=$(mktemp -d)
+            csrc="$SRC/pc/companion"
+            cp "$csrc/pi-keyboard-companion" "$csrc/pi-keyboard-companion.desktop" \
+               "$csrc/pi-keyboard.svg" "$tmpd/" 2>/dev/null || {
+                echo "error=companion-assets-missing"; rm -rf "$tmpd"; exit 2; }
+            cp "$csrc/50-pi-keyboard-pkrecv.rules" "$tmpd/" 2>/dev/null || true
+            tar -cz -C "$tmpd" . | ssh -o ConnectTimeout=8 -o BatchMode=yes \
+                -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes \
+                -i "$KEY" -p "$port" "$target" \
+                "rm -rf /tmp/pk-comp-inst && mkdir -p /tmp/pk-comp-inst && \
+                 tar -xz -C /tmp/pk-comp-inst && \
+                 mkdir -p ~/.local/bin ~/.local/share/applications \
+                    ~/.local/share/icons/hicolor/scalable/apps && \
+                 install -m755 /tmp/pk-comp-inst/pi-keyboard-companion ~/.local/bin/ && \
+                 install -m644 /tmp/pk-comp-inst/pi-keyboard-companion.desktop \
+                    ~/.local/share/applications/dev.pikeyboard.companion.desktop && \
+                 install -m644 /tmp/pk-comp-inst/pi-keyboard.svg \
+                    ~/.local/share/icons/hicolor/scalable/apps/ && \
+                 update-desktop-database ~/.local/share/applications 2>/dev/null; \
+                 if [ -f /tmp/pk-comp-inst/50-pi-keyboard-pkrecv.rules ]; then \
+                    sudo -n cp /tmp/pk-comp-inst/50-pi-keyboard-pkrecv.rules \
+                        /etc/polkit-1/rules.d/ 2>/dev/null || true; fi; \
+                 rm -rf /tmp/pk-comp-inst && echo installed=companion"
+            rc=$?
+            rm -rf "$tmpd"
+            exit $rc
             ;;
         usbip)
             ssh -o ConnectTimeout=8 -o BatchMode=yes \
@@ -353,7 +383,8 @@ uninstall)
                 -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=yes \
                 -i "$KEY" -p "$port" "$target" \
                 "sudo -n systemctl disable --now pkrecv 2>/dev/null; \
-                 sudo -n rm -f /usr/local/bin/pkrecv /etc/systemd/system/pkrecv.service; \
+                 sudo -n rm -f /usr/local/bin/pkrecv /etc/systemd/system/pkrecv.service \
+                    /etc/pi-keyboard/receiver.env; \
                  sudo -n systemctl daemon-reload; echo uninstalled=pkrecv"
             ;;
         usbip)
@@ -370,7 +401,10 @@ uninstall)
                 -i "$KEY" -p "$port" "$target" \
                 "systemctl --user disable --now pi-keyboard-companion 2>/dev/null; \
                  rm -f ~/.local/bin/pi-keyboard-companion \
-                    ~/.config/systemd/user/pi-keyboard-companion.service 2>/dev/null; \
+                    ~/.config/systemd/user/pi-keyboard-companion.service \
+                    ~/.local/share/applications/dev.pikeyboard.companion.desktop \
+                    ~/.local/share/icons/hicolor/scalable/apps/pi-keyboard.svg 2>/dev/null; \
+                 update-desktop-database ~/.local/share/applications 2>/dev/null; \
                  echo uninstalled=companion"
             ;;
         agent|secure)

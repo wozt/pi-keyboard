@@ -426,10 +426,10 @@ async function refreshPcs() {
     const el = document.createElement('div');
     el.className = 'mach-item' + (MACH.sel === pc.id ? ' sel' : '');
     el.innerHTML =
-      `<div class="nm">${pc.name || pc.id} ${caps.companion?.s === 'active' ? '<span class="pill pill-active">companion</span>' : ''}` +
+      `<div class="nm">${pc.name || pc.id} ${pc.companion_online ? '<span class="pill pill-active">companion</span>' : ''}` +
       `${pc.cur !== -1 ? ' <span class="pill pill-active">receiving</span>' : ''}</div>` +
       `<div class="meta">${pc.id} · ${pc.addr || 'no addr'} · ${pc.os || '?'}</div>` +
-      `<div class="meta">${nAvail} transport${nAvail === 1 ? '' : 's'} usable${caps.ssh?.s === 'available' ? ' · ssh ok' : ''}</div>`;
+      `<div class="meta">${nAvail} transport${nAvail === 1 ? '' : 's'} usable${pc.ssh_ok === 1 ? ' · ssh ok' : ''}</div>`;
     el.addEventListener('click', () => { MACH.sel = pc.id; refreshPcs(); });
     list.appendChild(el);
   }
@@ -457,6 +457,46 @@ async function refreshPcs() {
   }
 }
 
+/* install-state tracking — one row per managed component.
+ * sources: probe facts → PCCAP → caps rep flags, wg_*, companion. */
+function instPill(st) {
+  const map = {
+    run:  ['installed · running', 'pill-active'],
+    inst: ['installed', 'pill-available'],
+    no:   ['not installed', 'pill-dim'],
+    unk:  ['not probed', 'pill-dim'],
+  };
+  const [t, c] = map[st] || map.unk;
+  return `<span class="pill ${c}">${t}</span>`;
+}
+
+function compState(pc, key) {
+  const caps = pcCaps(pc);
+  const probed = pc.ssh_ok === 1 ||
+    Object.values(caps).some(c => c.s && c.s !== 'unknown');
+  switch (key) {
+    case 'pkrecv': {
+      const c = caps['udp-zero'] || {};
+      if (c.rep === 1) return { st: c.s === 'active' ? 'run' : 'inst', why: c.why };
+      return { st: probed ? 'no' : 'unk', why: c.why || '' };
+    }
+    case 'usbip': {
+      const c = caps['usbip-virt'] || {};
+      if (c.rep === 1) return { st: 'inst', why: c.why };
+      return { st: probed ? 'no' : 'unk', why: c.why || '' };
+    }
+    case 'companion':
+      if (pc.companion) return { st: pc.companion_online ? 'run' : 'inst',
+        why: pc.companion_online ? 'reporting' : 'installed — not reporting' };
+      return { st: probed ? 'no' : 'unk', why: '' };
+    case 'agent':
+      if (pc.wg_installed) return { st: pc.wg_active ? 'run' : 'inst',
+        why: pc.wg_ip ? `peer ${pc.wg_ip}${pc.wg_configured ? '' : ' — not configured'}` : '' };
+      return { st: probed ? 'no' : 'unk', why: '' };
+  }
+  return { st: 'unk', why: '' };
+}
+
 function renderMachDetail() {
   const det = document.getElementById('mach-detail');
   const pc = MACH.pcs.find(p => p.id === MACH.sel);
@@ -464,57 +504,77 @@ function renderMachDetail() {
   if (!pc) { det.innerHTML = '<div class="hint">Select a PC on the left, or add one via SSH.</div>'; return; }
   const caps = pcCaps(pc);
   const wgState = !pc.wg_configured ? 'not configured' : (pc.wg_active ? 'active' : 'waiting for handshake');
-  /* per-service actions — only supported ops are offered */
-  const SVC_DEFS = [
-    { t: 'udp-zero',   comp: 'pkrecv', unit: 'pkrecv',
-      acts: ['install','uninstall','start','stop','restart'] },
-    { t: 'usbip-virt', comp: 'usbip',  unit: null, acts: ['install','uninstall'] },
-    { t: 'usbip-real', comp: 'usbip',  unit: null, acts: [] },
-    { t: 'bt-zero',    comp: null,     unit: null, acts: [] },
-    { t: 'bt-pico',    comp: null,     unit: null, acts: [] },
-    { t: 'usb-pico',   comp: null,     unit: null, acts: ['claim-usb'] },
-    { t: 'companion',  comp: 'companion', unit: null, acts: ['uninstall'] },
+
+  /* managed components — real install/uninstall paths */
+  const COMP_DEFS = [
+    { key: 'pkrecv',    name: 'pkrecv',    sub: 'UDP receiver',
+      comp: 'pkrecv', unit: 'pkrecv' },
+    { key: 'usbip',     name: 'usbip',     sub: 'USB/IP client',
+      comp: 'usbip', unit: null },
+    { key: 'companion', name: 'companion', sub: 'tray app',
+      comp: 'companion', unit: null },
+    { key: 'agent',     name: 'pk-agent',  sub: 'secure transport + WireGuard',
+      comp: 'agent', unit: 'pk-agent', provision: true },
   ];
-  const svcRows = SVC_DEFS.map(d => {
-    const c = caps[d.t] || { s: 'unknown' };
-    const btns = d.acts.map(a => {
-      if (a === 'claim-usb')
-        return `<button class="mini" data-claim-usb="1">claim usb pico</button>`;
-      if (a === 'install' || a === 'uninstall')
-        return `<button class="mini ${a==='uninstall'?'danger':''}" data-comp="${d.comp}" data-op="${a}">${a}</button>`;
-      return `<button class="mini" data-unit="${d.unit}" data-act="${a}">${a}</button>`;
-    }).join('');
-    return `<div class="svc-row"><span class="nm">${CAP_LABEL[d.t]||d.t}</span>${capPill(c)}` +
-      `<span class="why">${c.why || ''}</span><span class="acts">${btns}</span></div>`;
+  const compRows = COMP_DEFS.map(d => {
+    const ci = compState(pc, d.key);
+    const inst = ci.st === 'inst' || ci.st === 'run';
+    const btns = [];
+    if (!inst) {
+      if (d.provision)
+        btns.push(`<button class="mini" data-provision="1">provision…</button>`);
+      else
+        btns.push(`<button class="mini" data-op="install" data-comp="${d.comp}">install</button>`);
+    }
+    else {
+      btns.push(`<button class="mini danger" data-op="uninstall" data-comp="${d.comp}">uninstall</button>`);
+      if (d.unit) for (const a of ['start','stop','restart'])
+        btns.push(`<button class="mini" data-unit="${d.unit}" data-act="${a}">${a}</button>`);
+    }
+    return `<tr><td class="cn">${d.name}<small>${d.sub}</small></td>` +
+      `<td>${instPill(ci.st)}</td><td class="why">${ci.why || ''}</td>` +
+      `<td class="acts">${btns.join('')}</td></tr>`;
   }).join('');
-  const sshc = caps.ssh || { s: 'unknown' };
+
+  /* transports — routing view, read-only except usb claim */
+  const TR_DEFS = ['usb-pico','udp-zero','usbip-virt','usbip-real','bt-zero','bt-pico'];
+  const trRows = TR_DEFS.map(t => {
+    const c = caps[t] || { s: 'unknown' };
+    const claim = t === 'usb-pico'
+      ? '<button class="mini" data-claim-usb="1">claim usb pico</button>' : '';
+    return `<div class="svc-row"><span class="nm">${CAP_LABEL[t]||t}</span>${capPill(c)}` +
+      `<span class="why">${c.why || ''}</span><span class="acts">${claim}</span></div>`;
+  }).join('');
+
+  const sshc = pc.ssh_ok === 1
+    ? { s: 'available', why: 'key auth verified' }
+    : { s: 'unknown', why: 'run a probe to verify key access' };
   det.innerHTML =
-    `<div class="mach-sec"><h3>Information</h3>` +
-      `<div class="svc-row"><span class="nm">Name</span><input id="det-name" value="${pc.name || ''}"></div>` +
-      `<div class="svc-row"><span class="nm">Identifier</span><span>${pc.id}</span></div>` +
-      `<div class="svc-row"><span class="nm">OS</span><span>${pc.os || 'unknown'}</span></div>` +
-      `<div class="svc-row"><span class="nm">Address</span><input id="det-addr" value="${pc.addr || ''}"></div>` +
-      `<div class="svc-row"><button id="det-save" class="mini">Save info</button><span id="det-save-out" class="hint"></span></div>` +
-    `</div>` +
-    `<div class="mach-sec"><h3>Remote access</h3>` +
-      `<div class="svc-row"><span class="nm">SSH</span>${capPill(sshc)}<span class="why">${sshc.why || ''}</span></div>` +
-      `<div class="svc-row"><span class="nm">User</span><input id="det-user" value="${pc.ssh_user || ''}">` +
-      `<span class="nm" style="width:auto">Port</span><input id="det-port" value="${pc.ssh_port || 22}" style="width:60px"></div>` +
-      `<div class="svc-row"><button id="det-probe" class="mini">Test access + discover services</button>` +
+    `<div class="mach-sec"><h3>${pc.name || pc.id}</h3>` +
+      `<div class="id-grid">` +
+        `<label>Name<input id="det-name" value="${pc.name || ''}"></label>` +
+        `<label>Address<input id="det-addr" value="${pc.addr || ''}"></label>` +
+        `<label>SSH user<input id="det-user" value="${pc.ssh_user || ''}"></label>` +
+        `<label>SSH port<input id="det-port" value="${pc.ssh_port || 22}"></label>` +
+      `</div>` +
+      `<div class="svc-row"><span class="why">${pc.id} · ${pc.os || pc.os_ver || 'os unknown'}${pc.arch ? ' · ' + pc.arch : ''}</span>` +
+      `<span class="acts"><button id="det-save" class="mini">save info</button>` +
+      `<button id="det-probe" class="mini">probe + discover</button></span>` +
       `<span id="det-probe-out" class="hint"></span></div>` +
+      `<div class="svc-row"><span class="nm">SSH</span>${capPill(sshc)}<span class="why">${sshc.why}</span></div>` +
       `<pre class="probe-out" id="det-probe-log" style="display:none"></pre>` +
     `</div>` +
+    `<div class="mach-sec"><h3>Components</h3>` +
+      `<table class="comp-table"><tbody>${compRows}</tbody></table></div>` +
     `<div class="mach-sec"><h3>Secure transport</h3>` +
-      `<div class="svc-row"><span class="nm">WireGuard</span><span class="pill ${pc.wg_active ? 'pill-active' : (pc.wg_configured ? 'pill-warn' : 'pill-dim')}">${wgState}</span>` +
+      `<div class="svc-row"><span class="nm">WireGuard</span><span class="pill ${pc.wg_active ? 'pill-active' : (pc.wg_configured ? 'pill-degraded' : 'pill-dim')}">${wgState}</span>` +
       `<span class="why">${pc.wg_ip || 'no peer address'}</span></div>` +
-      `<div class="svc-row"><span class="nm">Data path</span><span class="why">UDP and USB/IP are overlay-only; no LAN fallback.</span></div>` +
-      `<div class="svc-row"><span class="nm">TLS trust</span><span class="why">Local CA copied through verified SSH during provisioning.</span></div>` +
-      `<div class="svc-row"><span class="nm">WireGuard address</span><input id="det-wg-ip" placeholder="10.77.0.2" value="${pc.wg_ip || ''}">` +
-      `<button id="det-secure" class="mini">Provision WireGuard + TLS</button></div>` +
-      `<div class="hint">Creates peer keys locally, uses verified SSH only for public-key exchange, and pins the agent to HTTPS/WireGuard. No firewall rules are installed.</div>` +
+      `<div class="svc-row"><span class="nm">Peer address</span><input id="det-wg-ip" placeholder="10.77.0.2" value="${pc.wg_ip || ''}">` +
+      `<span class="acts"><button id="det-secure" class="mini">Provision WireGuard + TLS</button></span></div>` +
+      `<div class="hint">Local key generation; verified SSH carries public keys only. UDP and USB/IP become overlay-only.</div>` +
       `<div id="det-secure-out" class="hint"></div>` +
     `</div>` +
-    `<div class="mach-sec"><h3>Services</h3>${svcRows}</div>` +
+    `<div class="mach-sec"><h3>Transports</h3>${trRows}</div>` +
     `<div class="mach-sec"><h3>Actions</h3><div class="mach-actions">` +
       `<button class="mini danger" id="det-del">Remove from Zero</button>` +
       `<button class="mini danger" id="det-del-full">Remove + uninstall pkrecv</button>` +
@@ -573,6 +633,8 @@ function renderMachDetail() {
   det.querySelectorAll('[data-claim-usb]').forEach(b => b.addEventListener('click', async () => {
     await pcCmd('PCUSB ' + pc.id); refreshPcs();
   }));
+  det.querySelectorAll('[data-provision]').forEach(b => b.addEventListener('click',
+    () => document.getElementById('det-wg-ip')?.focus()));
   det.querySelector('#det-del').addEventListener('click', async () => {
     if (!confirm(`Remove ${pc.id} from the Zero? Routes and cables are deleted. Software on the PC is left untouched.`)) return;
     await pcCmd('PCDEL ' + pc.id); MACH.sel = null; refreshPcs();

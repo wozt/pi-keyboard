@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-keyboard</title>
-<link rel="stylesheet" href="/style.css?v=0030">
+<link rel="stylesheet" href="/style.css?v=0031">
 </head>
 <body>
 <div id="screen-login" class="screen">
@@ -84,9 +84,9 @@
 
   <section id="tab-machines" class="cadre tab-pane"><h2 class="cadre-titre">Machines</h2>
     <div class="mach-wrap">
-      <div class="mach-list">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <h3 style="margin:0">PCs</h3>
+      <div class="mach-col mach-list">
+        <div class="mach-list-head">
+          <h3>PCs</h3>
           <button id="mach-add-btn" class="mini">+ Add via SSH</button>
         </div>
         <div id="mach-list"></div>
@@ -95,8 +95,8 @@
           <div class="svc-row"><span class="nm">Identifier</span><input id="add-id" placeholder="bureau"></div>
           <div class="svc-row"><span class="nm">Name</span><input id="add-name" placeholder="Office PC"></div>
           <div class="svc-row"><span class="nm">Address</span><input id="add-host" placeholder="192.168.1.10"></div>
-          <div class="svc-row"><span class="nm">SSH port</span><input id="add-port" value="22" style="width:60px">
-            <span class="nm" style="width:auto">User</span><input id="add-user" placeholder="user"></div>
+          <div class="svc-row"><span class="nm">SSH port</span><input id="add-port" value="22">
+            <span class="nm">User</span><input id="add-user" placeholder="user"></div>
           <div class="svc-row">
             <button id="add-scan" class="mini">1. Scan host key</button>
             <span id="add-scan-out" class="hint"></span>
@@ -126,30 +126,32 @@
           </div>
         </div>
       </div>
-      <div class="mach-detail" id="mach-detail">
+      <div class="mach-col mach-detail" id="mach-detail">
         <div class="hint">Select a PC on the left, or add one via SSH.</div>
       </div>
-    </div>
-
-    <h2>Bluetooth HID (Zero)</h2>
-    <div class="panel">
-      <div class="status-line"><span class="lbl">pkbt service</span><span id="bt-service" class="pill pill-dim">?</span></div>
-      <div class="status-line"><span class="lbl">Host connected</span><span id="bt-host">no</span></div>
-      <div class="status-line"><span class="lbl">Configured endpoint</span><span id="bt-endpoint" class="hint">none</span></div>
-      <div class="status-line">
-        <button id="bt-pair" class="action">Start pairing</button>
-        <span id="bt-window" class="hint"></span>
+      <div class="mach-col mach-side">
+        <div class="mach-sec">
+          <h3>Bluetooth HID (Zero)</h3>
+          <div class="status-line"><span class="lbl">pkbt service</span><span id="bt-service" class="pill pill-dim">?</span></div>
+          <div class="status-line"><span class="lbl">Host connected</span><span id="bt-host">no</span></div>
+          <div class="status-line"><span class="lbl">Configured endpoint</span><span id="bt-endpoint" class="hint">none</span></div>
+          <div class="status-line">
+            <button id="bt-pair" class="action">Start pairing</button>
+            <span id="bt-window" class="hint"></span>
+          </div>
+          <p class="hint">Shortcut: <b>Pause + B</b> — device: <b>pi-keyboard</b>.</p>
+        </div>
+        <div class="mach-sec">
+          <h3>UDP — default target</h3>
+          <div class="svc-row"><span class="nm">Enabled</span>
+            <select id="net-udp"><option value="1">yes</option><option value="0">no</option></select></div>
+          <div class="svc-row"><span class="nm">Target</span>
+            <input id="net-target" placeholder="192.168.1.100:7210"></div>
+          <div class="svc-row"><button id="net-save" class="mini">Save</button>
+            <span id="net-result" class="hint"></span></div>
+        </div>
       </div>
-      <p class="hint">Keyboard shortcut: <b>Pause + B</b> opens the same pairing window (60&nbsp;s). Device to look for on the host: <b>pi-keyboard</b>.</p>
     </div>
-
-    <h2>UDP transport — default target</h2>
-    <table class="sc-table"><tbody>
-      <tr><td>UDP enabled</td><td><select id="net-udp"><option value="1">yes</option><option value="0">no</option></select></td></tr>
-      <tr><td>Target (ip:port)</td><td><input id="net-target" size="22" placeholder="192.168.1.100:7210"></td></tr>
-    </tbody></table>
-    <button id="net-save" class="action">Save</button>
-    <span id="net-result"></span>
   </section>
 
   <section id="tab-diag" class="cadre tab-pane"><h2 class="cadre-titre">Diagnostics</h2>
@@ -220,8 +222,8 @@
   </section>
 </main>
 </div>
-<script src="/app.js?v=0030"></script>
-<script src="/patchbay.js?v=0030"></script>
+<script src="/app.js?v=0031"></script>
+<script src="/patchbay.js?v=0031"></script>
 <script>document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('pb-canvas')) pbInit(); });</script>
 </body>
 </html>
