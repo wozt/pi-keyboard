@@ -42,8 +42,6 @@ artifacts=(
   "$BUILD_DIR/pk_bootloader_wifi_firmware.uf2"
   "$BUILD_DIR/pk_firmware_0001a.uf2"
   "$BUILD_DIR/pk_firmware_0001a.bin"
-  "$BUILD_DIR/pk_firmware_0001b.uf2"
-  "$BUILD_DIR/pk_firmware_0001b.bin"
 )
 for artifact in "${artifacts[@]}"; do
   [[ -s "$artifact" ]] || fail "artefact manquant: $artifact"

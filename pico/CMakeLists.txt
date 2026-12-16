@@ -70,7 +70,7 @@ add_custom_command(TARGET pk_bootloader POST_BUILD
     COMMENT "Embedding partition table into bootloader UF2"
 )
 
-function(add_pk_firmware target version_string image_major image_minor use_tbyb)
+function(add_pk_firmware target version_string image_major image_minor)
     add_executable(${target}
         firmware/main.c
         firmware/usb_descriptors.c
@@ -90,9 +90,6 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
         PICO_CRT0_VERSION_MINOR=${image_minor}
         PK_FIRMWARE_VERSION="${version_string}"
     )
-    if(use_tbyb)
-        target_compile_definitions(${target} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
-    endif()
     target_compile_options(${target} PRIVATE -Os)
     # arch_poll: le cyw43 pilote la led (core1) et la radio bt-pico
     # (btstack ble hogp, pollué depuis la boucle core1)
@@ -113,5 +110,7 @@ function(add_pk_firmware target version_string image_major image_minor use_tbyb)
     pico_add_extra_outputs(${target})
 endfunction()
 
-add_pk_firmware(pk_firmware_0001a "PI-KEYBOARD 0001-A" 1 0 FALSE)
-add_pk_firmware(pk_firmware_0001b "PI-KEYBOARD 0001-D" 1 6 TRUE)
+# single app slot at 0x10000 — the TBYB ("0001b") variant existed only
+# for the A/B boot scheme and produced a UF2 that is not a standalone
+# executable (picotool: "not a valid RP2 executable image")
+add_pk_firmware(pk_firmware_0001a "PI-KEYBOARD 0001-A" 1 0)

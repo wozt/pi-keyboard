@@ -34,7 +34,7 @@ const LSTATUS = {active:['active','active'],fallback:['active','fallback'],stand
 /* bt links refine their cable state from the backend's real link
  * state (bstate) — a cable only goes solid when the radio confirms
  * the solicited peer, encrypted */
-const BSTATE={connected:'active',pairing:'pairing',restoring:'restoring',connecting:'connecting',disconnecting:'disconnecting',blocked:'blocked',idle:'idle',error:'error'};
+const BSTATE={connected:'active',pairing:'pairing',restoring:'restoring',connecting:'connecting',disconnecting:'disconnecting',blocked:'idle',idle:'idle',error:'error'};
 const pbIsBt=t=>t==='bt-zero'||t==='bt-pico';
 const pbLinkKey=l=>{
   let k=l.status||'standby';
@@ -198,11 +198,18 @@ function pbRender(){
   const realInstSel=new Set([...realLive].filter(l=>l.pc===selPc).map(instKey).filter(Boolean));
   const realInstFar=new Set([...realLive].filter(l=>l.pc!==selPc).map(instKey).filter(Boolean));
   /* solicited link still establishing — orange pulse while the
-   * backend works through pairing/restore/connect */
+   * backend works through pairing/restore/connect. blocked is NOT
+   * pending: it means the peer archived the bond (unsolicited) and
+   * must render grey like any other idle transport */
   const connInst=new Set(selLinks.filter(l=>l.status==='connecting'||
-    (pbIsBt(l.transport)&&['pairing','restoring','disconnecting','blocked'].includes(l.bstate)))
+    (pbIsBt(l.transport)&&l.solicit===1&&
+     ['pairing','restoring','connecting','disconnecting'].includes(l.bstate)))
     .map(instKey).filter(Boolean));
-  const selInst=new Set(selLinks.filter(l=>l.status!=='unavailable')
+  /* bt transports are on-demand: unsolicited ones stay grey even
+   * though they exist on the selected pc's path — only a solicited
+   * bt link joins the highlighted set */
+  const selInst=new Set(selLinks.filter(l=>l.status!=='unavailable'&&
+    (!pbIsBt(l.transport)||l.solicit===1))
     .map(instKey).filter(Boolean));
   const devInPath=dev=>(dev.fns||[]).some(f=>{
     for(const a of(d.aggregators||[])){

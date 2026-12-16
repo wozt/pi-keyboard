@@ -29,5 +29,6 @@ void pk_bt_conn_diag(uint8_t out[10]); /* conn/recovery diag for GET_STATUS */
 uint8_t pk_bt_adv_diag(void);       /* last gap_* return codes */
 uint8_t pk_bt_adv_calls_diag(void); /* advertisements_on invocations */
 void pk_bt_tlv_diag(uint8_t out[4]); /* db/queue/send/drop counters */
+uint8_t pk_bt_tlv_applied_diag(void); /* restore records processed */
 
 #endif

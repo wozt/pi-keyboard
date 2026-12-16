@@ -38,6 +38,7 @@
 #include <dirent.h>
 #include <sched.h>
 #include <signal.h>
+#include <ctype.h>
 #include "pkuv.h"
 
 #include "pk_protocol.h"
@@ -386,7 +387,9 @@ static int uart_set_baud(int fd, uint32_t baud) {
     return tcsetattr(fd, TCSANOW, &tio);
 }
 
-static void send_frame(uint8_t type, const uint8_t *payload, uint16_t len);
+static bool send_frame(uint8_t type, const uint8_t *payload, uint16_t len);
+static void send_frame_ctrl(uint8_t type, const uint8_t *payload, uint16_t len);
+static void tx_defer_pump(void);
 static bool txbuf_drain(void);
 
 /* ---------- robust baud negotiation ----------
@@ -445,7 +448,7 @@ static uint32_t pico_baud_handshake(void) {
         if (bauds[i] != baud_cfg) {
             uint8_t pl[4];
             pk_put_u32le(pl, baud_cfg);
-            send_frame(PK_MSG_SET_BAUD, pl, 4);
+            send_frame_ctrl(PK_MSG_SET_BAUD, pl, 4);
             txbuf_drain();
             usleep(40000);
         }
@@ -469,18 +472,20 @@ static uint32_t pico_baud_handshake(void) {
 static size_t txbuf_used(void) { return (tx_head - tx_tail) % PKD_UART_TXBUF; }
 static size_t txbuf_free(void) { return PKD_UART_TXBUF - 1 - txbuf_used(); }
 
-static void txbuf_queue(const uint8_t *data, size_t len) {
+static bool txbuf_queue(const uint8_t *data, size_t len) {
     if (len > txbuf_free()) {
         tx_overruns++;
-        return;
+        return false;
     }
     for (size_t i = 0; i < len; i++) {
         txbuf[tx_head] = data[i];
         tx_head = (tx_head + 1) % PKD_UART_TXBUF;
     }
+    return true;
 }
 
 static bool txbuf_drain(void) {
+    tx_defer_pump();   /* deferred control frames go first, fifo */
     while (tx_tail != tx_head) {
         uint8_t chunk[256];
         size_t n = 0;
@@ -509,12 +514,48 @@ static bool txbuf_drain(void) {
 
 /* ---------- protocol send ---------- */
 
-static void send_frame(uint8_t type, const uint8_t *payload, uint16_t len) {
+static bool send_frame(uint8_t type, const uint8_t *payload, uint16_t len) {
     uint8_t encoded[PK_MAX_ENCODED_SIZE];
     size_t n = pk_encode_message(type, sequence, payload, len, encoded, sizeof(encoded));
     sequence = (uint16_t)((sequence + 1) & 0xffff);
     if (!sequence) sequence = 1;
-    if (n) txbuf_queue(encoded, n);
+    return n && txbuf_queue(encoded, n);
+}
+
+/* control frames (BT_UP/BT_TLV/SET_BAUD/…) must never be dropped
+ * silently — when the tx ring is full they park here and are retried
+ * at the head of every txbuf_drain(), in fifo order. hid state frames
+ * stay droppable: a lost report is corrected by the next one, a lost
+ * command is a desync. */
+#define TX_DEFER_MAX 16
+static struct {
+    uint8_t type;
+    uint16_t len;
+    uint8_t payload[512];
+} tx_defer[TX_DEFER_MAX];
+static int tx_defer_n;
+
+static void send_frame_ctrl(uint8_t type, const uint8_t *payload, uint16_t len) {
+    if (tx_defer_n == 0 && send_frame(type, payload, len)) return;
+    if (tx_defer_n >= TX_DEFER_MAX || len > sizeof(tx_defer[0].payload)) {
+        tx_overruns++;
+        fprintf(stderr, "pkdaemon: uart ctrl frame 0x%02x lost (defer full)\n", type);
+        return;
+    }
+    tx_defer[tx_defer_n].type = type;
+    tx_defer[tx_defer_n].len = len;
+    if (len) memcpy(tx_defer[tx_defer_n].payload, payload, len);
+    tx_defer_n++;
+}
+
+static void tx_defer_pump(void) {
+    while (tx_defer_n) {
+        if (!send_frame(tx_defer[0].type, tx_defer[0].payload, tx_defer[0].len))
+            return;
+        memmove(&tx_defer[0], &tx_defer[1],
+                (tx_defer_n - 1) * sizeof(tx_defer[0]));
+        tx_defer_n--;
+    }
 }
 
 /* udp v2 session identity: persistent emitter (machine-id hash) +
@@ -790,7 +831,7 @@ static void bt_pairing_start(void) {
     /* the same gesture opens the pico's discoverable window too */
     if (wired_healthy) {
         uint8_t sec = 60;
-        send_frame(PK_MSG_BT_PAIR, &sec, 1);
+        send_frame_ctrl(PK_MSG_BT_PAIR, &sec, 1);
     }
 }
 
@@ -929,9 +970,11 @@ static int btp_lkey_find(const char *mac) {
 }
 
 static void btp_lkey_save(void) {
-    mkdir("/var/lib/pi-keyboard", 0755);
+    mkdir("/var/lib/pi-keyboard", 0700);
     FILE *f = fopen(BTP_LKEY_PATH ".tmp", "w");
     if (!f) return;
+    /* sm link keys — never world/group readable */
+    fchmod(fileno(f), 0600);
     for (int i = 0; i < btp_lkey_count; i++) {
         fprintf(f, "%s\t", btp_lkeys[i].mac);
         for (int b = 0; b < 16; b++) fprintf(f, "%02x", btp_lkeys[i].key[b]);
@@ -992,8 +1035,14 @@ static struct {
     uint8_t data[BTP_TLV_DMAX];
 } btp_tlv[BTP_TLV_MAX];
 static int btp_tlv_count;
-static bool btp_tlv_pushed = true;    /* snapshot pushed since last
-                                       * change / pico reboot */
+static bool btp_tlv_pushed = true;    /* snapshot applied — confirmed by
+                                       * the pico, not just queued */
+static int btl_tlv_expect;            /* records sent in the pending push */
+static int btl_tlv_pushes;            /* unconfirmed push attempts */
+static uint64_t btl_tlv_push_ms;
+static int pico_tlv_applied = -1;     /* fw counter (status byte 51);
+                                       * -1 = firmware does not report */
+static bool btl_tlv_warned;
 
 static int btp_tlv_find(uint32_t tag) {
     for (int i = 0; i < btp_tlv_count; i++)
@@ -1002,9 +1051,11 @@ static int btp_tlv_find(uint32_t tag) {
 }
 
 static void btp_tlv_save(void) {
-    mkdir("/var/lib/pi-keyboard", 0755);
+    mkdir("/var/lib/pi-keyboard", 0700);
     FILE *f = fopen(BTP_TLV_PATH ".tmp", "w");
     if (!f) return;
+    /* le bond key material — never world/group readable */
+    fchmod(fileno(f), 0600);
     for (int i = 0; i < btp_tlv_count; i++) {
         fprintf(f, "%08x\t", btp_tlv[i].tag);
         for (int b = 0; b < btp_tlv[i].len; b++)
@@ -1020,10 +1071,16 @@ static void btp_tlv_load(void) {
     if (!f) return;
     unsigned tag;
     char hex[2 * BTP_TLV_DMAX + 1];
+    /* the scan field width must stay < sizeof(hex) — a wider one
+     * overflows the buffer before the length check ever runs */
     while (btp_tlv_count < BTP_TLV_MAX &&
-           fscanf(f, "%8x\t%2000s", &tag, hex) == 2) {
+           fscanf(f, "%8x\t%400s", &tag, hex) == 2) {
         size_t n = strlen(hex);
         if (n % 2 || n / 2 > BTP_TLV_DMAX) continue;
+        bool ok = true;
+        for (size_t i = 0; i < n; i++)
+            if (!isxdigit((unsigned char)hex[i])) { ok = false; break; }
+        if (!ok) continue;
         int i = btp_tlv_count++;
         btp_tlv[i].tag = tag;
         btp_tlv[i].len = (uint16_t)(n / 2);
@@ -1060,6 +1117,9 @@ static void btp_tlv_report(const uint8_t *payload, int len) {
     memcpy(btp_tlv[i].data, payload + 4, dlen);
     btp_tlv[i].len = (uint16_t)dlen;
     btp_tlv_pushed = false;
+    btl_tlv_pushes = 0;
+    btl_tlv_warned = false;
+    pico_tlv_applied = pico_tlv_applied < 0 ? -1 : 0;
     btp_tlv_save();
 }
 
@@ -1114,25 +1174,32 @@ static void btp_solicit_sync(void) {
  * bonded). idempotent on the pico — safe to re-assert. */
 static void btp_push_up(void) {
     if (!btp_solicited) {
-        send_frame(PK_MSG_BT_DOWN, NULL, 0);
+        send_frame_ctrl(PK_MSG_BT_DOWN, NULL, 0);
         return;
     }
     fprintf(stderr, "pkdaemon: bt-pico push_up (%s)\n", btp_solicit_payload);
-    send_frame(PK_MSG_BT_UP, (const uint8_t *)btp_solicit_payload,
+    send_frame_ctrl(PK_MSG_BT_UP, (const uint8_t *)btp_solicit_payload,
                (uint16_t)strlen(btp_solicit_payload));
     /* push the persisted LE bond snapshot when it changed or the pico
-     * rebooted — the pico applies records only for absent tags */
+     * rebooted — the pico applies records only for absent tags. stays
+     * unconfirmed until the pico reports it applied them (status byte
+     * 51, or its le db count on older firmwares); the status handler
+     * re-pushes while unconfirmed. */
     if (!btp_tlv_pushed) {
         for (int i = 0; i < btp_tlv_count; i++) {
             uint8_t pl[4 + BTP_TLV_DMAX];
             pk_put_u32le(pl, btp_tlv[i].tag);
             memcpy(pl + 4, btp_tlv[i].data, btp_tlv[i].len);
-            send_frame(PK_MSG_BT_TLV, pl, 4 + btp_tlv[i].len);
+            send_frame_ctrl(PK_MSG_BT_TLV, pl, 4 + btp_tlv[i].len);
         }
+        btl_tlv_expect = btp_tlv_count;
+        btl_tlv_pushes++;
+        btl_tlv_push_ms = route_now_ms();
         if (btp_tlv_count)
-            fprintf(stderr, "pkdaemon: bt-pico pushed %d LE bond records\n",
-                    btp_tlv_count);
-        btp_tlv_pushed = true;
+            fprintf(stderr, "pkdaemon: bt-pico pushed %d LE bond records "
+                    "(awaiting apply confirmation)\n", btp_tlv_count);
+        if (btp_tlv_count == 0)
+            btp_tlv_pushed = true;      /* nothing to apply — trivially done */
     }
     int li = btp_solicit_target[0] && strcmp(btp_solicit_target, "any")
                  ? btp_lkey_find(btp_solicit_target) : -1;
@@ -1146,12 +1213,12 @@ static void btp_push_up(void) {
         if (ok) {
             memcpy(kl + 6, btp_lkeys[li].key, 16);
             kl[22] = btp_lkeys[li].type;
-            send_frame(PK_MSG_BT_LKEY, kl, 23);
+            send_frame_ctrl(PK_MSG_BT_LKEY, kl, 23);
         }
     } else {
         /* never bonded → open the pairing window so the host
          * agent can claim us on first sight */
-        send_frame(PK_MSG_BT_PAIR, &(uint8_t){60}, 1);
+        send_frame_ctrl(PK_MSG_BT_PAIR, &(uint8_t){60}, 1);
     }
 }
 
@@ -1485,7 +1552,7 @@ static void release_all(void) {
     engine_neutral();
     /* explicit release-all for the pico: a volatile command that
      * survives even if a neutral report frame was lost in flight */
-    send_frame(PK_MSG_HID_RELEASE_ALL, NULL, 0);
+    send_frame_ctrl(PK_MSG_HID_RELEASE_ALL, NULL, 0);
     kbd_dirty = false;
     consumer_dirty = false;
 }
@@ -2482,6 +2549,9 @@ static void on_frame(void *context, const pk_frame_t *frame) {
              * force a fresh BT_UP before re-pushing the tlv snapshot */
             btp_host_connected = false;
             btp_tlv_pushed = false;
+            btl_tlv_pushes = 0;
+            btl_tlv_warned = false;
+            pico_tlv_applied = pico_tlv_applied < 0 ? -1 : 0;
             btp_solicit_key[0] = 0;
             btp_solicit_sync();
         }
@@ -2504,7 +2574,40 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         }
         if (frame->payload_len >= 51)
             memcpy(pico_bt_conn + 15, frame->payload + 47, 4);
+        if (frame->payload_len >= 52)
+            pico_tlv_applied = frame->payload[51];
         pico_status_ms = route_now_ms();
+        /* tlv snapshot restore: a push only counts once the pico
+         * confirms it applied the records — the fw applied counter
+         * (byte 51) when reported, else the le bond db count rising
+         * above zero on firmwares too old to report. while
+         * unconfirmed, re-push on a slow cadence. */
+        if (btp_solicited && !btp_tlv_pushed) {
+            bool confirmed;
+            if (pico_tlv_applied >= 0)
+                confirmed = pico_tlv_applied >= btl_tlv_expect;
+            else
+                confirmed = pico_bt_conn[15] > 0;   /* le_device_db_count */
+            if (confirmed) {
+                btp_tlv_pushed = true;
+                btl_tlv_pushes = 0;
+                fprintf(stderr, "pkdaemon: bt-pico tlv restore confirmed "
+                        "(%d records applied)\n", btl_tlv_expect);
+            } else if (route_now_ms() - btl_tlv_push_ms > 800) {
+                if (btl_tlv_pushes < 8)
+                    btp_push_up();              /* re-send the snapshot */
+                else {
+                    /* never confirmed — stop spamming but keep it
+                     * false: any later status flag change re-arms it */
+                    if (!btl_tlv_warned) {
+                        btl_tlv_warned = true;
+                        fprintf(stderr, "pkdaemon: bt-pico tlv restore "
+                                "UNCONFIRMED after %d pushes\n",
+                                btl_tlv_pushes);
+                    }
+                }
+            }
+        }
     } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
         fw_hid_latency_max_us = pk_get_u32le(frame->payload + 28);
@@ -4781,7 +4884,7 @@ static void control_handle_command(int fd, char *line) {
             return;
         }
         uint8_t kind = !strcmp(line + 9, " full") ? 1u : 0u;
-        send_frame(PK_MSG_BT_RECOVER, &kind, 1);
+        send_frame_ctrl(PK_MSG_BT_RECOVER, &kind, 1);
         control_reply(fd, kind ? "OK full recovery queued\n" : "OK HCI reset queued\n");
     } else if (!strncmp(line, "PICORESET", 9)) {
         /* full pico reboot over the uart — the ble controller has no
@@ -4790,7 +4893,7 @@ static void control_handle_command(int fd, char *line) {
             control_reply(fd, "ERR pico uart offline\n");
             return;
         }
-        send_frame(PK_MSG_REBOOT, NULL, 0);
+        send_frame_ctrl(PK_MSG_REBOOT, NULL, 0);
         control_reply(fd, "OK pico rebooting\n");
     } else if (!strncmp(line, "PCUSB ", 6)) {
         struct pkrt_pc *pc = pkrt_pc_find(&router, line + 6);
@@ -5437,7 +5540,7 @@ int main(int argc, char **argv) {
     if (baud_cfg != 115200) {
         uint8_t payload[4];
         pk_put_u32le(payload, 115200u);
-        send_frame(PK_MSG_SET_BAUD, payload, 4);
+        send_frame_ctrl(PK_MSG_SET_BAUD, payload, 4);
     }
     txbuf_drain();
     usleep(30000);

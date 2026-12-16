@@ -27,10 +27,7 @@ jobs:
             build/pico/pk_bootloader_wifi_firmware.uf2 \
             build/pico/pk_firmware_0001a.elf \
             build/pico/pk_firmware_0001a.uf2 \
-            build/pico/pk_firmware_0001a.bin \
-            build/pico/pk_firmware_0001b.elf \
-            build/pico/pk_firmware_0001b.uf2 \
-            build/pico/pk_firmware_0001b.bin; do
+            build/pico/pk_firmware_0001a.bin; do
             test -s "$f" || { echo "ARTEFACT MANQUANT: $f"; exit 1; }
           done
           ls -lh build/pico/pk_bootloader* build/pico/pk_firmware_0001*
@@ -39,8 +36,12 @@ jobs:
         run: |
           PT=../pi-keyboard-external/picotool-2.3.1/picotool/picotool
           "$PT" info -a build/pico/pk_bootloader_full.uf2
-          "$PT" info build/pico/pk_firmware_0001a.uf2
-          "$PT" info build/pico/pk_firmware_0001b.uf2
+          # l'app vit dans son slot fixe a 0x10000 (saut vector-table du
+          # bootloader, pas executable standalone): picotool inspecte le
+          # .bin, puis on verifie qu'elle est bien liee a son adresse
+          "$PT" info build/pico/pk_firmware_0001a.bin -t bin
+          arm-none-eabi-nm build/pico/pk_firmware_0001a.elf | \
+            grep -q "10010000 T __logical_binary_start"
 
       - name: Build + tests composants Zero (pkflash, pkweb, protocole)
         run: ./tools/build/build-zero.sh
@@ -65,7 +66,5 @@ jobs:
             build/pico/pk_bootloader_wifi_firmware.uf2
             build/pico/pk_firmware_0001a.uf2
             build/pico/pk_firmware_0001a.bin
-            build/pico/pk_firmware_0001b.uf2
-            build/pico/pk_firmware_0001b.bin
           if-no-files-found: error
           retention-days: 30

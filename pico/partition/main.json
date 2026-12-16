@@ -16,7 +16,7 @@
   },
   "partitions": [
     {
-      "name": "pi-keyboard-app-a",
+      "name": "pi-keyboard-app",
       "id": 0,
       "start": "64K",
       "size": "1536K",
@@ -30,24 +30,7 @@
       }
     },
     {
-      "name": "pi-keyboard-app-b",
-      "id": 0,
-      "size": "1536K",
-      "families": [
-        "rp2350-arm-s"
-      ],
-      "permissions": {
-        "secure": "rw",
-        "nonsecure": "rw",
-        "bootloader": "rw"
-      },
-      "link": [
-        "a",
-        0
-      ]
-    },
-    {
-      "name": "pi-keyboard-wifi-a",
+      "name": "pi-keyboard-wifi",
       "id": "0x776966696669726d",
       "start": "3136K",
       "size": "256K",
@@ -59,25 +42,6 @@
         "nonsecure": "rw",
         "bootloader": "rw"
       },
-      "ignored_during_riscv_boot": true,
-      "no_reboot_on_uf2_download": true
-    },
-    {
-      "name": "pi-keyboard-wifi-b",
-      "id": 12345,
-      "size": "256K",
-      "families": [
-        "cyw43-firmware"
-      ],
-      "permissions": {
-        "secure": "rw",
-        "nonsecure": "rw",
-        "bootloader": "rw"
-      },
-      "link": [
-        "a",
-        2
-      ],
       "ignored_during_riscv_boot": true,
       "no_reboot_on_uf2_download": true
     }

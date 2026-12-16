@@ -445,7 +445,9 @@ static void bt_packet_handler(uint8_t packet_type, uint16_t channel,
                 gap_request_connection_parameter_update(
                     con_handle, 10, 12, 0, 400);
             } else if (con_handle != HCI_CON_HANDLE_INVALID) {
-                gap_delete_bonding(peer_addr_type, peer_addr);
+                /* never delete the bond on an encryption failure — a
+                 * dropped link heals by reconnecting; a deleted bond
+                 * forces a destructive re-pair on both sides */
                 gap_disconnect(con_handle);
             }
             break;
@@ -535,9 +537,9 @@ static void sm_packet_handler(uint8_t packet_type, uint16_t channel,
                 packet, id);
             peer_verify_pending = false;
             if (have_want_host && memcmp(id, want_host, 6) != 0) {
-                gap_delete_bonding(
-                    sm_event_identity_resolving_succeeded_get_identity_addr_type(
-                        packet), id);
+                /* wrong identity — drop the link but keep the stored
+                 * bond: deleting it while the peer keeps its own half
+                 * produces the permanent key-mismatch death spiral */
                 gap_disconnect(con_handle);
                 con_handle = HCI_CON_HANDLE_INVALID;
             }
@@ -556,14 +558,14 @@ static void sm_packet_handler(uint8_t packet_type, uint16_t channel,
             break;
         case SM_EVENT_IDENTITY_CREATED: {
             /* fresh bond recorded — the revealed identity must be the
-             * solicited host, else drop it and erase the bond */
+             * solicited host, else drop the link. the just-created
+             * bond is left in place: it is harmless, and deleting
+             * bonds from an event handler has repeatedly caused
+             * unrecoverable mismatches */
             bd_addr_t id;
             sm_event_identity_created_get_identity_address(packet, id);
             peer_verify_pending = false;
             if (have_want_host && memcmp(id, want_host, 6) != 0) {
-                gap_delete_bonding(
-                    sm_event_identity_created_get_identity_addr_type(
-                        packet), id);
                 gap_disconnect(con_handle);
                 con_handle = HCI_CON_HANDLE_INVALID;
             }
@@ -642,6 +644,7 @@ struct tlv_rpt {
 static volatile struct tlv_rpt tlv_rpt[TLV_RPT_RING];
 static volatile uint32_t tlv_rpt_head, tlv_rpt_tail;
 static volatile uint8_t diag_tlv_queued, diag_tlv_sent, diag_tlv_dropped;
+static volatile uint8_t diag_tlv_applied;    /* restore records processed */
 /* set while injecting daemon-pushed records — don't echo restores
  * back as newly learned bonds */
 static volatile bool tlv_restore_active;
@@ -841,6 +844,10 @@ void pk_bt_core1_step(void) {
                     le_device_db_tlv_configure(&ram_tlv_impl, NULL);
                 }
                 tlv_restore_active = false;
+                /* received AND processed — a skipped record (tag
+                 * already present) counts too: the resulting state
+                 * matches what the daemon pushed */
+                diag_tlv_applied++;
                 break;
             }
             case PK_MSG_BT_RECOVER:
@@ -1021,4 +1028,8 @@ void pk_bt_tlv_diag(uint8_t out[4]) {
     out[1] = diag_tlv_queued;
     out[2] = diag_tlv_sent;
     out[3] = diag_tlv_dropped;
+}
+
+uint8_t pk_bt_tlv_applied_diag(void) {
+    return diag_tlv_applied;
 }

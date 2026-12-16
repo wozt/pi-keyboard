@@ -405,6 +405,10 @@ static int is_pico_named(const char *nm, const char *al) {
  * look like a new device), then the wanted advertised name, then the
  * per-transport peripheral identity so an unsolicited device we
  * previously paired is still found and blocked. */
+/* returns 1 on a single unambiguous match, 0 when absent, -1 when
+ * several devices satisfy the heuristic — the caller must NOT
+ * connect or pair in that case: picking one at random is how a
+ * foreign raspberry pi gets bonded */
 static int find_dev(const char *want_name, const char *want_addr,
                     int is_pico, struct dev_info *out) {
     GVariant *mo = g_dbus_connection_call_sync(
@@ -416,7 +420,7 @@ static int find_dev(const char *want_name, const char *want_addr,
     GVariantIter *it = g_variant_iter_new(objs);
     gchar *path; GVariant *ifaces;
     struct dev_info cand = {0};
-    int found = 0;
+    int found = 0, nmatch = 0;
     while (g_variant_iter_next(it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
         if (!strstr(path, "/hci0/")) { g_variant_unref(ifaces); continue; }
         GVariant *props = g_variant_lookup_value(ifaces, "org.bluez.Device1", NULL);
@@ -441,6 +445,7 @@ static int find_dev(const char *want_name, const char *want_addr,
                 match = 1;
             }
             if (match) {
+                nmatch++;
                 snprintf(cand.path, sizeof(cand.path), "%s", path);
                 snprintf(cand.name, sizeof(cand.name), "%s", nm);
                 snprintf(cand.alias, sizeof(cand.alias), "%s", al);
@@ -454,6 +459,7 @@ static int find_dev(const char *want_name, const char *want_addr,
                 if (by_addr) {          /* identity beats name */
                     g_variant_unref(props);
                     g_variant_unref(ifaces);
+                    nmatch = 1;         /* a mac match is never ambiguous */
                     break;
                 }
             }
@@ -464,8 +470,8 @@ static int find_dev(const char *want_name, const char *want_addr,
     g_variant_iter_free(it);
     g_variant_unref(objs);
     g_variant_unref(mo);
-    if (found) *out = cand;
-    return found;
+    if (found && nmatch == 1) *out = cand;
+    return nmatch > 1 ? -1 : found;
 }
 
 static void call_noarg(const char *path, const char *method) {
@@ -773,6 +779,14 @@ static void bt_tick(const char *doc) {
         int have = find_dev(l->want ? l->want_name : NULL,
                             l->remote_addr,
                             !strcmp(l->transport, "bt-pico"), &d);
+        if (have < 0) {
+            /* several candidates fit the heuristic — connecting to
+             * the wrong raspberry pi is worse than not connecting */
+            fprintf(stderr, "pk-agent: %s ambiguous devices — "
+                    "refusing to connect\n", l->transport);
+            btl_set(l, BTL_ERROR);
+            continue;
+        }
         if (!have) {
             if (l->want) {
                 missing = 1;
