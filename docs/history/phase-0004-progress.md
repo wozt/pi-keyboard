@@ -235,12 +235,10 @@ is kept. Firmware images embed their blob (self-contained).
   `picotool info -a` on the images, zero build + protocol test,
   artifact upload. Real failure if a target is missing.
 
-**A/B checks (static, off-hardware)**: `picotool info -a`
-on `pk_bootloader_full.uf2` — singleton partition table, verified
-hash: app-a `0x10000→0x190000`, app-b `0x190000→0x310000` (linked),
-wifi-a `0x310000→0x350000` (id `0x776966696669726d`), wifi-b
-`0x350000→0x390000` (linked) — layout unchanged, compatible with
-deployed devices and pkflash. Firmware a=1.0 / b=1.4+tbyb.
+**Partition checks (static, off-hardware)**: `picotool info -a`
+on `pk_bootloader_full.uf2` — partition table, verified
+hash — layout unchanged, compatible with
+deployed devices and pkflash.
 
 **Tools**: SDK 2.3.1, picotool 2.3.1, TinyUSB 86ad6e56c,
 cyw43-driver 055d642, arm-none-eabi-gcc 14.2.1, cmake 3.31.6,

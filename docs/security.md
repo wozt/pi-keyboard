@@ -67,7 +67,7 @@ encryption. It restricts first pairing to the pair window or an already
 bonded, selected peer. Just Works encrypts traffic but cannot authenticate
 the first pairing against an active MITM; authenticated SSH provisioning does
 not remove that Bluetooth limitation. Pico bonds remain RAM-backed rather
-than being written blindly into the A/B firmware flash.
+than being written blindly into the firmware flash.
 
 On the PC, the BlueZ `NoInputNoOutput` agent accepts Just Works only for a
 name currently requested by the authenticated HTTPS graph; it rejects an

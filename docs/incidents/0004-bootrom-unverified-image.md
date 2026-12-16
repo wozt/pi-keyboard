@@ -6,7 +6,7 @@ After a routine `pkflash update`, the Pico never booted an application
 again: it fell back to the UART recovery banner `PI-KEYBOARD-BOOT`
 after every reset — power-cycles included. Flashing *known-good*
 images (including binaries that had run for days) through the recovery
-UART changed nothing, and `picotool` loads of both A/B partitions in
+UART changed nothing, and `picotool` loads in
 BOOTSEL mode produced the same silence.
 
 ## Diagnosis
@@ -25,8 +25,8 @@ codes of the bootrom calls plus the watchdog-scratch breadcrumbs):
 "verified". Our images were built without a hash block: the RP2350
 bootrom only marks an `IMAGE_DEF` verified when the image carries a
 SHA-256 hash (see `pico_hash_binary` / `pico_sign_binary` in the
-`pico_w/wifi/ota_update` example). The un-hashed A/B images were
-invisible to the A/B picker, hence `NOT_FOUND`.
+`pico_w/wifi/ota_update` example). The un-hashed images were
+invisible to the bootrom's image pick, hence `NOT_FOUND`.
 
 Confirming test: `picotool seal --hash` on the existing binary
 (without rebuilding it) made `rom_pick_ab_partition` accept it

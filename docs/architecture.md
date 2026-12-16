@@ -17,8 +17,8 @@ PC side: pk-agent (pairing/attach healer) + pkrecv
 ```
 
 - **Pico 2 W = wired USB HID bridge only.** UART in, USB HID out
-  (NKRO kbd + consumer + mouse composite), LED back-channel, A/B
-  bootloader. Its *native* radio transports are abandoned — cyw43 RF
+  (NKRO kbd + consumer + mouse composite), LED back-channel,
+  single-slot bootloader. Its *native* radio transports are abandoned — cyw43 RF
   freezes are not recoverable by watchdog (history/phase-0004-progress).
   Core1 additionally runs btstack for the `bt-pico` BLE path.
 - **Zero 2 W = all intelligence.** evdev capture/grab, routing,
@@ -94,7 +94,7 @@ re-emit full state on new path (relative mouse: buttons only).
 ## Protocols
 
 - **UART Zero↔Pico**: COBS+CRC32 frames (`common/protocol/`), 2 Mbaud,
-  A/B update + telemetry + HID reports + LED back-channel + `BT_HID`
+  update + telemetry + HID reports + LED back-channel + `BT_HID`
   reports for core1.
 - **UDP v2** (`PK02`, port 7210): seq + full-state payloads; receiver
   tolerates reordering, releases all after 1 s silence.
@@ -113,7 +113,8 @@ Caddy+local CA, BLE = Just Works SC + solicitation gates + pair window
 
 ## Update & recovery
 
-- Pico: A/B partitions + UART bootloader, `pkflash`/`pi-keyboard-flash`,
+- Pico: single `pi-keyboard-app` partition + UART bootloader (vector-table
+  jump to `0x10000`), `pkflash`/`pi-keyboard-flash`,
   hash-verified images (bootrom refuses unhashed), anti-loop counter.
 - Zero: systemd units; `pk-usb-recovery` rebinds flaky probes at boot.
 - PC: `pk-agent` self-heals dead hog attaches (~2 s) and stale bonds.

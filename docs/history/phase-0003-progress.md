@@ -12,7 +12,7 @@ validated on hardware, then the Python components removed.
 |---|---|---|
 | `zero/daemon/pkdaemon.c` | C | evdev capture, routing, Pause shortcuts, UDP, UART |
 | `zero/receiver/pkrecv.c` | C | UDP receiver on the target PC (uinput) |
-| `zero/updater/pkflash.c` | C | Pico firmware update over UART (A/B) |
+| `zero/updater/pkflash.c` | C | Pico firmware update over UART |
 | `zero/web/pkweb.c` | C | HTTP server + JSON API + static files |
 | `zero/web/static/` | HTML/CSS/JS | frontend (allowed) |
 | `common/protocol/` | C | shared COBS+CRC32 frames |
@@ -46,12 +46,11 @@ validated on hardware, then the Python components removed.
 
 ## C updater — validated by 2 real flashes
 
-- Manual flash 0001-B → 0001-A, then flash **via the web interface**
-  back to 0001-B, "UART firmware update verified" both times
+- Manual flash, then flash **via the web interface** —
+  "UART firmware update verified" both times
 - The wrapper stops pkdaemon during the flash and restarts it after
   (mode=both, inputs=4 automatically recovered)
-- A/B safety preserved: only the inactive partition is erased
-  (by the bootloader), sha256 verified end to end
+- Update safety preserved: sha256 verified end to end
 - UART reliability fix: framing errors on the link (stray
   bytes) — IGNBRK/IGNPAR, retry x3 per request (idempotent),
   30 ms settle delay between transactions

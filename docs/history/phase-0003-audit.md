@@ -14,7 +14,7 @@
   top-row+keypad digits, no combo-key leakage.
 - UDP transport via Zero VALIDATED in pure wireless mode: keyboard+mouse,
   pkrecv uinput on PC (persistent systemd service).
-- A/B firmware update over UART, flash lockout fixed, watchdog active.
+- Firmware update over UART, flash lockout fixed, watchdog active.
 
 ## Partially implemented
 - pause+0 cycle: spec requested, not yet implemented (sc_cycle exists

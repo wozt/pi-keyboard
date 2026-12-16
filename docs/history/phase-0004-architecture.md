@@ -6,7 +6,7 @@
 
 **Pico 2 W = physical USB HID bridge only.** Receives HID
 reports over UART, emits USB HID to the PC (NKRO, mouse, consumer
-control), LED state return, A/B bootloader, diagnostics. No
+control), LED state return, UART bootloader, diagnostics. No
 network operations: the pico's native transports (wi-fi UDP 0004-D,
 bluetooth 0004-E, USB/IP 0004-G) are abandoned — the CYW43's native
 wi-fi produced hardware freezes unrecoverable by the watchdog,
@@ -27,7 +27,7 @@ USB/IP (to develop), web interface, UART communication with the pico.
 | Pause+0/1/2/3 shortcuts | Implemented, validated |
 | Keyboard/mouse hotplug | Implemented |
 | C web interface (auth, config, flash, logs) | Validated in production |
-| C UART A/B updater | Validated by real flashes |
+| C UART updater | Validated by real flashes |
 | pkrecv duplicate-tolerant | Validated (a7e4cce) |
 | UDP from the Pico (RP2350 Wi-Fi) | Missing |
 | Bluetooth HID Zero | pkbt service implemented, data path validated on bench (raw L2CAP, correct NKRO reports); real host pairing not validated (bench tooling); Pico Bluetooth absent |

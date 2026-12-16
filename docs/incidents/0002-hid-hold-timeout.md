@@ -67,4 +67,4 @@ buttons cover manual recovery.
 - Injected 6 s hold: 1 report on press, 0 during the hold
   (previously: release at 500 ms), 1 on release.
 - Auto-repeat confirmed on the real PC.
-- A/B flash via `pkweb-firmware-update.sh`, image `PI-KEYBOARD 0001-B`.
+- Flash via `pkweb-firmware-update.sh`.

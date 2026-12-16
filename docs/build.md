@@ -51,7 +51,7 @@ Raspberry Pi OS Lite 64-bit / Debian aarch64 for the Zero:
 This command performs:
 
 - CMake configuration with `PICO_BOARD=pico2_w` and SDK 2.3.1;
-- build of the bootloader, the `0001-A` and `0001-B` firmwares, and the separate CYW43 firmware;
+- build of the bootloader, the `0001-A` firmware, and the separate CYW43 firmware;
 - artifact presence check;
 - host build of the common C protocol with GCC;
 - C protocol unit tests (tests/test_pk_protocol);
@@ -65,8 +65,7 @@ Sizes may vary slightly, but the verified build produces:
 
 - `build/pico/pk_bootloader_full.uf2` — bootloader with embedded partition table;
 - `build/pico/pk_bootloader_wifi_firmware.uf2` — CYW43 firmware to flash once;
-- `build/pico/pk_firmware_0001a.uf2` and `.bin` — initial non-TBYB image version 1.0;
-- `build/pico/pk_firmware_0001b.uf2` and `.bin` — TBYB update image version 1.1.
+- `build/pico/pk_firmware_0001a.uf2` and `.bin` — application image for the single `pi-keyboard-app` slot.
 
 On the last verified build: bootloader about 35 KiB, applications about 41 KiB, CYW43 firmware about 228 KiB.
 
@@ -74,7 +73,7 @@ On the last verified build: bootloader about 35 KiB, applications about 41 KiB, 
 
 1. **picotool too old.** The `Incompatible picotool installation found` error came from the system picotool 2.1.1 while SDK 2.3.1 requires at least 2.3.0. The official variable is `picotool_DIR`, not just `PICOTOOL_EXECUTABLE`.
 2. **picotool tree layout.** The official archive must keep its `<prefix>/picotool/picotool` hierarchy; flattened extraction broke `picotoolTargets.cmake`.
-3. **TBYB.** The `PICO_CRT0_IMAGE_TYPE_TBYB=1` flag requires a `FLASH_UPDATE` boot. The initial `0001-A` image is therefore non-TBYB; `0001-B` is TBYB and must call `rom_explicit_buy`.
+3. **Single slot.** The app partition is `pi-keyboard-app` (64 KiB → 1536 KiB); the bootloader jumps straight to `0x10000` — no try-before-you-buy variant is built.
 4. **Pico 2 W LED.** It is not on GPIO25 but on `WL_GPIO0` of the CYW43. The official API is `pico_cyw43_arch_none` + `cyw43_arch_gpio_put`.
 5. **Size due to CYW43.** The Wi-Fi blob is now placed in dedicated partitions thanks to the official `CYW43_USE_FIRMWARE_PARTITION` support, instead of being embedded in each executable.
 
@@ -84,12 +83,12 @@ On the last verified build: bootloader about 35 KiB, applications about 41 KiB, 
 - SDK 2.3.1 notes: https://github.com/raspberrypi/pico-sdk/releases/tag/2.3.1
 - picotool 2.3.1 notes: https://github.com/raspberrypi/picotool/releases/tag/2.3.1
 - picotool build guide, notably `picotool_DIR`: https://github.com/raspberrypi/picotool/blob/master/BUILDING.md
-- Official RP2350 OTA/TBYB/A-B example: https://github.com/raspberrypi/pico-examples/blob/master/pico_w/wifi/ota_update/README.md
+- Official RP2350 OTA example: https://github.com/raspberrypi/pico-examples/blob/master/pico_w/wifi/ota_update/README.md
 - Official OTA example source: https://github.com/raspberrypi/pico-examples/blob/master/pico_w/wifi/ota_update/picow_ota_update.c
 - Wi-Fi partition support, official PR: https://github.com/raspberrypi/pico-sdk/pull/1969
 - Official Pico W LED example: https://github.com/raspberrypi/pico-examples/blob/master/pico_w/wifi/blink/picow_blink.c
 - `cyw43_arch` API: https://github.com/raspberrypi/pico-sdk/blob/master/src/rp2_common/pico_cyw43_arch/include/pico/cyw43_arch.h
-- RP2350 datasheet/bootrom, sections partitions, flash update boot, TBYB and address translation: https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf
+- RP2350 datasheet/bootrom, sections partitions, flash update boot and address translation: https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf
 - RP2350 bootrom UART implementation: https://github.com/raspberrypi/pico-bootrom-rp2350/blob/master/src/nsboot/nsboot_uart_client.S
 - picotool/SDK issue on the version error: https://github.com/raspberrypi/pico-sdk/issues/1990
 

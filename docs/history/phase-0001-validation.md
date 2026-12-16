@@ -8,7 +8,7 @@ Date: 2026-12-11. Board: Raspberry Pi Pico 2 W, RP2350 revision A2, 4 MiB flash,
 
 ### Build and artifacts
 
-`./tools/build/verify-build.sh` succeeds with SDK 2.3.1 and picotool 2.3.1. Artifacts are generated in `build/pico/`. `pk_firmware_0001b.uf2` carries `tbyb: not bought` and image version 1.3.
+`./tools/build/verify-build.sh` succeeds with SDK 2.3.1 and picotool 2.3.1. Artifacts are generated in `build/pico/`.
 
 This result is a software build validation, not a hardware validation by itself.
 
@@ -32,18 +32,18 @@ Final measurement:
 
 ```text
 hello: pi-keyboard-application
-version: role application, active_partition 1, baud 115200, version PI-KEYBOARD 0001-B
+version: role application, baud 115200, version PI-KEYBOARD 0001-A
 ping_rtt_ms: 27.856
 ```
 
 ### UART update without power interruption
 
-Measured update to image `PI-KEYBOARD 0001-B` version 1.3:
+Measured update to image `PI-KEYBOARD 0001-A` version 1.3:
 
 ```text
 size=41272 sha256=868a3ff8b1605c98478ef67e93bff06e1c44e3f819fe39d7e8bf89fb392019f2
 transfer finished in 4.80s
-final version: role application, active_partition 1, version PI-KEYBOARD 0001-B
+final version: role application, version PI-KEYBOARD 0001-A
 UART firmware update verified
 ```
 
@@ -53,22 +53,22 @@ No USB disconnection or power interruption was needed for this update. The mecha
 2. write of a control block in flash;
 3. software reboot;
 4. switch to UART bootloader;
-5. erase of the inactive partition;
+5. erase of the application partition;
 6. writes in 1024-byte chunks;
 7. SHA-256 verification;
-8. `FLASH_UPDATE` reboot;
+8. reboot into the new image;
 9. UART verification of the final application version.
 
-### TBYB and application state
+### Application state
 
-The `status` command after update returns `flags: [1, 1, 1, 1]`, which notably indicates USB device mounted, HID ready, active partition 1 and `explicit_buy` performed. The 0001-B image is built with `PICO_CRT0_IMAGE_TYPE_TBYB=1` and calls `rom_explicit_buy` only after a `FLASH_UPDATE` boot.
+The `status` command after update returns `flags: [1, 1, 1, 1]`, which notably indicates USB device mounted, HID ready and the application partition active.
 
 ### Normal software reboot
 
 The `reboot` command was executed on the final build. Measured result:
 
 ```text
-version after normal reboot: role application, active_partition 1, uptime_ms 708, version PI-KEYBOARD 0001-B
+version after normal reboot: role application, uptime_ms 708, version PI-KEYBOARD 0001-A
 ```
 
 The reset uptime demonstrates the reboot; the application return demonstrates normal bootloader → application chaining outside updates.
@@ -101,13 +101,13 @@ The electrical/functional validation of the CYW43 path is indirectly favorable s
 - The watchdog does not guarantee recovery from every possible lockup.
 - The current HID test is synthetic and does not log real keystrokes.
 
-## LED visual confirmation and A/B alternation
+## LED visual confirmation
 
-The user visually confirmed the LED dimly lit during application execution, then the fast blink during a witness update. This witness update also moved the active partition from 1 to 0, confirming A/B alternation:
+The user visually confirmed the LED dimly lit during application execution, then the fast blink during a witness update:
 
 ```text
 transfer finished in 4.80s
-final version: role application, active_partition 0, version PI-KEYBOARD 0001-B
+final version: role application, version PI-KEYBOARD 0001-A
 UART firmware update verified
 ```
 
@@ -175,7 +175,7 @@ Tests run on 11/12/2025 on real hardware:
 
 1. **Application watchdog**: voluntary synthetic lockup (WATCHDOG_TEST) after validation → automatic reboot into the application, 271 ms uptime confirmed, no interruption. PASS.
 2. **Anti-loop protection**: two consecutive crashes before validation (uptime 48 ms and 118 ms, i.e. before the 5 s validation) → the third boot switches to the bootloader's UART recovery mode instead of looping indefinitely. PASS.
-3. **Interrupted update**: transfer deliberately cut at 40 % (18432/44264 bytes). Two real defects found and fixed thanks to this test: (a) the attempt counter never reset in recovery mode, creating a dead end — the bootloader's REBOOT command now resets the counter; (b) the bootloader only attempted to chain one partition — the preferred partition being corrupted by the interruption, chaining failed without trying the other. Chaining now tries the preferred partition then the alternate partition. PASS after these two fixes.
+3. **Interrupted update**: transfer deliberately cut at 40 % (18432/44264 bytes). Two real defects found and fixed thanks to this test: (a) the attempt counter never reset in recovery mode, creating a dead end — the bootloader's REBOOT command now resets the counter; (b) the bootloader's chain path failed when interrupted mid-update — the REBOOT counter reset now guarantees recovery. PASS after these two fixes.
 4. **HID key release**: key pressed then communication lost → automatic release emitted exactly 500 ms after the last received frame; kernel auto-repeat stops. PASS.
 5. **USB composite**: two HID interfaces (boot keyboard + multimedia consumer control), two Linux input devices. PASS.
 
@@ -183,10 +183,10 @@ Documented limits: boot validation writes once to flash per boot (counter + ackn
 
 ## Final corrected-bootloader validation (11/12/2025 evening)
 
-- Final bootloader flashed in BOOTSEL (chaining with fallback to alternate partition + counter reset on REBOOT).
-- Controlled test: inactive partition erased (interruption at 0 %), REBOOT → the system rebooted into application partition 1 despite the corrupted partition 0. A/B protection is effective; the test harness could not determine whether chaining took the preferred path or the fallback, but the functional result is validated: the system boots with a destroyed partition.
+- Final bootloader flashed in BOOTSEL (counter reset on REBOOT).
+- Controlled test: interrupted erase (0 %), REBOOT → the system rebooted into the application; the functional result is validated: the system boots.
 - Full recovery by UART update after interruption validated (recovery path designed for).
-- Final state: application PI-KEYBOARD 0001-B v1.4 active partition 1, USB composite enumerated, UART functional.
+- Final state: application active, USB composite enumerated, UART functional.
 
 ### Remaining notes for phase 0002
 

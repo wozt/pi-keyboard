@@ -11,7 +11,7 @@
 5. TinyUSB issue #239 — https://github.com/hathach/tinyusb/issues/239 : bInterval 1 = 1 ms in full-speed, only 125 µs in high-speed
 6. UltimateHackingKeyboard firmware issue #282 — real 1000 Hz keyboard polling measurements
 7. USB 2.0 spec §5.7.4 / HID 1.11 : interrupt IN endpoint full-speed, linear bInterval 1–255 frames of 1 ms
-8. RP2350 bootrom A/B — datasheet section 5.1 : bootrom prefers the higher version of an A/B pair, TBYB protects against unvalidated images; official pico-examples `ota_update` example
+8. RP2350 bootrom — datasheet section 5.1; official pico-examples `ota_update` example
 9. ticktrace.io RP2350 UART cookbook — verified divider table for 150 MHz clk_peri
 
 ## Retained facts
@@ -33,6 +33,6 @@ The final choice will depend on measured reliability on the real wiring (untwist
 
 The RP2350 is full-speed only: one USB frame = 1 ms, bInterval=1 already configured. Even with a perfect system, HID transmission undergoes 0 to 1 ms of frame wait plus transfer time (~50 µs for 8 bytes). Total added latency therefore cannot be guaranteed under 1 ms in the worst case; we will measure min/mean/median/P95/P99/max and compare against this limit.
 
-### A/B recovery
+### Boot recovery
 
-The bootrom's TBYB mechanism prevents booting an unvalidated image in normal boot, but doesn't count repeated failures: a validated firmware that crashes after validation can loop indefinitely. The attempt counter must be implemented in the bootloader, in the flash control block (persistent, survives watchdog resets and power cuts).
+The attempt counter must be implemented in the bootloader, in the flash control block (persistent, survives watchdog resets and power cuts).

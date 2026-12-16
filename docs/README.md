@@ -18,7 +18,7 @@
 | `0001-uart-lockup.md` | keyboard lost ~1 h: pkrecv reorder rejection + duplicated sends + baud desync (+ contaminated test methodology) |
 | `0002-hid-hold-timeout.md` | 500 ms Pico hold timeout killed auto-repeat → unlimited hold + explicit sync |
 | `0003-btpico-rf-wedge.md` | cyw43439 Classic baseband deaf-on-air — superseded by the BLE migration |
-| `0004-bootrom-unverified-image.md` | RP2350 bootrom needs hashed IMAGE_DEF for A/B pick |
+| `0004-bootrom-unverified-image.md` | RP2350 bootrom needs hashed IMAGE_DEF to pick an image |
 | `0005-hogp-dead-first-attach.md` | bluez 5.82 hog-lib drops `0x23` multi-notifications → patched bluetoothd (`pc/bluez/`) |
 
 ## `history/` — context only
