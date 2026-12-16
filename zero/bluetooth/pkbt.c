@@ -55,7 +55,10 @@
 /* filtered view of pk_composite_desc — the daemon's UP payload carries
  * the live gamepad-slot count; the served map only carries that many
  * gamepad collections so the host sees one controller per live
- * source, not a fixed bank of eight */
+ * source, not a fixed bank of eight.
+ * IMPORTANT: the characteristic SET is declared from the full
+ * descriptor (handles stay stable across count changes — a bonded
+ * host's cached att db keeps working); only the map VALUE is trimmed */
 static const uint8_t gp_map_block[] = { PK_GP_REPORT_DESC(0x04) };
 #define GP_MAP_HEAD ((uint16_t)(sizeof(pk_composite_desc) - 8 * sizeof(gp_map_block)))
 #define GP_ID_OFF   7u    /* report-id byte offset inside a gp block */
@@ -221,14 +224,16 @@ static int nble_reps;
 static void parse_report_map(void) {
     nble_reps = 0;
     uint8_t current_id = 0;
-    const uint8_t *d = report_desc;
-    for (uint16_t i = 0; i < report_desc_len;) {
+    /* the characteristic set is built from the FULL descriptor —
+     * stable handles, only the served map value is trimmed */
+    const uint8_t *d = pk_composite_desc;
+    for (uint16_t i = 0; i < sizeof(pk_composite_desc);) {
         uint8_t item = d[i];
         uint16_t size = item & 0x03;
         if (size == 3) size = 4;
         uint8_t type = item & 0xFC;
         if (type == 0x84) {              /* report id */
-            if (i + 1u < report_desc_len) current_id = d[i + 1];
+            if (i + 1u < sizeof(pk_composite_desc)) current_id = d[i + 1];
         } else if (type == 0x80 || type == 0x90 || type == 0xB0) {
             uint8_t rt = (type == 0x80) ? 1 : (type == 0x90) ? 2 : 3;
             gboolean found = FALSE;

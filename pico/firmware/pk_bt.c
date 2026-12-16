@@ -195,14 +195,17 @@ static void build_report_map(void) {
 static void parse_report_map(void) {
     num_ble_reports = 0;
     uint8_t current_id = 0;
-    const uint8_t *d = dyn_map;
-    for (uint16_t i = 0; i < dyn_map_len;) {
+    /* the characteristic set is built from the FULL descriptor —
+     * stable handles across count changes (a bonded host's cached
+     * att db keeps working); only the served map value is trimmed */
+    const uint8_t *d = pk_composite_desc;
+    for (uint16_t i = 0; i < sizeof(pk_composite_desc);) {
         uint8_t item = d[i];
         uint16_t size = item & 0x03;
         if (size == 3) size = 4;
         uint8_t type = item & 0xFC;
         if (type == 0x84) {                    /* report id */
-            if (i + 1 < dyn_map_len)
+            if (i + 1 < sizeof(pk_composite_desc))
                 current_id = d[i + 1];
         } else if (type == 0x80 || type == 0x90 || type == 0xB0) {
             uint8_t rtype = (type == 0x80) ? 1 : (type == 0x90) ? 2 : 3;
@@ -912,13 +915,14 @@ void pk_bt_core1_step(void) {
                 }
                 break;
             case PK_MSG_GP_COUNT:
-                /* gamepad slots changed — the gatt db is built once
-                 * at stack init, so a live change goes through the
-                 * full radio bounce (rare: pad plug/unplug) */
+                /* gamepad slots changed — the map is served live via
+                 * att_read_cb and handles are stable, so a plain
+                 * reconnect re-reads the new shape (no radio bounce) */
                 if (c.len >= 1 && c.data[0] != bt_gp_count) {
                     bt_gp_count = c.data[0] <= 8 ? c.data[0] : 8;
-                    if (bt_armed) pk_bt_recover_cyw43();
-                    else build_report_map();
+                    build_report_map();
+                    if (con_handle != HCI_CON_HANDLE_INVALID)
+                        gap_disconnect(con_handle);
                 }
                 break;
             default:
