@@ -1371,8 +1371,7 @@ static int backend_usb_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_
         send_frame(PK_MSG_HID_GAMEPAD, hid, sizeof(hid));
         return 0;
     }
-    send_frame(uart_msg, payload, (uint16_t)len);
-    return 0;
+    return send_frame(uart_msg, payload, (uint16_t)len) ? 0 : -1;
 }
 
 static int backend_udp_emit(int pc_index, int ep, uint8_t uart_msg, uint8_t udp_type,
@@ -4269,6 +4268,7 @@ static void engine_flush_kind(int kind) {
         for (int a = 0; a < PKM_MAX_AGGS; a++) agg_st[a].d_gamepad = false;
         return;
     }
+    bool emitted = false;
     for (int oi = 0; oi < eng_out_count; oi++) {
         struct eng_out *o = &eng_out[oi];
         if (!(o->kinds & (1u << kind))) continue;
@@ -4312,15 +4312,19 @@ static void engine_flush_kind(int kind) {
             payload[3] = (uint8_t)clamp8(w);
             uart_msg = PK_MSG_HID_MOUSE; udp_type = PKR_TYPE_MOUSE;
         }
-        backend_emit(o->pc, o->ep, uart_msg, udp_type, payload,
+        if (backend_emit(o->pc, o->ep, uart_msg, udp_type, payload,
                      kind == PKFN_KEYBOARD ? PKD_KBD_REPORT_LEN :
-                     kind == PKFN_MOUSE ? 4 : 2);
+                     kind == PKFN_MOUSE ? 4 : 2) >= 0)
+            emitted = true;
         eng_emitted[o->pc][o->ep == -2 ? 0 : o->ep + 1] |= (uint8_t)(1u << kind);
         if (o->ep == -2) last_hid_send_us = now_us();
     }
-    /* consume per-aggregator deltas and dirty flags */
+    /* consume per-aggregator deltas and dirty flags — but only when a
+     * report actually left the box: a dead/full uart must not eat
+     * pending mouse motion or a key state change */
     for (int a = 0; a < PKM_MAX_AGGS; a++) {
         struct agg_rt *s = &agg_st[a];
+        if (!emitted) continue;
         if (kind == PKFN_KEYBOARD) s->d_kbd = false;
         else if (kind == PKFN_CONSUMER) s->d_cons = false;
         else {

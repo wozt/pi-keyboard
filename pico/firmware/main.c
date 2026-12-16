@@ -65,7 +65,8 @@ static uint8_t kbd_report[PK_KBD_REPORT_LEN];
 static uint8_t kbd_boot_protocol;
 static bool kbd_dirty;
 static uint8_t consumer_report[2];
-static uint8_t mouse_report[4];   /* buttons, dx, dy, wheel - boot mouse */
+static uint8_t mouse_buttons;         /* absolute buttons state */
+static int mouse_dx, mouse_dy, mouse_wheel;  /* accumulated relative deltas */
 static bool mouse_dirty;
 static bool mouse_active;
 static bool consumer_dirty;
@@ -198,7 +199,8 @@ static void neutral_keyboard(void) {
  * mere traffic-less delay */
 static void release_all_controls(void) {
     neutral_keyboard();
-    memset(mouse_report, 0, sizeof(mouse_report));
+    mouse_buttons = 0;
+    mouse_dx = mouse_dy = mouse_wheel = 0;
     mouse_dirty = true;
     mouse_active = false;
     for (unsigned i = 0; i < HID_GAMEPADS; i++) {
@@ -221,6 +223,10 @@ static void request_hid_sync(void) {
 /* Canonical TinyUSB pattern: reports are full-state, so when the endpoint
  * is busy the latest state simply replaces the pending one and is sent on
  * a later poll. Nothing is ever lost. */
+static int8_t clamp_i8(int v) {
+    return v > 127 ? 127 : v < -128 ? -128 : (int8_t)v;
+}
+
 static void hid_pump(void) {
     if (!tud_mounted()) return;
     if (kbd_dirty && tud_hid_n_ready(HID_INSTANCE_KEYBOARD)) {
@@ -250,10 +256,14 @@ static void hid_pump(void) {
         }
     }
     if (mouse_dirty && tud_hid_n_ready(HID_INSTANCE_MOUSE)) {
-        if (tud_hid_n_mouse_report(HID_INSTANCE_MOUSE, 0, mouse_report[0],
-                                   (int8_t)mouse_report[1], (int8_t)mouse_report[2],
-                                   (int8_t)mouse_report[3], 0)) {
-            mouse_dirty = false;
+        int8_t dx = clamp_i8(mouse_dx);
+        int8_t dy = clamp_i8(mouse_dy);
+        int8_t w  = clamp_i8(mouse_wheel);
+        if (tud_hid_n_mouse_report(HID_INSTANCE_MOUSE, 0, mouse_buttons,
+                                   dx, dy, w, 0)) {
+            mouse_dx -= dx; mouse_dy -= dy; mouse_wheel -= w;
+            if (!mouse_dx && !mouse_dy && !mouse_wheel)
+                mouse_dirty = false;
         }
     }
     for (unsigned i = 0; i < HID_GAMEPADS; i++) {
@@ -418,9 +428,15 @@ static void handle_mouse_report(const pk_frame_t *frame) {
     }
     hid_reports++;
     last_hid_rx_us = time_us_32();
-    memcpy(mouse_report, frame->payload, 4);
+    /* buttons are absolute — replace; dx/dy/wheel are relative — must
+     * accumulate, not overwrite, or a fast burst (2 uart frames between
+     * two usb polls) silently drops motion */
+    mouse_buttons = frame->payload[0];
+    mouse_dx    += (int8_t)frame->payload[1];
+    mouse_dy    += (int8_t)frame->payload[2];
+    mouse_wheel += (int8_t)frame->payload[3];
     mouse_dirty = true;
-    mouse_active = mouse_report[0] != 0;
+    mouse_active = mouse_buttons != 0;
 }
 
 static void handle_consumer_report(const pk_frame_t *frame) {
