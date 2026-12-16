@@ -695,9 +695,27 @@ static void drop_peer(void) {
     if (cur_peer_path[0]) dev_call(cur_peer_path, "Disconnect");
 }
 
+/* a bonded peer reconnects with its CCCDs already enabled — bluez
+ * restores the subscription state without emitting StartNotify, so
+ * notify_count would stay 0 forever and the stream would never open.
+ * once services resolve, hogp semantics guarantee every input report
+ * is subscribed (it writes all CCCDs on attach, transition or not) —
+ * restore the flags so emission resumes on reconnected links */
+static void restore_notify(void) {
+    if (!peer_live || !peer_svc_resolved) return;
+    for (int i = 0; i < 16; i++) {
+        gobj *o = report_in[i];
+        if (o && !o->notifying) {
+            o->notifying = TRUE;
+            notify_count++;
+        }
+    }
+}
+
 /* the operational state towards the daemon: an authorized peer with
  * at least one subscribed report — that is the "stream can flow" edge */
 static void reeval_hoststate(void) {
+    restore_notify();
     gboolean full = peer_live && notify_count > 0;
     if (full != host_connected) {
         host_connected = full;
@@ -728,6 +746,7 @@ static void peer_gone(void) {
     }
     cur_peer[0] = 0;
     cur_peer_path[0] = 0;
+    peer_svc_resolved = FALSE;
     notify_count = 0;
     for (int i = 0; i < ngobjs; i++) gobjs[i].notifying = FALSE;
     /* never send stale input after a reconnection */

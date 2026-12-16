@@ -58,7 +58,7 @@
  * a stuck usb dongle accepts hci commands yet never completes a
  * connection, and only a re-enumeration heals it. */
 #define CONNECT_SETTLE_MS 45000u
-#define RADIO_FAIL_MS     90000u
+#define RADIO_FAIL_MS     30000u
 #define RADIO_RECOVER_MS  120000u
 
 /* ---------- config ---------- */
