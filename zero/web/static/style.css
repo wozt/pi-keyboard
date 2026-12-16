@@ -254,6 +254,7 @@ pre.probe-out { background:#10141d; border:1px solid #2a3040; border-radius:6px;
 .pb-node.hl-real { border-color:var(--trc,#ff5c9e); box-shadow:0 0 11px 2px #ff5c9edd; }
 .pb-node.hl-off { opacity:.65; }
 .pb-cable.hl-sel { filter:drop-shadow(0 0 2px #4ecb8d) drop-shadow(0 0 2px #4ecb8d)
+  drop-shadow(0 0 2px #4ecb8d) drop-shadow(0 0 5px #4ecb8d) drop-shadow(0 0 5px #4ecb8d)
   drop-shadow(0 0 5px #4ecb8d) drop-shadow(0 0 5px #4ecb8d); }
 .pb-cable.hl-pending { stroke:#f0932b; stroke-dasharray:7 5;
   filter:drop-shadow(0 0 4px #f0932b) drop-shadow(0 0 4px #f0932b); }
