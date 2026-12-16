@@ -111,7 +111,7 @@ static int classify_device(const char *dir)
 
 /* ---------- inventaire usb ---------- */
 
-static void usb_scan(struct pkmodel *m)
+void pkg_scan_usb(struct pkmodel *m)
 {
     const char *root = "/sys/bus/usb/devices";
     DIR *d = opendir(root);
@@ -449,10 +449,20 @@ void pkg_build(struct pkmodel *m,
                const struct pkg_input *inputs, int n_inputs,
                const struct pkrouter *router,
                const struct pkg_state *st,
-               const struct pkg_graph_config *cfg)
+               const struct pkg_graph_config *cfg,
+               const struct pkmodel *inv)
 {
     pkm_init(m);
-    usb_scan(m);
+    if (inv) {
+        for (int i = 0; i < inv->dev_count; i++) {
+            const struct pkdevice *s = &inv->dev[i];
+            struct pkdevice *d = pkm_dev_add(m, s->id, s->busid, s->cls,
+                                             s->vid, s->pid, s->name);
+            if (d) d->mounted = s->mounted;
+        }
+    } else {
+        pkg_scan_usb(m);
+    }
     attach_captured(m, inputs, n_inputs);
     attach_router(m, router);
     if (st->caps) attach_pc_caps(m, st);

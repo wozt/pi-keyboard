@@ -344,6 +344,7 @@ static void apply_leds_to_keyboards(uint8_t leds);
 static uint64_t stat_shortcuts;
 static uint64_t stat_mode_switches;
 static uint64_t started_us;
+static bool usb_inv_dirty = true;   /* inventory cache (see graph_build_current) */
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -2528,6 +2529,7 @@ static void hotplug_pump(void) {
     for (;;) {
         ssize_t n = read(inotify_fd, buf, sizeof(buf));
         if (n <= 0) break;
+        usb_inv_dirty = true;   /* /dev/input changed — rescan sysfs */
         ssize_t off = 0;
         while (off < n) {
             struct inotify_event *iev = (struct inotify_event *)(buf + off);
@@ -2544,6 +2546,12 @@ static void hotplug_pump(void) {
 static uint64_t last_hid_send_us;
 static uint32_t fw_hid_latency_last_us;
 static uint32_t fw_hid_latency_max_us;
+static uint32_t pico_rx_frames;
+static uint32_t pico_rx_errors;
+static uint32_t pico_hid_reports;
+static uint32_t pico_hid_dropped;
+static uint32_t pico_hid_timeouts;
+static uint32_t pico_loop_usb_max_us;
 static bool fw_stats_fresh;
 
 /* write the host LED state to every grabbed keyboard.
@@ -2694,8 +2702,14 @@ static void on_frame(void *context, const pk_frame_t *frame) {
             }
         }
     } else if (frame->type == PK_MSG_GET_STATS && frame->payload_len >= 32) {
+        pico_rx_frames = pk_get_u32le(frame->payload);
+        pico_rx_errors = pk_get_u32le(frame->payload + 8);
+        pico_hid_reports = pk_get_u32le(frame->payload + 12);
+        pico_hid_dropped = pk_get_u32le(frame->payload + 16);
+        pico_hid_timeouts = pk_get_u32le(frame->payload + 20);
         fw_hid_latency_last_us = pk_get_u32le(frame->payload + 24);
         fw_hid_latency_max_us = pk_get_u32le(frame->payload + 28);
+        pico_loop_usb_max_us = pk_get_u32le(frame->payload + 32);
         if (frame->payload_len >= 48) {
             pico_prev_boot_stage = pk_get_u32le(frame->payload + 40);
             pico_prev_panic_stage = pk_get_u32le(frame->payload + 44);
@@ -3351,6 +3365,12 @@ static size_t build_status(char *out, size_t cap) {
     }
     n += snprintf(out + n, cap - n, "fw_hid_latency_last_us=%u\n", fw_hid_latency_last_us);
     n += snprintf(out + n, cap - n, "fw_hid_latency_max_us=%u\n", fw_hid_latency_max_us);
+    n += snprintf(out + n, cap - n, "pico_rx_frames=%u\n", pico_rx_frames);
+    n += snprintf(out + n, cap - n, "pico_rx_errors=%u\n", pico_rx_errors);
+    n += snprintf(out + n, cap - n, "pico_hid_reports=%u\n", pico_hid_reports);
+    n += snprintf(out + n, cap - n, "pico_hid_dropped=%u\n", pico_hid_dropped);
+    n += snprintf(out + n, cap - n, "pico_hid_timeouts=%u\n", pico_hid_timeouts);
+    n += snprintf(out + n, cap - n, "pico_loop_usb_max_us=%u\n", pico_loop_usb_max_us);
     n += snprintf(out + n, cap - n, "led_frames=%llu\n", (unsigned long long)stat_led_frames);
     n += snprintf(out + n, cap - n, "shortcuts=%llu\n", (unsigned long long)stat_shortcuts);
     n += snprintf(out + n, cap - n, "mode_switches=%llu\n", (unsigned long long)stat_mode_switches);
@@ -3756,6 +3776,22 @@ static void caps_pump(void) {
     }
 }
 
+/* usb sysfs inventory cache: usb_scan is ~2ms — the inventory only
+ * changes on hotplug/usbip ops, so it's rebuilt on demand instead of
+ * on every recompile/GRAPH (which froze the input loop for ~2.5ms) */
+static struct pkmodel usb_inv;
+static uint64_t usb_inv_built_us;
+#define USB_INV_STALE_US 30000000ull /* safety rescan */
+
+static void usb_inventory_refresh(void) {
+    if (!usb_inv_dirty && now_us() - usb_inv_built_us < USB_INV_STALE_US)
+        return;
+    pkm_init(&usb_inv);
+    pkg_scan_usb(&usb_inv);
+    usb_inv_built_us = now_us();
+    usb_inv_dirty = false;
+}
+
 /* rebuilds the patchbay model from current state (evdev inputs,
  * sysfs inventory, router, backends) — shared by GRAPH/LINKVAL/LINKADD */
 static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
@@ -3847,7 +3883,8 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
                 }
             break;
         }
-    pkg_build(m, gin, n_in, &router, st, &graph_cfg);
+    usb_inventory_refresh();
+    pkg_build(m, gin, n_in, &router, st, &graph_cfg, &usb_inv);
     /* usbip-real export state → the device's own badge (fresh reads) */
     const char *rb = uvr_busid();
     if (rb[0])
@@ -4427,6 +4464,16 @@ static void graph_migrate_legacy(void) {
 
 static void control_handle_command(int fd, char *line) {
     config_trim(line);
+    /* any verb that can mutate the topology invalidates the usb
+     * inventory cache — pure reads skip it */
+    static const char *const readonly_verbs[] = {
+        "STATUS", "GETMODE", "GRAPH", "PCLIST", "GETCONF",
+        "LINKVAL", "PCSTATE", "PING",
+    };
+    bool ro = false;
+    for (size_t i = 0; i < sizeof(readonly_verbs) / sizeof(readonly_verbs[0]); i++)
+        if (!strncmp(line, readonly_verbs[i], strlen(readonly_verbs[i]))) { ro = true; break; }
+    if (!ro) usb_inv_dirty = true;
     if (!strncmp(line, "STATUS", 6)) {
         static char buf[2048];
         build_status(buf, sizeof(buf));
@@ -5341,6 +5388,41 @@ static void on_signal(int sig) {
     running = 0;
 }
 
+/* incident-0001 cause 3: the pico reboots at 115200 without
+ * warning. no frame received for 10s → full baud renegotiation.
+ * after 4 failed handshakes the port itself may be wedged
+ * (termios/driver state): close+reopen gives a clean tty. */
+static void uart_resync_check(int epoll_fd) {
+    static uint64_t last_resync_ms;
+    static unsigned resync_failures;
+    if (route_now_ms() - last_uart_rx_ms > 10000 &&
+        route_now_ms() - last_resync_ms > 15000) {
+        last_resync_ms = route_now_ms();
+        fprintf(stderr, "uart silent for 10s, renegotiating baud\n");
+        if (resync_failures >= 4 && uart_fd >= 0) {
+            fprintf(stderr, "pkdaemon: reopening uart after %u failed resyncs\n",
+                    resync_failures);
+            close(uart_fd);
+            uart_fd = uart_open(uart_path_cfg, 115200);
+            if (uart_fd < 0) {
+                perror("pkdaemon: uart reopen failed");
+            } else {
+                struct epoll_event uev = {.events = EPOLLIN, .data.u32 = 0x200};
+                epoll_ctl(epoll_fd, EPOLL_CTL_ADD, uart_fd, &uev);
+            }
+        }
+        if (uart_fd >= 0 && pico_baud_handshake()) {
+            resync_failures = 0;
+        } else {
+            resync_failures++;
+        }
+        /* the pico may have rebooted or lost the hid state: push
+         * the full state back (reports are idempotent) */
+        engine_sync();
+        txbuf_drain();
+    }
+}
+
 static void print_stats(void) {
     fprintf(stderr,
             "pkdaemon stats: events=%llu reports=%llu uart_bytes=%llu overruns=%u write_errors=%llu\n"
@@ -5658,35 +5740,7 @@ int main(int argc, char **argv) {
          * warning. no frame received for 10s → full baud renegotiation.
          * after 4 failed handshakes the port itself may be wedged
          * (termios/driver state): close+reopen gives a clean tty. */
-        static uint64_t last_resync_ms;
-        static unsigned resync_failures;
-        TIMED("uart-resync",
-        if (route_now_ms() - last_uart_rx_ms > 10000 &&
-            route_now_ms() - last_resync_ms > 15000) {
-            last_resync_ms = route_now_ms();
-            fprintf(stderr, "uart silent for 10s, renegotiating baud\n");
-            if (resync_failures >= 4 && uart_fd >= 0) {
-                fprintf(stderr, "pkdaemon: reopening uart after %u failed resyncs\n",
-                        resync_failures);
-                close(uart_fd);
-                uart_fd = uart_open(uart_path_cfg, 115200);
-                if (uart_fd < 0) {
-                    perror("pkdaemon: uart reopen failed");
-                } else {
-                    struct epoll_event uev = {.events = EPOLLIN, .data.u32 = 0x200};
-                    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, uart_fd, &uev);
-                }
-            }
-            if (uart_fd >= 0 && pico_baud_handshake()) {
-                resync_failures = 0;
-            } else {
-                resync_failures++;
-            }
-            /* the pico may have rebooted or lost the hid state: push
-             * the full state back (reports are idempotent) */
-            engine_sync();
-            txbuf_drain();
-        });
+        TIMED("uart-resync", uart_resync_check(epoll_fd));
     }
 
     release_all();

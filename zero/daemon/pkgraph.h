@@ -128,12 +128,18 @@ struct pkg_graph_config {
     int seen_schema;   /* file already in graph format → no migration */
 };
 
-/* sysfs inventory + captured functions + router → full model. */
+/* sysfs inventory scan into m->dev[] (the expensive part — callers may
+ * cache the resulting device list and pass it back via inv). */
+void pkg_scan_usb(struct pkmodel *m);
+
+/* sysfs inventory + captured functions + router → full model. inv:
+ * a pre-scanned device inventory (NULL = scan live). */
 void pkg_build(struct pkmodel *m,
                const struct pkg_input *inputs, int n_inputs,
                const struct pkrouter *router,
                const struct pkg_state *st,
-               const struct pkg_graph_config *cfg);
+               const struct pkg_graph_config *cfg,
+               const struct pkmodel *inv);
 
 /* json serialization of the graph (devices/fns/transports/pcs/links/caps). */
 int pkg_json(const struct pkmodel *m, const struct pkrouter *router,
