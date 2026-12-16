@@ -34,11 +34,14 @@ const LSTATUS = {active:['active','active'],fallback:['active','fallback'],stand
 /* bt links refine their cable state from the backend's real link
  * state (bstate) — a cable only goes solid when the radio confirms
  * the solicited peer, encrypted */
-const BSTATE={connected:'active',pairing:'pairing',restoring:'restoring',connecting:'connecting',disconnecting:'disconnecting',blocked:'idle',idle:'idle',error:'error'};
+const BSTATE={connected:'active',pairing:'pairing',restoring:'restoring',connecting:'connecting',disconnecting:'disconnecting',blocked:'unavailable',idle:'unavailable',error:'error'};
 const pbIsBt=t=>t==='bt-zero'||t==='bt-pico';
 const pbLinkKey=l=>{
   let k=l.status||'standby';
-  if(pbIsBt(l.transport)&&l.bstate&&(k==='connecting'||k==='active'||k==='fallback'))k=BSTATE[l.bstate]||'connecting';
+  /* the radio truth refines every projected state, not just the
+   * emitting ones: a standby bt link whose peer is down (idle/
+   * blocked) must draw dashed, not solid */
+  if(pbIsBt(l.transport)&&l.bstate&&k!=='unavailable')k=BSTATE[l.bstate]||'connecting';
   return k;
 };
 
@@ -371,7 +374,7 @@ function pbRender(){
     const st=pbCableStatus(l);
     const userSel=PB.selCables.has(l.id)?' sel':'';
     const lk2=pbLinkKey(l);
-    const hl=l.status==='unavailable'?' hl-off'
+    const hl=(l.status==='unavailable'||lk2==='unavailable')?' hl-off'
       :trPend&&l.pc===selPc&&l.transport===trPend?' hl-pending'
       :['connecting','pairing','restoring','disconnecting','blocked'].includes(lk2)?' hl-conn'
       :l.transport==='usbip-real'&&(l.status==='active'||l.status==='fallback')
