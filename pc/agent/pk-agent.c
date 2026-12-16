@@ -49,7 +49,7 @@
 #define USBIP        "/usr/sbin/usbip"
 #define USBIP_DEF_PORT "3250"
 #define USBIP_DEF_DEV  "usbip-vudc.0"
-#define STALE_STRIKES 8
+#define STALE_STRIKES 5
 
 /* hci0 initiates one le connection at a time and bluetoothd keeps
  * dialling long after our synchronous Connect call has timed out —
@@ -534,8 +534,9 @@ static int hid_streaming(const char *remote_addr) {
  * peripherals heartbeat a benign consumer report every ~2s while
  * subscribed, so sustained hidraw silence past the attach window is
  * proof of a dead path rather than an idle user */
-#define STREAM_DEAD_MS 10000u
-#define STREAM_HEAL_MS 60000u
+#define STREAM_DEAD_MS 5000u   /* heartbeat period is ~2s — 2 missed
+                                * beats is already a dead path */
+#define STREAM_HEAL_MS 30000u
 struct hidwatch {
     char addr[18];          /* remote bdaddr — empty = free slot */
     char uhid[48];          /* sysfs dev id, e.g. 0005:2E8A:6155.00ED */
