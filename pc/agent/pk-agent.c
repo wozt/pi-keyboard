@@ -737,6 +737,9 @@ static void ledger_save(void) {
     fchmod(fileno(f), 0600);
     for (int t = 0; t < 2; t++)
         fprintf(f, "%s\t%s\n", btl[t].transport, btl[t].remote_addr);
+    for (int i = 0; i < 8; i++)
+        if (hw_v[i].addr[0] && hw_v[i].learned_dead)
+            fprintf(f, "dead\t%s\n", hw_v[i].addr);
     fclose(f);
     rename(BTL_LEDGER ".tmp", BTL_LEDGER);
 }
@@ -745,11 +748,19 @@ static void ledger_load(void) {
     FILE *f = fopen(BTL_LEDGER, "r");
     if (!f) return;
     char tr[24], addr[24];
-    while (fscanf(f, "%23s %23s", tr, addr) == 2)
+    while (fscanf(f, "%23s %23s", tr, addr) == 2) {
+        if (!strcmp(tr, "dead")) {
+            /* the learned-dead mark survives restarts so a link whose
+             * first attach is always dead keeps the instant bounce */
+            struct hidwatch *w = hidwatch_get(addr);
+            if (w) w->learned_dead = 1;
+            continue;
+        }
         for (int t = 0; t < 2; t++)
             if (!strcmp(btl[t].transport, tr) && addr[0])
                 snprintf(btl[t].remote_addr, sizeof(btl[t].remote_addr),
                          "%s", addr);
+    }
     fclose(f);
 }
 
@@ -1080,8 +1091,10 @@ static void bt_tick(const char *doc) {
                             "traffic (%llds silent) — fresh attach\n",
                             l->transport,
                             (long long)((now - hw->last_rx) / 1000));
-                    if (!hw->rx_seen)
+                    if (!hw->rx_seen && !hw->learned_dead) {
                         hw->learned_dead = 1;
+                        ledger_save();
+                    }
                     hw->last_heal = now;
                     hw->last_rx = now;   /* grace for the re-attach */
                     hw->rx_seen = 0;
