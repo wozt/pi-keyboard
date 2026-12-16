@@ -746,7 +746,9 @@ static bool bt_solicited;
 static bool uvr_master = true;   /* usbip-real master switch (Pause+5) */
 static void bt_solicit_sync(void);
 static void usb_id_sync(void);
+static void gp_count_sync(void);
 static char usb_id_key[192];
+static int8_t gp_count_sent = -1;
 static void bt_peer_note(void);
 static void btp_peer_note(void);
 
@@ -893,6 +895,28 @@ static int bt_pick_tr(int pi) {
     return best;
 }
 
+/* highest gamepad aggregator index +1 feeding outputs on the given
+ * transport type(s) to a pc — the peripheral only needs that many
+ * independent gamepad slots, not a fixed bank of eight. tr2 may be
+ * -1 to check a single type. */
+static int gp_slots_for(int pi, int tr0, int tr2) {
+    if (pi < 0) return 0;
+    int need = 0;
+    for (int oi = 0; oi < eng_out_count; oi++) {
+        struct eng_out *o = &eng_out[oi];
+        if (o->pc != pi || !(o->kinds & (1u << PKFN_GAMEPAD))) continue;
+        int et;
+        if (o->ep == -2) et = PKRT_USB;
+        else if (o->ep >= 0 && o->ep < router.pc[pi].ep_count)
+            et = router.pc[pi].ep[o->ep].type;
+        else continue;
+        if (et != tr0 && et != tr2) continue;
+        for (int a = 0; a < 8; a++)
+            if (o->aggs & (1u << a) && a + 1 > need) need = a + 1;
+    }
+    return need;
+}
+
 static void bt_solicit_sync(void) {
     int pi = -1;
     for (int i = 0; i < router.pc_count; i++)
@@ -927,16 +951,18 @@ static void bt_solicit_sync(void) {
             }
         }
     }
+    int gp = gp_slots_for(pi, PKRT_BT_ZERO, -1);
     char key[192];
-    snprintf(key, sizeof(key), "%s|%s|%s|%s",
-             pi >= 0 ? router.pc[pi].id : "", seed, name, target);
+    snprintf(key, sizeof(key), "%s|%s|%s|%s|%d",
+             pi >= 0 ? router.pc[pi].id : "", seed, name, target, gp);
     if (!strcmp(key, bt_solicit_key)) return;
     snprintf(bt_solicit_key, sizeof(bt_solicit_key), "%s", key);
     bt_solicited = seed[0] != 0;
     if (bt_fd < 0) return;         /* pkbt down — resent on (re)connect */
     if (seed[0]) {
         char pl[192];
-        int n = snprintf(pl, sizeof(pl), "%s|%s|%s", seed, name, target);
+        int n = snprintf(pl, sizeof(pl), "%s|%s|%s|%d",
+                         seed, name, target, gp);
         bt_send_report(BT_MSG_UP, (const uint8_t *)pl, (size_t)n);
     } else {
         bt_send_report(BT_MSG_DOWN, NULL, 0);
@@ -2560,11 +2586,15 @@ static uint64_t pico_status_ms;   /* last GET_STATUS received */
 
 static void on_frame(void *context, const pk_frame_t *frame) {
     if (!wired_healthy) {
-        /* uart recovery: the pico rebooted fresh — re-assert the
-         * bt-pico solicitation so it rearms its radio, and the usb
-         * gadget identity so it re-enumerates under the right name */
+        /* uart recovery: the pico rebooted fresh — re-assert
+         * everything: wired_healthy first so the syncs below
+         * actually emit (they no-op while the uart is down), then
+         * key resets force the re-push */
+        wired_healthy = true;
         btp_solicit_key[0] = 0;
         usb_id_key[0] = 0;
+        gp_count_sent = -1;
+        gp_count_sync();
         btp_solicit_sync();
         usb_id_sync();
     }
@@ -2592,6 +2622,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
             pico_tlv_applied = pico_tlv_applied < 0 ? -1 : 0;
             btp_solicit_key[0] = 0;
             usb_id_key[0] = 0;
+            gp_count_sent = -1;
+            gp_count_sync();
             btp_solicit_sync();
             usb_id_sync();
         }
@@ -4136,6 +4168,7 @@ static void engine_recompile(void) {
 
     /* the decisions are settled — assert the bt adapter's power:
      * up when a bt link is solicited on the selected pc, off else */
+    gp_count_sync();
     bt_solicit_sync();
     btp_solicit_sync();
     uv_solicit_sync();
@@ -4200,6 +4233,20 @@ static void usb_id_sync(void) {
                                       * the uart comes back */
     snprintf(usb_id_key, sizeof(usb_id_key), "%s", key);
     send_frame_ctrl(PK_MSG_USB_ID, (const uint8_t *)name, strlen(name));
+}
+
+/* pushes the live gamepad-slot count to the pico (usb interfaces +
+ * ble report map). sent BEFORE the identity/arm frames below so the
+ * first enumeration already carries the right shape */
+static void gp_count_sync(void) {
+    int pi = -1;
+    for (int i = 0; i < router.pc_count; i++)
+        if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
+    uint8_t n = (uint8_t)gp_slots_for(pi, PKRT_USB, PKRT_BT_PICO);
+    if (gp_count_sent == (int8_t)n) return;
+    if (!wired_healthy) return;      /* stale — resent when uart is back */
+    gp_count_sent = (int8_t)n;
+    send_frame_ctrl(PK_MSG_GP_COUNT, &n, 1);
 }
 
 /* merges the states of all aggregators feeding an endpoint, then

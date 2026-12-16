@@ -18,6 +18,7 @@ void pk_bt_pair(uint8_t seconds);
 void pk_bt_lkey(const uint8_t *addr_key_type, size_t len);  /* [6][16][1] push */
 void pk_bt_tlv(const uint8_t *record, size_t len);          /* [tag u32][data] restore */
 void pk_bt_recover(uint8_t mode);  /* 0 HCI Reset, 1 CYW43 power-cycle + reinit */
+void pk_bt_gpcount(uint8_t n);     /* gamepad slots to expose (report map) */
 void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len);
 bool pk_bt_connected(void);
 bool pk_bt_armed(void);

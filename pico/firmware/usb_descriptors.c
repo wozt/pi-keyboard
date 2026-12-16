@@ -134,43 +134,71 @@ enum {
 #define EPNUM_HID_CONSUMER 0x82u
 #define EPNUM_HID_MOUSE 0x83u
 #define EPNUM_HID_GAMEPAD0 0x84u
-#define EPNUM_HID_GAMEPAD1 0x85u
-#define EPNUM_HID_GAMEPAD2 0x86u
-#define EPNUM_HID_GAMEPAD3 0x87u
-#define EPNUM_HID_GAMEPAD4 0x88u
-#define EPNUM_HID_GAMEPAD5 0x89u
-#define EPNUM_HID_GAMEPAD6 0x8au
-#define EPNUM_HID_GAMEPAD7 0x8bu
+#define GP_MAX 8u
 
-static uint8_t const desc_configuration[] = {
-    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+/* the config descriptor is built at runtime: only as many gamepad
+ * interfaces as the daemon currently routes (PK_MSG_GP_COUNT) —
+ * a gamepad port per live source, no fixed bank of eight */
+static uint8_t gp_count = GP_MAX;
+static uint8_t desc_config_dyn[CONFIG_TOTAL_LEN];
+static uint16_t desc_config_len;
+static bool usb_want = true;   /* pk_usb_set_id gates enumeration on
+                                * solicitation — set_gpcount must not
+                                * re-attach a deliberately detached gadget */
+
+static const uint8_t blk_kbd[] = {
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_KEYBOARD, 0, HID_ITF_PROTOCOL_KEYBOARD,
                        sizeof(desc_hid_report_keyboard), EPNUM_HID_KEYBOARD, CFG_TUD_HID_EP_BUFSIZE, 1),
+};
+static const uint8_t blk_cons[] = {
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_CONSUMER, 0, HID_ITF_PROTOCOL_NONE,
                        sizeof(desc_hid_report_consumer), EPNUM_HID_CONSUMER, CFG_TUD_HID_EP_BUFSIZE, 1),
+};
+static const uint8_t blk_mouse[] = {
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_MOUSE, 0, HID_ITF_PROTOCOL_MOUSE,
                        sizeof(desc_hid_report_mouse), EPNUM_HID_MOUSE, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD0, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD0, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD1, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD1, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD2, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD2, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD3, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD3, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD4, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD4, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD5, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD5, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD6, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD6, CFG_TUD_HID_EP_BUFSIZE, 1),
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD7, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD7, CFG_TUD_HID_EP_BUFSIZE, 1)
 };
+static const uint8_t blk_gp[] = {
+    TUD_HID_DESCRIPTOR(0, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), 0, CFG_TUD_HID_EP_BUFSIZE, 1),
+};
+
+static void build_config_desc(void) {
+    static const uint8_t cfg_head[] = {
+        TUD_CONFIG_DESCRIPTOR(1, 0, 0, 0, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+    };
+    uint8_t *w = desc_config_dyn;
+    memcpy(w, cfg_head, sizeof(cfg_head));               w += sizeof(cfg_head);
+    memcpy(w, blk_kbd, sizeof(blk_kbd));                 w += sizeof(blk_kbd);
+    memcpy(w, blk_cons, sizeof(blk_cons));               w += sizeof(blk_cons);
+    memcpy(w, blk_mouse, sizeof(blk_mouse));             w += sizeof(blk_mouse);
+    for (uint8_t i = 0; i < gp_count; i++) {
+        memcpy(w, blk_gp, sizeof(blk_gp));
+        w[2] = (uint8_t)(ITF_NUM_HID_GAMEPAD0 + i);      /* bInterfaceNumber */
+        w[20] = (uint8_t)(EPNUM_HID_GAMEPAD0 + i);       /* bEndpointAddress */
+        w += sizeof(blk_gp);
+    }
+    desc_config_len = (uint16_t)(w - desc_config_dyn);
+    desc_config_dyn[2] = (uint8_t)(desc_config_len & 0xff);
+    desc_config_dyn[3] = (uint8_t)(desc_config_len >> 8);
+    desc_config_dyn[4] = (uint8_t)(3 + gp_count);        /* bNumInterfaces */
+}
+
+void pk_usb_set_gpcount(uint8_t n) {
+    if (n > GP_MAX) n = GP_MAX;
+    if (n == gp_count) return;
+    gp_count = n;
+    build_config_desc();
+    if (tud_mounted()) {          /* re-enumerate under the new shape */
+        tud_disconnect();
+        if (usb_want) tud_connect();
+    }
+}
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     (void)index;
-    return desc_configuration;
+    if (!desc_config_len) build_config_desc();
+    return desc_config_dyn;
 }
 
 /* product string is mutable: the daemon drives the identity via
@@ -178,7 +206,6 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
  * the transport tag, and stays detached while the path isn't
  * solicited (no zombie device on the host) */
 static char usb_product[32] = "pico-keyboard";
-static bool usb_want = true;
 
 static char const *string_desc_arr[] = {
     (const char[]){0x09, 0x04},

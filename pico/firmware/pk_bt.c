@@ -169,17 +169,40 @@ static bool pair_accept(void) {
 
 /* enumerate report ids/types by walking the descriptor — same logic as
  * the reference bridge, over our static composite map */
+/* ---------- dynamic report map ----------
+ * the composite map is [kbd][consumer][mouse][8 x gp collection].
+ * the daemon pushes the live gamepad-slot count (PK_MSG_GP_COUNT):
+ * the served map only carries that many gamepad collections — one
+ * controller per live source on the host, not a fixed bank of eight */
+static const uint8_t gp_map_block[] = { PK_GP_REPORT_DESC(0x04) };
+#define GP_MAP_HEAD ((uint16_t)(sizeof(pk_composite_desc) - 8 * sizeof(gp_map_block)))
+#define GP_ID_OFF   7u    /* report-id byte offset inside PK_GP_REPORT_DESC */
+
+static uint8_t dyn_map[sizeof(pk_composite_desc)];
+static uint16_t dyn_map_len;
+static volatile uint8_t bt_gp_count = 8;
+
+static void build_report_map(void) {
+    memcpy(dyn_map, pk_composite_desc, GP_MAP_HEAD);
+    dyn_map_len = GP_MAP_HEAD;
+    for (uint8_t i = 0; i < bt_gp_count; i++) {
+        memcpy(dyn_map + dyn_map_len, gp_map_block, sizeof(gp_map_block));
+        dyn_map[dyn_map_len + GP_ID_OFF] = (uint8_t)(4 + i);
+        dyn_map_len += (uint16_t)sizeof(gp_map_block);
+    }
+}
+
 static void parse_report_map(void) {
     num_ble_reports = 0;
     uint8_t current_id = 0;
-    const uint8_t *d = pk_composite_desc;
-    for (uint16_t i = 0; i < sizeof(pk_composite_desc);) {
+    const uint8_t *d = dyn_map;
+    for (uint16_t i = 0; i < dyn_map_len;) {
         uint8_t item = d[i];
         uint16_t size = item & 0x03;
         if (size == 3) size = 4;
         uint8_t type = item & 0xFC;
         if (type == 0x84) {                    /* report id */
-            if (i + 1 < sizeof(pk_composite_desc))
+            if (i + 1 < dyn_map_len)
                 current_id = d[i + 1];
         } else if (type == 0x80 || type == 0x90 || type == 0xB0) {
             uint8_t rtype = (type == 0x80) ? 1 : (type == 0x90) ? 2 : 3;
@@ -241,7 +264,7 @@ static void build_gatt(void) {
      * composite before pairing */
     report_map_handle = att_db_util_add_characteristic_uuid16(
         0x2A4B, ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
-        (uint8_t *)pk_composite_desc, sizeof(pk_composite_desc));
+        dyn_map, dyn_map_len);
 
     static uint8_t empty_report[32];
     static uint8_t rep_refs[MAX_BLE_REPORTS][2];
@@ -370,8 +393,7 @@ static uint16_t att_read_cb(hci_con_handle_t h, uint16_t attr,
     }
     if (attr == report_map_handle) {
         return att_read_callback_handle_blob(
-            pk_composite_desc, (uint16_t)sizeof(pk_composite_desc),
-            offset, buf, bufsize);
+            dyn_map, dyn_map_len, offset, buf, bufsize);
     }
     if (attr == protocol_mode_handle && offset == 0) {
         if (buf && bufsize >= 1) buf[0] = protocol_mode;
@@ -719,6 +741,7 @@ static void pk_bt_stack_init(void) {
     le_device_db_tlv_configure(&ram_tlv_impl, NULL);
     le_device_db_init();
 
+    build_report_map();
     parse_report_map();
     build_gatt();
     att_server_init(att_db_util_get_address(), att_read_cb, att_write_cb);
@@ -888,6 +911,16 @@ void pk_bt_core1_step(void) {
                     }
                 }
                 break;
+            case PK_MSG_GP_COUNT:
+                /* gamepad slots changed — the gatt db is built once
+                 * at stack init, so a live change goes through the
+                 * full radio bounce (rare: pad plug/unplug) */
+                if (c.len >= 1 && c.data[0] != bt_gp_count) {
+                    bt_gp_count = c.data[0] <= 8 ? c.data[0] : 8;
+                    if (bt_armed) pk_bt_recover_cyw43();
+                    else build_report_map();
+                }
+                break;
             default:
                 break;
         }
@@ -961,6 +994,15 @@ void pk_bt_tlv(const uint8_t *record, size_t len) {
 
 void pk_bt_recover(uint8_t mode) {
     pk_bt_post(PK_MSG_BT_RECOVER, &mode, 1);
+}
+
+static uint8_t gp_count_core0 = 8;
+
+void pk_bt_gpcount(uint8_t n) {
+    if (n > 8) n = 8;
+    if (n == gp_count_core0) return;
+    gp_count_core0 = n;
+    pk_bt_post(PK_MSG_GP_COUNT, &n, 1);
 }
 
 void pk_bt_hid(uint8_t report_id, const uint8_t *data, size_t len) {

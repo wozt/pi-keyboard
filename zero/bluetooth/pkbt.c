@@ -51,7 +51,43 @@
 /* ---------- composite HID report descriptor ----------
  * shared with the pico firmware (bt-pico serves the same composite) */
 #include "../../common/hid/pk_composite_desc.h"
-#define report_desc pk_composite_desc
+
+/* filtered view of pk_composite_desc — the daemon's UP payload carries
+ * the live gamepad-slot count; the served map only carries that many
+ * gamepad collections so the host sees one controller per live
+ * source, not a fixed bank of eight */
+static const uint8_t gp_map_block[] = { PK_GP_REPORT_DESC(0x04) };
+#define GP_MAP_HEAD ((uint16_t)(sizeof(pk_composite_desc) - 8 * sizeof(gp_map_block)))
+#define GP_ID_OFF   7u    /* report-id byte offset inside a gp block */
+
+static uint8_t report_desc[sizeof(pk_composite_desc)];
+static uint16_t report_desc_len;
+static uint8_t gp_count = 8;
+
+static void build_report_desc(void) {
+    memcpy(report_desc, pk_composite_desc, GP_MAP_HEAD);
+    report_desc_len = GP_MAP_HEAD;
+    for (uint8_t i = 0; i < gp_count; i++) {
+        memcpy(report_desc + report_desc_len, gp_map_block, sizeof(gp_map_block));
+        report_desc[report_desc_len + GP_ID_OFF] = (uint8_t)(4 + i);
+        report_desc_len += (uint16_t)sizeof(gp_map_block);
+    }
+}
+
+/* the gatt tree is registered once — a count change at runtime goes
+ * through a persisted value + a restart (daemon re-pushes UP on the
+ * socket reconnect) */
+static void gp_count_load(void) {
+    FILE *f = fopen("/run/pi-keyboard/pkbt-gpcount", "r");
+    if (!f) return;
+    int v;
+    if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 8) gp_count = (uint8_t)v;
+    fclose(f);
+}
+static void gp_count_store(uint8_t v) {
+    FILE *f = fopen("/run/pi-keyboard/pkbt-gpcount", "w");
+    if (f) { fprintf(f, "%d", v); fclose(f); }
+}
 
 /* ---------- state ---------- */
 static GDBusConnection *bus;
@@ -186,13 +222,13 @@ static void parse_report_map(void) {
     nble_reps = 0;
     uint8_t current_id = 0;
     const uint8_t *d = report_desc;
-    for (uint16_t i = 0; i < sizeof(report_desc);) {
+    for (uint16_t i = 0; i < report_desc_len;) {
         uint8_t item = d[i];
         uint16_t size = item & 0x03;
         if (size == 3) size = 4;
         uint8_t type = item & 0xFC;
         if (type == 0x84) {              /* report id */
-            if (i + 1u < sizeof(report_desc)) current_id = d[i + 1];
+            if (i + 1u < report_desc_len) current_id = d[i + 1];
         } else if (type == 0x80 || type == 0x90 || type == 0xB0) {
             uint8_t rt = (type == 0x80) ? 1 : (type == 0x90) ? 2 : 3;
             gboolean found = FALSE;
@@ -242,8 +278,8 @@ static void build_gatt(void) {
      * the composite before pairing */
     o = gobj_new(char_path(0, ci++), K_CHAR, "00002a4b-0000-1000-8000-00805f9b34fb",
                  s->path, fl_read);
-    memcpy(o->value, report_desc, sizeof(report_desc));
-    o->vlen = sizeof(report_desc);
+    memcpy(o->value, report_desc, report_desc_len);
+    o->vlen = report_desc_len;
 
     /* reports 0x2a4d — one characteristic per report id/type with a
      * report-reference descriptor. encrypt-*: subscribing the cccd
@@ -1033,11 +1069,27 @@ static void solicit_up(const uint8_t *pl, int len) {
     char buf[128];
     int n = len < (int)sizeof(buf) - 1 ? len : (int)sizeof(buf) - 1;
     memcpy(buf, pl, n); buf[n] = 0;
-    /* payload "seed|name|target" — name feeds the advertised local
-     * name, target the only host mac allowed to connect (empty = any) */
+    /* payload "seed|name|target[|gpcount]" — name feeds the advertised
+     * local name, target the only host mac allowed to connect
+     * (empty = any), gpcount the gamepad slots to expose */
     char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL;
     if (!a || !b) return;
+    char *gpc = strchr(b + 1, '|');
     *a = *b = 0;
+    if (gpc) {
+        *gpc = 0;
+        int n = atoi(gpc + 1);
+        if (n < 0 || n > 8) n = 8;
+        if (n != gp_count) {
+            /* the gatt tree is built once at startup — persist the
+             * new shape and restart: the daemon re-pushes UP on the
+             * socket reconnect */
+            gp_count_store((uint8_t)n);
+            fprintf(stderr, "pkbt: gamepad slots %d -> %d — restart\n",
+                    gp_count, n);
+            exit(1);
+        }
+    }
     snprintf(dev_seed, sizeof(dev_seed), "%s", buf);
     /* "<agg>-bt-zero" — the device name carries the transport tag so
      * the host sees one device per path */
@@ -1340,6 +1392,8 @@ int main(void) {
     info_adv   = g_dbus_node_info_new_for_xml(adv_xml, NULL);
     info_agent = g_dbus_node_info_new_for_xml(agent_xml, NULL);
 
+    gp_count_load();
+    build_report_desc();
     build_gatt();
     if (!register_objects()) return 1;
 

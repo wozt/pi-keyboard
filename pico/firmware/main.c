@@ -18,6 +18,7 @@
 
 /* usb_descriptors.c — the daemon drives the gadget identity */
 void pk_usb_set_id(const char *prod);
+void pk_usb_set_gpcount(uint8_t n);
 #include "pk_status_led.h"
 #include "pk_bt.h"
 
@@ -552,6 +553,14 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             break;
         case PK_MSG_BT_TLV:
             pk_bt_tlv(frame->payload, frame->payload_len);
+            break;
+        case PK_MSG_GP_COUNT:
+            /* gamepad slots to expose — one port per live source,
+             * not a fixed bank of eight */
+            if (frame->payload_len >= 1) {
+                pk_usb_set_gpcount(frame->payload[0]);
+                pk_bt_gpcount(frame->payload[0]);
+            }
             break;
         case PK_MSG_USB_ID: {
             /* "<agg>-usb-pico" product string — empty keeps the
