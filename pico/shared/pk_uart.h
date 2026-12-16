@@ -16,5 +16,6 @@ bool pk_uart_send(uint8_t type, uint16_t sequence, const uint8_t *payload, uint1
 bool pk_uart_send_ack(uint16_t sequence, uint8_t status);
 bool pk_uart_send_nack(uint16_t sequence, uint8_t reason);
 uint32_t pk_uart_pump(pk_rx_parser_t *parser);
+uint32_t pk_uart_rx_overflow(void);
 
 #endif

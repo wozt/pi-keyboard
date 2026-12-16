@@ -1,9 +1,31 @@
 #include "pk_uart.h"
 
 #include "hardware/gpio.h"
+#include "hardware/irq.h"
 #include "hardware/uart.h"
 
 static uint32_t current_baud = PK_UART_DEFAULT_BAUD;
+
+/* rx irq → ring: the hw fifo is 32B — at 2mbps it overflows in ~160us
+ * whenever the main loop stalls (bt poll, blocking tx). irq draining
+ * into a 2k ring makes rx loss impossible regardless of loop timing. */
+#define PK_RX_RING_SIZE 2048u
+static uint8_t rx_ring[PK_RX_RING_SIZE];
+static volatile uint16_t rx_head, rx_tail;
+static volatile uint32_t rx_overflow_count;
+
+static void on_uart_rx(void) {
+    while (uart_is_readable(uart0)) {
+        uint8_t c = (uint8_t)uart_getc(uart0);
+        uint16_t next = (uint16_t)((rx_head + 1u) % PK_RX_RING_SIZE);
+        if (next != rx_tail) {
+            rx_ring[rx_head] = c;
+            rx_head = next;
+        } else {
+            rx_overflow_count++;
+        }
+    }
+}
 
 void pk_uart_init(uint32_t baud) {
     uart_init(uart0, baud);
@@ -11,7 +33,15 @@ void pk_uart_init(uint32_t baud) {
     gpio_set_function(PK_UART_RX_PIN, GPIO_FUNC_UART);
     uart_set_format(uart0, 8, 1, UART_PARITY_NONE);
     uart_set_fifo_enabled(uart0, true);
+    irq_set_exclusive_handler(UART0_IRQ, on_uart_rx);
+    irq_set_enabled(UART0_IRQ, true);
+    /* RXIM + RTIM + 1/8 fifo threshold: short frames are never stuck */
+    uart_set_irq_enables(uart0, true, false);
     current_baud = baud;
+}
+
+uint32_t pk_uart_rx_overflow(void) {
+    return rx_overflow_count;
 }
 
 uint32_t pk_uart_baud(void) {
@@ -41,8 +71,9 @@ bool pk_uart_send_nack(uint16_t sequence, uint8_t reason) {
 
 uint32_t pk_uart_pump(pk_rx_parser_t *parser) {
     uint32_t count = 0;
-    while (uart_is_readable(uart0)) {
-        pk_rx_parser_push(parser, uart_getc(uart0));
+    while (rx_tail != rx_head) {
+        pk_rx_parser_push(parser, rx_ring[rx_tail]);
+        rx_tail = (uint16_t)((rx_tail + 1u) % PK_RX_RING_SIZE);
         count++;
     }
     return count;

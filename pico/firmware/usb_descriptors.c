@@ -159,8 +159,10 @@ static const uint8_t blk_mouse[] = {
                        sizeof(desc_hid_report_mouse), EPNUM_HID_MOUSE, CFG_TUD_HID_EP_BUFSIZE, 1),
 };
 static const uint8_t blk_gp[] = {
+    /* gamepads poll at 4ms — 8 endpoints at 1ms starve the hub's
+     * transaction translator and dilute the mouse's own polling */
     TUD_HID_DESCRIPTOR(0, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(desc_hid_report_gamepad), 0, CFG_TUD_HID_EP_BUFSIZE, 1),
+                       sizeof(desc_hid_report_gamepad), 0, CFG_TUD_HID_EP_BUFSIZE, 4),
 };
 
 static void build_config_desc(void) {
