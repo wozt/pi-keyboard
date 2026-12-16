@@ -14,7 +14,7 @@ const PB = {
   cables: [],               /* svg paths {id,segs:[{el,from,to}]} */
   raf: 0, space: false,
 };
-const PB_COLORS = {'usb-pico':'#4fc3f7','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#e0a64e','usbip-real':'#e06c6c','bt-pico':'#8fd4e0'};
+const PB_COLORS = {'usb-pico':'#4fc3f7','udp-zero':'#6ea8fe','bt-zero':'#b48efe','usbip-virt':'#7b3fd4','usbip-real':'#e06c6c','bt-pico':'#8fd4e0'};
 const PKFN_LABEL = {keyboard:'keyboard',mouse:'mouse',consumer:'multimedia',gamepad:'gamepad',joystick:'joystick',wheel:'wheel',tablet:'tablet'};
 const TR_LABEL = {'usb-pico':'USB HID — Pico','udp-zero':'UDP — Zero','usbip-virt':'USB/IP virtual','bt-zero':'Bluetooth — Zero','usbip-real':'USB/IP real','bt-pico':'Bluetooth — Pico'};
 
