@@ -59,7 +59,7 @@ targets in `pico/CMakeLists.txt`, so every image gets the trailing
 The restored app still freezes its UART ~1–2 min after boot (USB HID
 keeps enumerating, the UART link to the Zero dies). This is a separate
 application-level bug — most likely the cyw43/multicore flash deadlock
-family already covered by incident-0003 — not a boot-chain problem.
+family already covered by incidents/0003-btpico-rf-wedge.md — not a boot-chain problem.
 
 ## Bootloader diagnostics kept
 

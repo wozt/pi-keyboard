@@ -1,3 +1,5 @@
+> _Historical document — kept for context. Current state: `docs/architecture.md`._
+
 # Phase 0001 research — latency and automatic recovery
 
 ## Consulted sources

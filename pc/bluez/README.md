@@ -51,7 +51,7 @@ sudo btmon | grep -E "0x1b|0x23|Connection interval"
 
 ## Known leftovers
 
-- **Dead first attach** (see `docs/incident-0005-*.md`): hog's attach still
+- **Dead first attach** (see `docs/incidents/0005-hogp-dead-first-attach.md`): hog's attach still
   stalls intermittently — a gatt request never completes, `gatt_op` stays
   non-empty, `read_report_map` never fires. Healed by pk-agent in ~2 s.
 - One observed SEGV in `attrib_callbacks_remove` during teardown — possibly

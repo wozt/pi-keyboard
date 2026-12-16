@@ -1,3 +1,5 @@
+> _Historical document — kept for context. Current state: `docs/architecture.md`._
+
 # Phase 0004 — progress
 
 State at commit `eb96c66` (main branch).

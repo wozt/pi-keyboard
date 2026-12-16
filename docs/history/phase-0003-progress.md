@@ -1,3 +1,5 @@
+> _Historical document — kept for context. Current state: `docs/architecture.md`._
+
 # Phase 0003 — progress
 
 ## Architecture: all the project's native code is C

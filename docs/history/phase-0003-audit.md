@@ -1,3 +1,5 @@
+> _Historical document — kept for context. Current state: `docs/architecture.md`._
+
 # Phase 0003 audit — state of the art (12/12/2025)
 
 ## Done and validated on hardware

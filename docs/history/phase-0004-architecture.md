@@ -1,3 +1,5 @@
+> _Historical document — kept for context. Current state: `docs/architecture.md`._
+
 # Phase 0004 — multi-PC / multi-transport architecture
 
 ## Definitive architectural decision (reframing)

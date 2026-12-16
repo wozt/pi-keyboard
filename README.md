@@ -1,31 +1,52 @@
 # pi-keyboard
 
-Hybrid keyboard/mouse — Raspberry Pi Zero 2 W ↔ Raspberry Pi Pico 2 W.
+Hybrid keyboard/mouse bridge — Raspberry Pi Zero 2 W ↔ Pico 2 W.
+Physical input devices are captured on the Zero, routed through a
+declarative patchbay to per-PC transports, and delivered to target
+machines over wired USB, Wi-Fi UDP, BLE HID or USB/IP.
 
-**Architecture**: the Pico is a pure physical USB HID bridge — it receives
-HID reports over UART and emits them to the PC over USB (NKRO, mouse,
-consumer control). The Zero carries all the intelligence: capture,
-multi-PC routing, failover, network transports (wi-fi UDP, Bluetooth HID,
-USB/IP coming). The Pico's native transports (wi-fi, bluetooth, usbip)
-are abandoned — see `docs/phase-0004-progress.md` (hardware dead end).
+- **Pico 2 W** = wired USB HID bridge: UART reports in, composite USB
+  HID out (NKRO keyboard + consumer + mouse), LED back-channel, A/B
+  update bootloader.
+- **Zero 2 W** = all intelligence: evdev capture, routing/failover,
+  all wireless transports, web UI, firmware updater.
 
-## Main commands
+See `docs/architecture.md` for the full picture.
+
+## Transports
+
+`usb-pico` (wired, ~1.5–2 ms) · `udp-zero` (Wi-Fi) · `bt-zero` /
+`bt-pico` (BLE HOGP) · `usbip-virt` / `usbip-real` (real USB device
+over TCP). Switch with Pause+N on the keyboard or `PCTR` on the
+control socket.
+
+## Build & flash
 
 ```sh
-./tools/build/install-deps-debian.sh
-./tools/build/verify-build.sh
-./tools/build/flash-initial.sh   # Pico in BOOTSEL
+./tools/build/install-deps-debian.sh   # dev PC toolchain
+./tools/build/verify-build.sh          # pico build + protocol tests
+./tools/build/flash-initial.sh         # Pico in BOOTSEL
 ```
 
-On the Zero, after syncing the repo:
+On the Zero (`tools/build/build-zero.sh` to compile on-device):
 
 ```sh
-pi-keyboard-flash info
 pi-keyboard-flash update build/pico/pk_firmware_0001b.bin
 pi-keyboard-flash reboot
 ```
 
-Documentation:
+The PC side needs the patched `bluetoothd` from `pc/bluez/` for BLE
+(NFY_MULTI removal + hog-lib backports).
 
-- `docs/build-environment.md`: versions, sources, dependencies, flash procedure;
-- `docs/phase-0001-validation.md`: experimental results and limits.
+## Documentation
+
+| Doc | Contents |
+|---|---|
+| `docs/architecture.md` | system design: routing model, transports, protocols, update path |
+| `docs/patchbay.md` | declarative connection graph + validation rules |
+| `docs/ble-hogp.md` | both BLE transports, GATT layout, pitfalls, lifecycle |
+| `docs/usbip.md` | USB/IP real & virtual export design + validation |
+| `docs/security.md` | WireGuard overlay, HTTPS, BLE pairing model |
+| `docs/build.md` | toolchain versions, reproducible build, flash procedure |
+| `docs/incidents/` | post-mortems (UART lockup, HID timeout, RF wedge, bootrom, hogp) |
+| `docs/history/` | phase logs and superseded docs — context only |

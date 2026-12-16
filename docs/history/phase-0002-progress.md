@@ -1,3 +1,5 @@
+> _Historical document — kept for context. Current state: `docs/architecture.md`._
+
 # Phase 0002 progress status (session tracking file)
 
 ## Done and compiled, NOT YET TESTED on hardware

@@ -1,4 +1,4 @@
-# Build environment — pi-keyboard phase 0001
+# Build environment
 
 ## Retained and verified versions
 
