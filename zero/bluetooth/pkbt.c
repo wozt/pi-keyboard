@@ -305,6 +305,17 @@ static void build_gatt(void) {
         dr->value[1] = ble_reps[i].type;
         dr->vlen = 2;
     }
+
+    /* ppcp 0x2a04 — appended LAST so every existing handle keeps its
+     * index (host caches stay valid). without it the central picks
+     * comfortable ~30-50ms conn params → choppy mouse; bluez reads
+     * this during discovery, stores it in the device's info block and
+     * applies it on subsequent connects. same values as bt-pico */
+    o = gobj_new(char_path(0, ci++), K_CHAR, "00002a04-0000-1000-8000-00805f9b34fb",
+                 s->path, fl_read);
+    static const uint8_t ppcp[] = {0x0a,0x00, 0x0c,0x00, 0x00,0x00, 0x90,0x01};
+    memcpy(o->value, ppcp, sizeof(ppcp));
+    o->vlen = sizeof(ppcp);
 }
 
 /* ---------- object property helpers ---------- */

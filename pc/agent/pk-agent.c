@@ -49,9 +49,12 @@
 #define USBIP        "/usr/sbin/usbip"
 #define USBIP_DEF_PORT "3250"
 #define USBIP_DEF_DEV  "usbip-vudc.0"
-#define STALE_STRIKES 8  /* ~8s at 1s ticks — a real attach takes
-                          * ~5-7s (hci conn + resolve + hogp + cccs);
-                          * striking earlier bounces it mid-discovery */
+#define STALE_STRIKES 15 /* ~15s at 1s ticks — a fast-path attach is
+                          * ~5s but a full rediscovery after a db-hash
+                          * change runs ~7-10s + hogp/uhid on top;
+                          * striking earlier kills the attach mid-way,
+                          * the cache never refreshes and EVERY retry
+                          * rediscovers: a permanent bounce loop */
 
 /* hci0 initiates one le connection at a time and bluetoothd keeps
  * dialling long after our synchronous Connect call has timed out —
