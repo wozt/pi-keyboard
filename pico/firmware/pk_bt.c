@@ -936,7 +936,7 @@ void pk_bt_core1_step(void) {
         pk_bt_recover_cyw43();
     }
     /* heartbeat: while the host has the consumer report subscribed,
-     * emit a benign usage-0 report every ~2s so the pc agent can
+     * emit a benign usage-0 report every ~1s so the pc agent can
      * prove the notify path is live end-to-end — hogp's silent
      * partial-attach drops reports with no other host-visible
      * symptom, and an idle user produces no traffic to tell the
@@ -944,7 +944,7 @@ void pk_bt_core1_step(void) {
     if (host_connected && link_encrypted &&
         con_handle != HCI_CON_HANDLE_INVALID) {
         uint32_t now = to_ms_since_boot(get_absolute_time());
-        if ((int32_t)(now - last_report_ms) >= 2000) {
+        if ((int32_t)(now - last_report_ms) >= 1000) {
             last_report_ms = now;
             static const uint8_t zero[2] = {0, 0};
             for (int i = 0; i < num_ble_reports; i++)
