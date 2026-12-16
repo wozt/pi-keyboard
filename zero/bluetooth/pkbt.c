@@ -661,13 +661,13 @@ static gboolean flush_tick(gpointer data) {
     if (pend_kbd && hid_send(1, cur_kbd, 17)) { pend_kbd = 0; sent = TRUE; }
     if (pend_cons && hid_send(2, cur_consumer, 2)) { pend_cons = 0; sent = TRUE; }
     /* heartbeat: while the host subscribes, emit a benign consumer
-     * report every ~2s so the pc agent can prove the notify path is
+     * report every ~1s so the pc agent can prove the notify path is
      * live end-to-end — hogp's silent partial-attach drops reports
      * with no other host-visible symptom, and an idle user produces
      * no traffic to tell the two apart. usage 0 = nothing pressed */
     int64_t now = g_get_monotonic_time() / 1000;
     if (sent) hb_last_ms = now;
-    if (now - hb_last_ms > 2000 && report_in[2] && report_in[2]->notifying) {
+    if (now - hb_last_ms > 1000 && report_in[2] && report_in[2]->notifying) {
         hb_last_ms = now;
         uint8_t z[2] = {0, 0};
         hid_send(2, z, 2);

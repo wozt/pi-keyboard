@@ -44,12 +44,14 @@
 
 #define AGENT_PATH   "/org/pikeyboard/agent"
 #define ADAPTER_PATH "/org/bluez/hci0"
-#define POLL_MS      4000
+#define POLL_MS      1000
 #define RPI_OUI      "B8:27:EB"
 #define USBIP        "/usr/sbin/usbip"
 #define USBIP_DEF_PORT "3250"
 #define USBIP_DEF_DEV  "usbip-vudc.0"
-#define STALE_STRIKES 5
+#define STALE_STRIKES 8  /* ~8s at 1s ticks — a real attach takes
+                          * ~5-7s (hci conn + resolve + hogp + cccs);
+                          * striking earlier bounces it mid-discovery */
 
 /* hci0 initiates one le connection at a time and bluetoothd keeps
  * dialling long after our synchronous Connect call has timed out —
@@ -58,7 +60,7 @@
  * and recover the adapter itself when wanted links never converge:
  * a stuck usb dongle accepts hci commands yet never completes a
  * connection, and only a re-enumeration heals it. */
-#define CONNECT_SETTLE_MS 45000u
+#define CONNECT_SETTLE_MS 30000u
 #define RADIO_FAIL_MS     30000u
 #define RADIO_RECOVER_MS  120000u
 
@@ -531,16 +533,22 @@ static int hid_streaming(const char *remote_addr) {
 /* stream probe: uhid presence proves the attach RAN, not that it
  * completed — hogp can create the device yet never wire its report
  * callbacks, then every notification dies silently at hci0. the
- * peripherals heartbeat a benign consumer report every ~2s while
+ * peripherals heartbeat a benign consumer report every ~1s while
  * subscribed, so sustained hidraw silence past the attach window is
  * proof of a dead path rather than an idle user */
-#define STREAM_DEAD_MS 5000u   /* heartbeat period is ~2s — 2 missed
+#define STREAM_DEAD_MS 3000u   /* heartbeat period is ~1s — 3 missed
                                 * beats is already a dead path */
 #define STREAM_HEAL_MS 30000u
 struct hidwatch {
     char addr[18];          /* remote bdaddr — empty = free slot */
     char uhid[48];          /* sysfs dev id, e.g. 0005:2E8A:6155.00ED */
     int fd;                 /* O_RDONLY|O_NONBLOCK /dev/hidrawN */
+    int armed;              /* ServicesResolved seen — silence counts
+                             * only from here: hogp creates the uhid
+                             * ~3s before CCC arming completes, so a
+                             * grace that starts at device creation
+                             * heals links whose notify path was just
+                             * about to come up */
     int64_t last_rx;        /* ms of last byte seen (0 = never) */
     int64_t last_heal;      /* ms of last forced re-attach */
 };
@@ -561,6 +569,7 @@ static struct hidwatch *hidwatch_get(const char *addr) {
 static void hidwatch_drop(struct hidwatch *w) {
     if (w->fd >= 0) close(w->fd);
     w->fd = -1;
+    w->armed = 0;
     w->uhid[0] = 0;
     w->last_rx = 0;
 }
@@ -1009,6 +1018,12 @@ static void bt_tick(const char *doc) {
             if (hw) {
                 int64_t now = now_ms();
                 hidwatch_refresh(hw, now);
+                if (!hw->armed) {
+                    hw->armed = 1;
+                    hw->last_rx = now;   /* resolved just flipped —
+                                          * heartbeat needs one period
+                                          * before silence is proof */
+                }
                 if (hw->last_rx && now - hw->last_rx > STREAM_DEAD_MS &&
                     now - hw->last_heal > STREAM_HEAL_MS) {
                     fprintf(stderr, "pk-agent: %s attached but no "
