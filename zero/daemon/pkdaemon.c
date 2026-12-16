@@ -77,6 +77,8 @@
 #define PKR_TYPE_MOUSE 4
 #define PKR_TYPE_PROBE 5
 #define PKR_TYPE_GAMEPAD 6
+#define PKR_TYPE_NAME 7            /* periodic "<agg>-<transport>" device
+                                    * naming frame for pkrecv */
 
 /* the legacy mode (wired/wireless/both) is kept only to read the old
  * configuration and migrate it into links — it no longer drives any
@@ -120,6 +122,7 @@ struct udp_target {
     uint64_t last_probe_us;
     uint64_t ack_count;
     uint64_t last_tx_us;    /* useful traffic emission — probes excluded */
+    uint64_t last_name_us;  /* last PKR_TYPE_NAME emission */
 };
 
 static struct input_dev inputs[PKD_MAX_INPUTS];
@@ -700,6 +703,31 @@ static void udp_health_evaluate(void) {
                     udp_send_one(slot, PKR_TYPE_PROBE, NULL, 0);
                 }
             }
+            /* periodic "<agg>-udp-zero" name frame while a link is
+             * actively routed over this endpoint — names the
+             * receiver's uinput device and keeps it materialized on
+             * an idle-but-solicited link. silence >6s means teardown */
+            if (now - t->last_name_us > 2000000ull) {
+                struct pkmodel *m = &eng_model;
+                for (int li = 0; li < m->link_count; li++) {
+                    const struct pklink *l = &m->link[li];
+                    if (!l->active || l->transport != PKT_UDP_ZERO) continue;
+                    if (strcmp(m->pc[l->pc].id, router.pc[pi].id)) continue;
+                    if (l->target[0] && strcmp(l->target, "any") &&
+                        pc->ep[e].target[0] &&
+                        strcmp(pc->ep[e].target, l->target)) continue;
+                    const char *base = l->agg >= 0 ? m->agg[l->agg].name :
+                                       l->fn >= 0 ? m->fn[l->fn].name :
+                                       l->dev >= 0 ? m->dev[l->dev].name : "";
+                    if (!base[0]) break;
+                    char nm[25];
+                    snprintf(nm, sizeof(nm), "%.16s-udp-zero", base);
+                    t->last_name_us = now;
+                    udp_send_one(slot, PKR_TYPE_NAME, (const uint8_t *)nm,
+                                 strlen(nm));
+                    break;
+                }
+            }
         }
     }
 }
@@ -717,6 +745,8 @@ static char bt_solicit_key[192];
 static bool bt_solicited;
 static bool uvr_master = true;   /* usbip-real master switch (Pause+5) */
 static void bt_solicit_sync(void);
+static void usb_id_sync(void);
+static char usb_id_key[192];
 static void bt_peer_note(void);
 static void btp_peer_note(void);
 
@@ -1268,8 +1298,13 @@ static void uv_solicit_sync(void) {
     bool changed = strcmp(key, uv_solicit_key) != 0;
     if (changed) snprintf(uv_solicit_key, sizeof(uv_solicit_key), "%s", key);
     /* re-assert every sync: an interrupted bind/udc loss must heal,
-     * uv_wanted is idempotent and only touches configfs on drift */
-    uv_wanted(seed[0] != 0, name);
+     * uv_wanted is idempotent and only touches configfs on drift.
+     * the gadget's product carries the transport tag — the host sees
+     * one device per path: "<agg>-usbip-virt" */
+    char uname[PKM_NAME_LEN + 16];
+    snprintf(uname, sizeof(uname), "%s%s", name,
+             name[0] ? "-usbip-virt" : "");
+    uv_wanted(seed[0] != 0, uname);
     uv_owner_pi = seed[0] ? pi : -1;
     if (seed[0] && arm_ep >= 0 &&
         (!router.pc[pi].ep[arm_ep].target[0] ||
@@ -2526,9 +2561,12 @@ static uint64_t pico_status_ms;   /* last GET_STATUS received */
 static void on_frame(void *context, const pk_frame_t *frame) {
     if (!wired_healthy) {
         /* uart recovery: the pico rebooted fresh — re-assert the
-         * bt-pico solicitation so it rearms its radio */
+         * bt-pico solicitation so it rearms its radio, and the usb
+         * gadget identity so it re-enumerates under the right name */
         btp_solicit_key[0] = 0;
+        usb_id_key[0] = 0;
         btp_solicit_sync();
+        usb_id_sync();
     }
     wired_healthy = true;
     last_uart_rx_ms = route_now_ms();
@@ -2553,7 +2591,9 @@ static void on_frame(void *context, const pk_frame_t *frame) {
             btl_tlv_warned = false;
             pico_tlv_applied = pico_tlv_applied < 0 ? -1 : 0;
             btp_solicit_key[0] = 0;
+            usb_id_key[0] = 0;
             btp_solicit_sync();
+            usb_id_sync();
         }
         pico_uptime_ms = up;
         pico_baud_seen = pk_get_u32le(frame->payload + 8);
@@ -4099,6 +4139,7 @@ static void engine_recompile(void) {
     bt_solicit_sync();
     btp_solicit_sync();
     uv_solicit_sync();
+    usb_id_sync();
     /* usbip-real: a wired dev link exports the whole device — the
      * armed busid is bound to usbip-host (reset-surviving retries
      * inside pkuv). NEVER a captured input: the model already
@@ -4124,6 +4165,41 @@ static void engine_recompile(void) {
         }
         uvr_wanted(uvr_master ? want : NULL);
     }
+}
+
+/* ---------- usb-pico identity + presence ----------
+ * same power rule as bt/uv: the pico's usb gadget enumerates only
+ * while a usb-pico link is wired on the selected pc — otherwise it
+ * stays detached, leaving no phantom device on the host. the push
+ * carries the "<agg>-usb-pico" product string so the path is
+ * identifiable in the pc's device list */
+static void usb_id_sync(void) {
+    int pi = -1;
+    for (int i = 0; i < router.pc_count; i++)
+        if (!strcmp(router.pc[i].id, router.active_pc)) { pi = i; break; }
+    char name[PKM_NAME_LEN + 16] = "";
+    if (pi >= 0 &&
+        (eng_manual_tr[pi] == -1 || eng_manual_tr[pi] == PKT_USB_PICO)) {
+        struct pkmodel *m = &eng_model;
+        for (int li = 0; li < m->link_count && !name[0]; li++) {
+            const struct pklink *l = &m->link[li];
+            if (!l->active || l->transport != PKT_USB_PICO) continue;
+            if (strcmp(m->pc[l->pc].id, router.pc[pi].id)) continue;
+            const char *base = l->agg >= 0 ? m->agg[l->agg].name :
+                               l->fn >= 0 ? m->fn[l->fn].name :
+                               l->dev >= 0 ? m->dev[l->dev].name : "";
+            if (base[0])
+                snprintf(name, sizeof(name), "%s-usb-pico", base);
+        }
+    }
+    char key[192];
+    snprintf(key, sizeof(key), "%s|%s",
+             pi >= 0 ? router.pc[pi].id : "", name);
+    if (!strcmp(key, usb_id_key)) return;
+    if (!wired_healthy) return;      /* key stays stale — resent when
+                                      * the uart comes back */
+    snprintf(usb_id_key, sizeof(usb_id_key), "%s", key);
+    send_frame_ctrl(PK_MSG_USB_ID, (const uint8_t *)name, strlen(name));
 }
 
 /* merges the states of all aggregators feeding an endpoint, then

@@ -1039,8 +1039,12 @@ static void solicit_up(const uint8_t *pl, int len) {
     if (!a || !b) return;
     *a = *b = 0;
     snprintf(dev_seed, sizeof(dev_seed), "%s", buf);
-    gboolean renamed = strcmp(dev_name, a + 1);
-    snprintf(dev_name, sizeof(dev_name), "%s", a + 1);
+    /* "<agg>-bt-zero" — the device name carries the transport tag so
+     * the host sees one device per path */
+    char want[sizeof(dev_name)];
+    snprintf(want, sizeof(want), "%s-bt-zero", a + 1);
+    gboolean renamed = strcmp(dev_name, want);
+    snprintf(dev_name, sizeof(dev_name), "%s", want);
     snprintf(dev_target, sizeof(dev_target), "%s", b + 1);
     have_target = dev_target[0] && strcmp(dev_target, "any");
     /* retarget: the solicited pc changed — drop the held peer when it

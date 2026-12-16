@@ -34,7 +34,10 @@
 #define PKR_TYPE_MOUSE 4
 #define PKR_TYPE_PROBE 5
 #define PKR_TYPE_GAMEPAD 6
-#define PKR_TYPE_COUNT 7
+#define PKR_TYPE_NAME 7            /* periodic "<agg>-<transport>" device
+                                    * name — doubles as the link's
+                                    * keepalive for lazy uinput lifetime */
+#define PKR_TYPE_COUNT 8
 
 #define PKRECV_MAX_EMITTERS 8
 

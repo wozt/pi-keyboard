@@ -15,6 +15,9 @@
 #include "pk_protocol.h"
 #include "pk_uart.h"
 #include "pk_boot_control.h"
+
+/* usb_descriptors.c — the daemon drives the gadget identity */
+void pk_usb_set_id(const char *prod);
 #include "pk_status_led.h"
 #include "pk_bt.h"
 
@@ -550,6 +553,18 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
         case PK_MSG_BT_TLV:
             pk_bt_tlv(frame->payload, frame->payload_len);
             break;
+        case PK_MSG_USB_ID: {
+            /* "<agg>-usb-pico" product string — empty keeps the
+             * gadget detached: an unsolicited path leaves no device
+             * on the host */
+            char pl[48];
+            size_t n = frame->payload_len < sizeof(pl) - 1
+                       ? frame->payload_len : sizeof(pl) - 1;
+            memcpy(pl, frame->payload, n);
+            pl[n] = 0;
+            pk_usb_set_id(pl);
+            break;
+        }
         case PK_MSG_BT_RECOVER:
             pk_bt_recover(frame->payload_len >= 1 ? frame->payload[0] : 0);
             break;

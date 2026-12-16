@@ -43,7 +43,7 @@ static uint64_t now_us(void) {
 /* HID usage -> Linux key code, minimal generated table shared with daemon */
 #include "pk_hid_to_linux.h"
 
-static int create_uinput(void) {
+static int create_uinput(const char *name) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) fd = open("/dev/input/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) { perror("open uinput"); exit(1); }
@@ -57,7 +57,8 @@ static int create_uinput(void) {
     /* consumer keys range */
     for (int k = 248; k <= KEY_MAX && k < 0x280; k++) ioctl(fd, UI_SET_KEYBIT, k);
     struct uinput_setup us = {0};
-    snprintf(us.name, sizeof(us.name), "pkrecv-input");
+    snprintf(us.name, sizeof(us.name), "%s",
+             name && name[0] ? name : "pkrecv-input");
     us.id.bustype = BUS_USB;
     us.id.vendor = 0x1209;
     us.id.product = 0x0003;
@@ -145,6 +146,14 @@ static uint64_t last_stats_us;
 static uint64_t stat_releases;
 static struct pkrecv_core core;
 
+/* device lifetime: the uinput device exists only while the daemon
+ * streams this path — created lazily on the first packet and torn
+ * down after ~6 s of silence (the daemon's periodic NAME frames keep
+ * it alive while the link is solicited). an unsolicited path leaves
+ * no zombie device on the desktop */
+static char dev_name[64];
+static uint64_t last_wire_us;
+
 static const uint8_t mod_linux[8] = {
     KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTMETA,
     KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_RIGHTALT, KEY_RIGHTMETA
@@ -215,6 +224,7 @@ static void apply_mouse(int ufd, const uint8_t *p) {
 }
 
 static void release_all_local(int ufd) {
+    if (ufd < 0) return;
     uint8_t empty[16] = {0};
     apply_keyboard(ufd, 0, empty);
     if (cur_mouse_buttons) {
@@ -265,7 +275,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bind_addr = argv[++i];
     }
-    int ufd = create_uinput();
+    int ufd = -1;
     for (int i = 0; i < PKRECV_MAX_GAMEPADS; i++) gamepads[i].fd = -1;
     int sfd = socket(AF_INET, SOCK_DGRAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
@@ -290,6 +300,21 @@ int main(int argc, char **argv) {
         ssize_t n = recvfrom(sfd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
         uint64_t now = now_us();
         if (n < 0) {
+            /* ~6 s of total silence = the path is no longer streamed:
+             * tear the device down so an unsolicited path leaves no
+             * zombie on the desktop */
+            if (ufd >= 0 && now - last_wire_us > 6000000ull) {
+                release_all_local(ufd);
+                ioctl(ufd, UI_DEV_DESTROY);
+                close(ufd);
+                ufd = -1;
+                for (int i = 0; i < PKRECV_MAX_GAMEPADS; i++)
+                    if (gamepads[i].fd >= 0) {
+                        ioctl(gamepads[i].fd, UI_DEV_DESTROY);
+                        close(gamepads[i].fd);
+                        gamepads[i].fd = -1;
+                    }
+            }
             /* idle watchdog: release keys after 1000 ms of silence */
             bool any_key = cur_mods || cur_consumer || cur_mouse_buttons;
             if (!any_key)
@@ -343,7 +368,29 @@ int main(int argc, char **argv) {
         if (verdict == PKRECV_DROP_BAD || verdict == PKRECV_DROP_STALE ||
             verdict == PKRECV_DROP_DUP)
             continue;
+        last_wire_us = now;
+        if (type == PKR_TYPE_NAME && payload_len) {
+            /* the device takes the "<agg>-<transport>" name carried by
+             * the stream — a drift renames by recreate, a fresh name
+             * materializes the device even before any input */
+            char nm[64];
+            size_t nl = payload_len < sizeof(nm) - 1 ? payload_len : sizeof(nm) - 1;
+            memcpy(nm, payload, nl); nm[nl] = 0;
+            if (ufd >= 0 && strcmp(dev_name, nm)) {
+                release_all_local(ufd);
+                ioctl(ufd, UI_DEV_DESTROY);
+                close(ufd);
+                ufd = -1;
+            }
+            snprintf(dev_name, sizeof(dev_name), "%s", nm);
+            if (ufd < 0) ufd = create_uinput(dev_name);
+            if (emitter) send_ack(sfd, &src, emitter, generation, seq);
+            continue;
+        }
+        /* input frames only — PROBE/NAME must not hold the release
+         * watchdog hostage while the link streams idly */
         last_packet_us = now;
+        if (ufd < 0) ufd = create_uinput(dev_name);
         if (verdict == PKRECV_NEW_SESSION) {
             /* recognized restart: the previous HID state is no longer
              * trustworthy — release everything before applying the new

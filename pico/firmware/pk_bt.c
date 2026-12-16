@@ -748,8 +748,10 @@ static void pk_bt_apply_up(const struct bt_cmd *c) {
     snprintf((char *)want_name, sizeof(want_name), "%s",
              name[0] ? name : "pi-keyboard");
     want_armed = true;
-    /* bt_name must exist before the gatt db is built */
-    snprintf(bt_name, sizeof(bt_name), "%s-pico", (const char *)want_name);
+    /* bt_name must exist before the gatt db is built — the device
+     * name carries the transport tag so the host sees one device per
+     * path: "<agg>-bt-pico" */
+    snprintf(bt_name, sizeof(bt_name), "%s-bt-pico", (const char *)want_name);
     if (!bt_inited) { pk_bt_stack_init(); if (!bt_inited) return; }
     build_adv();
     bt_armed = true;
@@ -788,7 +790,7 @@ static void pk_bt_recover_cyw43(void) {
     pk_bt_stack_init();
     if (!bt_inited) { diag_recover = 0x80u; return; }
     if (want_armed) {
-        snprintf(bt_name, sizeof(bt_name), "%s-pico", (const char *)want_name);
+        snprintf(bt_name, sizeof(bt_name), "%s-bt-pico", (const char *)want_name);
         build_adv();
         bt_armed = true;
         if (hci_working) advertisements_on();

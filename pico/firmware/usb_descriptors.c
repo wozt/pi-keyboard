@@ -173,14 +173,31 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     return desc_configuration;
 }
 
+/* product string is mutable: the daemon drives the identity via
+ * PK_MSG_USB_ID so the gadget shows the feeding aggregator's name +
+ * the transport tag, and stays detached while the path isn't
+ * solicited (no zombie device on the host) */
+static char usb_product[32] = "pico-keyboard";
+static bool usb_want = true;
+
 static char const *string_desc_arr[] = {
     (const char[]){0x09, 0x04},
     "pi-keyboard project",
-    "pico-keyboard",
+    usb_product,
     "PK0001-TEST",
 };
 
 static uint16_t desc_str[32];
+
+void pk_usb_set_id(const char *prod) {
+    bool want = prod && prod[0];
+    bool chg = want && strncmp(usb_product, prod, sizeof(usb_product) - 1);
+    if (chg) snprintf(usb_product, sizeof(usb_product), "%s", prod);
+    if (!chg && want == usb_want) return;
+    usb_want = want;
+    if (tud_mounted()) tud_disconnect();
+    if (want) tud_connect();
+}
 
 uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
     (void)langid;

@@ -422,6 +422,13 @@ static int find_dev(const char *want_name, const char *want_addr,
     gchar *path; GVariant *ifaces;
     struct dev_info cand = {0};
     int found = 0, nmatch = 0;
+    /* the peripheral advertises "<agg>-<transport>" — compose the
+     * suffixed identity alongside the bare aggregator name (kept for
+     * devices paired before the rename) */
+    char want_full[64] = "";
+    if (want_name && want_name[0])
+        snprintf(want_full, sizeof(want_full), "%s-%s",
+                 want_name, is_pico ? "bt-pico" : "bt-zero");
     while (g_variant_iter_next(it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
         if (!strstr(path, "/hci0/")) { g_variant_unref(ifaces); continue; }
         GVariant *props = g_variant_lookup_value(ifaces, "org.bluez.Device1", NULL);
@@ -435,7 +442,10 @@ static int find_dev(const char *want_name, const char *want_addr,
             if (want_addr[0] && !strcasecmp(ad, want_addr)) {
                 match = by_addr = 1;
             } else if (want_name && (!strcmp(nm, want_name) ||
-                                     !strcmp(al, want_name))) {
+                                     !strcmp(al, want_name) ||
+                                     (want_full[0] &&
+                                      (!strcmp(nm, want_full) ||
+                                       !strcmp(al, want_full))))) {
                 match = 1;
             } else if (is_pico &&
                        (is_pico_named(nm, al) ||
@@ -889,6 +899,10 @@ static void bt_tick(const char *doc) {
             snprintf(l->want_name, sizeof(l->want_name), "%s",
                      wanted_v[i].name);
             snprintf(allowed[allowed_n++ % 16], 64, "%s", l->want_name);
+            /* the peripheral advertises "<agg>-<transport>" — the
+             * Agent1 auto-confirm must know that identity too */
+            snprintf(allowed[allowed_n++ % 16], 64, "%s-%s",
+                     l->want_name, l->transport);
         }
     }
     int missing = 0, any_wanted = 0, any_connected = 0;
