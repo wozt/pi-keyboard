@@ -89,3 +89,30 @@ for agent-side workarounds.
   reconnect-over-just-dropped-link; mitigated by a preemptive hci0
   power cycle (`reconnect` flag on `struct btlink`, widened to cover
   mid-attach drops).
+
+## Addendum 2026-12-16 — root cause found & patched
+
+The dead first attach is a **bluez 5.82 bug**, confirmed in sources:
+
+- `hog-lib.c` registers only `ATT_OP_HANDLE_NOTIFY (0x1b)` — never
+  `0x23` (Handle Multiple Value Notification). The Pusaka multi-notify
+  patch (Apr 2021) was never merged upstream.
+- The PC writes `NFY_MULTI` in Client Supported Features
+  unconditionally (`device.c` + `shared/gatt-client.c`), so the Zero's
+  `gatt-server.c` batches all notifications into `0x23` PDUs — which
+  hog-lib silently drops.
+- Bonus harm: `cli_feat` on the *server* is `|=`-accumulated in
+  memory — once `NFY_MULTI` was written once, the Zero kept batching
+  until its bluetoothd restarted.
+- The 10 ms `NFY_MULT_TIMEOUT` batch also added latency.
+
+**Deployed fix**: patched bluetoothd on the PC — no `NFY_MULTI` in
+CSF (server sends immediate `0x1b`), plus `hog-lib.c` backports
+(input queue until uhid exists, `0x23` demux, `0x0E` retry).
+Patches + rebuild doc: `pc/bluez/`. Also pushed `lecup` to
+7.5–10 ms interval (`pk-agent`, commit `8430473`).
+
+**Remaining**: attach #1 still stalls ~half the time — a hog gatt
+request never completes (`gatt_op` non-empty → `read_report_map`
+never fires). Healed in ~2 s by pk-agent. One teardown SEGV seen in
+`attrib_callbacks_remove`.

@@ -1,0 +1,246 @@
+--- a/profiles/input/hog-lib.c	2024-09-09 11:13:34.000000000 +0200
++++ b/profiles/input/hog-lib.c	2026-12-16 21:42:13.956625757 +0100
+@@ -66,6 +66,7 @@
+ 
+ #define HID_INFO_SIZE			4
+ #define ATT_NOTIFICATION_HEADER_SIZE	3
++#define ATT_OP_HANDLE_NOTIFY_MULTI	0x23
+ 
+ struct bt_hog {
+ 	int			ref_count;
+@@ -77,6 +78,7 @@
+ 	struct gatt_db_attribute *attr;
+ 	struct gatt_primary	*primary;
+ 	GAttrib			*attrib;
++	guint			nfy_multi_id;
+ 	GSList			*reports;
+ 	struct bt_uhid		*uhid;
+ 	int			uhid_fd;
+@@ -98,6 +100,9 @@
+ 	struct queue		*gatt_op;
+ 	struct gatt_db		*gatt_db;
+ 	struct gatt_db_attribute	*report_map_attr;
++	bool			uhid_created;
++	struct queue		*input;
++	uint8_t			retries;
+ };
+ 
+ struct report {
+@@ -112,6 +117,7 @@
+ 	guint			notifyid;
+ 	uint16_t		len;
+ 	uint8_t			*value;
++	uint8_t			retries;
+ };
+ 
+ struct gatt_request {
+@@ -320,12 +326,41 @@
+ 	}
+ }
+ 
+-static void report_value_cb(const guint8 *pdu, guint16 len, gpointer user_data)
++static void process_notification(struct report *report, guint16 len,
++							const uint8_t *pdu)
+ {
+-	struct report *report = user_data;
+ 	struct bt_hog *hog = report->hog;
+ 	int err;
+ 
++	if (!hog->uhid_created) {
++		struct uhid_event *ev = new0(struct uhid_event, 1);
++
++		ev->type = UHID_INPUT2;
++		if (report->numbered) {
++			ev->u.input2.data[0] = report->id;
++			ev->u.input2.size = 1 + MIN(len,
++						sizeof(ev->u.input2.data) - 1);
++			memcpy(ev->u.input2.data + 1, pdu, ev->u.input2.size - 1);
++		} else {
++			ev->u.input2.size = MIN(len, sizeof(ev->u.input2.data));
++			memcpy(ev->u.input2.data, pdu, ev->u.input2.size);
++		}
++		if (!hog->input)
++			hog->input = queue_new();
++		queue_push_tail(hog->input, ev);
++		return;
++	}
++
++	err = bt_uhid_input(hog->uhid, report->numbered ? report->id : 0, pdu,
++				len);
++	if (err < 0)
++		error("bt_uhid_input: %s (%d)", strerror(-err), -err);
++}
++
++static void report_value_cb(const guint8 *pdu, guint16 len, gpointer user_data)
++{
++	struct report *report = user_data;
++
+ 	if (len < ATT_NOTIFICATION_HEADER_SIZE) {
+ 		error("Malformed ATT notification");
+ 		return;
+@@ -334,10 +369,43 @@
+ 	pdu += ATT_NOTIFICATION_HEADER_SIZE;
+ 	len -= ATT_NOTIFICATION_HEADER_SIZE;
+ 
+-	err = bt_uhid_input(hog->uhid, report->numbered ? report->id : 0, pdu,
+-				len);
+-	if (err < 0)
+-		error("bt_uhid_input: %s (%d)", strerror(-err), -err);
++	process_notification(report, len, pdu);
++}
++
++static void report_value_multi_cb(const guint8 *pdu, guint16 len,
++							gpointer user_data)
++{
++	struct bt_hog *hog = user_data;
++	GSList *l;
++
++	/* Skip opcode field */
++	pdu += 1;
++	len -= 1;
++
++	while (len >= 4) {
++		struct report *report = NULL;
++		guint16 handle = get_le16(pdu);
++		guint16 report_len = get_le16(pdu + 2);
++
++		pdu += 4;
++		len -= 4;
++		if (report_len > len)
++			break;
++
++		for (l = hog->reports; l; l = l->next) {
++			struct report *r = l->data;
++
++			if (r->value_handle == handle) {
++				report = r;
++				break;
++			}
++		}
++		if (report)
++			process_notification(report, report_len, pdu);
++
++		pdu += report_len;
++		len -= report_len;
++	}
+ }
+ 
+ static void report_notify_destroy(void *user_data)
+@@ -349,6 +417,9 @@
+ 	report->notifyid = 0;
+ }
+ 
++static void write_ccc(struct bt_hog *hog, GAttrib *attrib, uint16_t handle,
++							void *user_data);
++
+ static void report_ccc_written_cb(guint8 status, const guint8 *pdu,
+ 					guint16 plen, gpointer user_data)
+ {
+@@ -357,6 +428,11 @@
+ 	struct bt_hog *hog = report->hog;
+ 
+ 	if (status != 0) {
++		if (status == ATT_ECODE_UNLIKELY && report->retries < 3) {
++			report->retries++;
++			write_ccc(hog, hog->attrib, report->ccc_handle, report);
++			goto remove;
++		}
+ 		error("Write report characteristic descriptor failed: %s",
+ 							att_ecode2str(status));
+ 		goto remove;
+@@ -400,10 +476,17 @@
+ 	struct report *report = req->user_data;
+ 
+ 	if (status != 0) {
++		if (status == ATT_ECODE_UNLIKELY && report->retries < 3) {
++			report->retries++;
++			read_char(report->hog, report->hog->attrib,
++					report->ccc_handle, ccc_read_cb, report);
++			goto remove;
++		}
+ 		error("Error reading CCC value: %s", att_ecode2str(status));
+ 		goto remove;
+ 	}
+ 
++	report->retries = 0;
+ 	write_ccc(report->hog, report->hog->attrib, report->ccc_handle, report);
+ 
+ remove:
+@@ -840,6 +923,10 @@
+ 		error("bt_uhid_destroy: %s", strerror(-err));
+ 		return;
+ 	}
++
++	hog->uhid_created = false;
++	queue_destroy(hog->input, free);
++	hog->input = NULL;
+ }
+ 
+ static void set_report(struct uhid_event *ev, void *user_data)
+@@ -986,6 +1073,14 @@
+ 	report_reply(hog, err, 0, 0, NULL);
+ }
+ 
++static bool input_dequeue(const void *data, const void *match_data)
++{
++	struct uhid_event *ev = (void *) data;
++	struct bt_uhid *uhid = (void *) match_data;
++
++	return bt_uhid_send(uhid, ev) == 0;
++}
++
+ static void uhid_create(struct bt_hog *hog, uint8_t *report_map,
+ 							size_t report_map_len)
+ {
+@@ -1018,6 +1113,9 @@
+ 	bt_uhid_register(hog->uhid, UHID_GET_REPORT, get_report, hog);
+ 	bt_uhid_register(hog->uhid, UHID_SET_REPORT, set_report, hog);
+ 
++	hog->uhid_created = true;
++	queue_remove_all(hog->input, input_dequeue, hog->uhid, free);
++
+ 	DBG("HoG created uHID device");
+ }
+ 
+@@ -1036,13 +1134,21 @@
+ 	uint8_t *value;
+ 	ssize_t vlen;
+ 
++	hog->report_map_id = 0;
+ 	remove_gatt_req(req, status);
+ 
+ 	if (status != 0) {
++		if (status == ATT_ECODE_UNLIKELY && hog->retries < 3) {
++			hog->retries++;
++			read_report_map(hog);
++			return;
++		}
+ 		error("Report Map read failed: %s", att_ecode2str(status));
+ 		return;
+ 	}
+ 
++	hog->retries = 0;
++
+ 	value = new0(uint8_t, plen);
+ 
+ 	vlen = dec_read_resp(pdu, plen, value, plen);
+@@ -1244,6 +1350,7 @@
+ 
+ 	bt_scpp_unref(hog->scpp);
+ 	bt_dis_unref(hog->dis);
++	queue_destroy(hog->input, free);
+ 	bt_uhid_unref(hog->uhid);
+ 	g_slist_free_full(hog->reports, report_free);
+ 	g_free(hog->name);
+@@ -1698,6 +1805,11 @@
+ 
+ 	hog->attrib = g_attrib_ref(gatt);
+ 
++	hog->nfy_multi_id = g_attrib_register(hog->attrib,
++					ATT_OP_HANDLE_NOTIFY_MULTI,
++					GATTRIB_ALL_HANDLES,
++					report_value_multi_cb, hog, NULL);
++
+ 	if (!hog->attr && !hog->primary) {
+ 		discover_primary(hog, hog->attrib, NULL, primary_cb, hog);
+ 		return true;

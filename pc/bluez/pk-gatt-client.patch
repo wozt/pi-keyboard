@@ -1,0 +1,15 @@
+--- a/src/shared/gatt-client.c	2026-12-16 21:58:42.000000000 +0100
++++ b/src/shared/gatt-client.c	2026-12-16 21:50:44.908648118 +0100
+@@ -2061,8 +2061,10 @@
+ 	}
+ 
+ 
+-	client->features |= BT_GATT_CHRC_CLI_FEAT_NFY_MULTI;
+-
++	/* pk: don't advertise NFY_MULTI — the peer's gatt-server buffers
++	 * notifications for 10ms (NFY_MULT_TIMEOUT) to batch them into
++	 * 0x23 PDUs, which both adds latency and hits hog-lib's missing
++	 * 0x23 handler. Plain 0x1b notifications are sent immediately. */
+ 	DBG(client, "Writing Client Features 0x%02x", client->features);
+ 
+ 	bt_gatt_client_write_value(client, handle, &client->features,

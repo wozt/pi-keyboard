@@ -1,0 +1,15 @@
+--- a/src/device.c	2025-04-01 15:52:58.000000000 +0200
++++ b/src/device.c	2026-12-16 21:52:36.828978622 +0100
+@@ -5793,8 +5793,10 @@
+ 		return;
+ 	}
+ 
+-	features =  BT_GATT_CHRC_CLI_FEAT_ROBUST_CACHING
+-				| BT_GATT_CHRC_CLI_FEAT_NFY_MULTI;
++	/* pk: no NFY_MULTI — peer's gatt-server would batch notifications
++	 * into 0x23 PDUs with a 10ms flush delay (latency + hog-lib can't
++	 * demux them). Plain 0x1b notifies are sent immediately. */
++	features =  BT_GATT_CHRC_CLI_FEAT_ROBUST_CACHING;
+ 	if (btd_opts.gatt_channels > 1)
+ 		features |= BT_GATT_CHRC_CLI_FEAT_EATT;
+ 
