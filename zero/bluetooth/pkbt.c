@@ -1049,7 +1049,7 @@ static gboolean adv_retry(gpointer data) {
     (void)data;
     if (!solicited || adv_registered) { adv_retry_timer = 0; return G_SOURCE_REMOVE; }
     if (!adapter_powered()) {
-        if (++adv_retry_n > 40) {
+        if (++adv_retry_n > 200) {
             fprintf(stderr, "pkbt: adapter still unpowered — adv register deferred\n");
             adv_retry_n = 0;
         }
@@ -1136,7 +1136,7 @@ static void solicit_up(const uint8_t *pl, int len) {
             dev_target[0] ? dev_target : "any");
     if (adv_registered && renamed) adv_unregister();
     if (!adv_registered && !adv_retry_timer)
-        adv_retry_timer = g_timeout_add(500, adv_retry, NULL);
+        adv_retry_timer = g_timeout_add(100, adv_retry, NULL);
     scan_devices();       /* a peer may already hold the link */
 }
 
@@ -1316,7 +1316,7 @@ static void gatt_reg_done(GObject *src, GAsyncResult *res, gpointer data) {
      * through the powered-gate so a mid-power-on register can't be
      * dropped by bluetoothd */
     if (solicited && !adv_registered && !adv_retry_timer)
-        adv_retry_timer = g_timeout_add(500, adv_retry, NULL);
+        adv_retry_timer = g_timeout_add(100, adv_retry, NULL);
 }
 
 /* async: bluez calls GetManagedObjects on our object manager during

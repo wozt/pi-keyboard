@@ -539,6 +539,9 @@ static int hid_streaming(const char *remote_addr) {
  * peripherals heartbeat a benign consumer report every ~1s while
  * subscribed, so sustained hidraw silence past the attach window is
  * proof of a dead path rather than an idle user */
+#define ATTACH_DEAD_MS 2000u   /* fresh attach: first heartbeat lands
+                                * ~1s after resolved — 2s silent means
+                                * hogp's notify wiring is dead */
 #define STREAM_DEAD_MS 3000u   /* heartbeat period is ~1s — 3 missed
                                 * beats is already a dead path */
 #define STREAM_HEAL_MS 30000u
@@ -547,11 +550,13 @@ struct hidwatch {
     char uhid[48];          /* sysfs dev id, e.g. 0005:2E8A:6155.00ED */
     int fd;                 /* O_RDONLY|O_NONBLOCK /dev/hidrawN */
     int armed;              /* ServicesResolved seen — silence counts
-                             * only from here: hogp creates the uhid
-                             * ~3s before CCC arming completes, so a
-                             * grace that starts at device creation
-                             * heals links whose notify path was just
-                             * about to come up */
+                             * only once notify CAN flow */
+    int rx_seen;            /* any bytes since armed — fresh attaches
+                             * heal on the shorter ATTACH_DEAD window
+                             * (hogp creates the uhid ~3s before CCC
+                             * arming completes, so a grace that starts
+                             * at device creation heals links whose
+                             * notify path was about to come up) */
     int64_t last_rx;        /* ms of last byte seen (0 = never) */
     int64_t last_heal;      /* ms of last forced re-attach */
 };
@@ -573,6 +578,7 @@ static void hidwatch_drop(struct hidwatch *w) {
     if (w->fd >= 0) close(w->fd);
     w->fd = -1;
     w->armed = 0;
+    w->rx_seen = 0;
     w->uhid[0] = 0;
     w->last_rx = 0;
 }
@@ -605,8 +611,10 @@ static void hidwatch_refresh(struct hidwatch *w, int64_t now) {
     }
     if (w->fd >= 0) {
         uint8_t buf[256];
-        while (read(w->fd, buf, sizeof(buf)) > 0)
+        while (read(w->fd, buf, sizeof(buf)) > 0) {
             w->last_rx = now;
+            w->rx_seen = 1;
+        }
     }
 }
 
@@ -1041,11 +1049,14 @@ static void bt_tick(const char *doc) {
                 hidwatch_refresh(hw, now);
                 if (!hw->armed) {
                     hw->armed = 1;
+                    hw->rx_seen = 0;
                     hw->last_rx = now;   /* resolved just flipped —
                                           * heartbeat needs one period
                                           * before silence is proof */
                 }
-                if (hw->last_rx && now - hw->last_rx > STREAM_DEAD_MS &&
+                if (hw->last_rx &&
+                    now - hw->last_rx >
+                        (hw->rx_seen ? STREAM_DEAD_MS : ATTACH_DEAD_MS) &&
                     now - hw->last_heal > STREAM_HEAL_MS) {
                     fprintf(stderr, "pk-agent: %s attached but no "
                             "traffic (%llds silent) — fresh attach\n",
@@ -1053,6 +1064,7 @@ static void bt_tick(const char *doc) {
                             (long long)((now - hw->last_rx) / 1000));
                     hw->last_heal = now;
                     hw->last_rx = now;   /* grace for the re-attach */
+                    hw->rx_seen = 0;
                     call_noarg(d.path, "Disconnect");
                 }
             }
