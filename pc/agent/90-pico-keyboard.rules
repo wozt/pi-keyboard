@@ -1,0 +1,1 @@
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", ENV{ID_MODEL_FROM_DATABASE}="$attr{product}"
