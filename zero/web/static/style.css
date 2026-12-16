@@ -251,11 +251,10 @@ pre.probe-out { background:#10141d; border:1px solid #2a3040; border-radius:6px;
 .pb-node.hl-live { border-color:#e8c547; box-shadow:0 0 12px #e8c54755; }
 .pb-node.hl-real { border-color:#ff5c9e; box-shadow:0 0 12px #ff5c9e55; }
 .pb-node.hl-off { opacity:.65; }
-.pb-cable.hl-sel { stroke:#4ecb8d; }
+.pb-cable.hl-sel { filter:drop-shadow(0 0 5px #4ecb8d); }
 .pb-cable.hl-pending { stroke:#f0932b; stroke-dasharray:7 5; }
 .pb-cable.hl-conn { stroke:#eab543; stroke-dasharray:7 5; }
-.pb-cable.hl-live { stroke:#e8c547; stroke-width:4.5;
-  filter:drop-shadow(0 0 4px #e8c54788); }
+.pb-cable.hl-live { filter:drop-shadow(0 0 6px #e8c547); }
 .pb-cable.hl-real { stroke:#ff5c9e; stroke-width:4.5;
   filter:drop-shadow(0 0 4px #ff5c9e88); }
 .pb-cable.hl-off { stroke:#3a4256; stroke-dasharray:6 4; }
