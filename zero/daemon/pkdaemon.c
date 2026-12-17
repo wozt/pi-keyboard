@@ -19,6 +19,7 @@
 #include <linux/usbdevice_fs.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -5410,6 +5411,140 @@ static int control_open(void) {
     return fd;
 }
 
+/* ---------- board act led: input activity (software pwm) ----------
+ * the act led is a binary gpio — to get real luminosity we own it
+ * (trigger parked to 'none', restored on exit) and a ~250hz pwm
+ * thread fakes brightness. levels:
+ *   idle      = dim solid (1%)
+ *   mmc       = mid flicker (25%) whenever diskstat sectors move
+ *   input     = full-bright flash (~120ms, retriggerable) */
+#define PKD_ACTLED_SYSFS "/sys/class/leds/ACT"
+#define PKD_ACTLED_PWM_US   4000          /* 250hz, like the manual test */
+#define PKD_ACTLED_DIM_PCT  1
+#define PKD_ACTLED_MID_PCT  25            /* mmc activity flicker */
+#define PKD_ACTLED_FLASH_US 120000ull
+#define PKD_ACTLED_MMC_US   60000ull
+#define PKD_MMCSTAT "/sys/block/mmcblk0/stat"
+static int actled_fd = -1;
+static volatile uint8_t actled_level;    /* pwm thread reads: 0 off, 1 dim, 2 mid, 3 bright */
+static uint64_t actled_flash_us, actled_mmc_us;
+static uint64_t actled_ios = UINT64_MAX;
+static char actled_trigger[64];
+static pthread_t actled_tid;
+static volatile int actled_run;
+
+static void actled_write(int on) {
+    if (actled_fd >= 0) write(actled_fd, on ? "1" : "0", 1);
+}
+
+static void *actled_pwm(void *arg) {
+    (void)arg;
+    while (actled_run) {
+        uint8_t lvl = actled_level;
+        if (lvl >= 3) {
+            actled_write(1); usleep(PKD_ACTLED_PWM_US);
+        } else if (lvl == 2) {
+            actled_write(1); usleep(PKD_ACTLED_PWM_US * PKD_ACTLED_MID_PCT / 100);
+            actled_write(0); usleep(PKD_ACTLED_PWM_US - PKD_ACTLED_PWM_US * PKD_ACTLED_MID_PCT / 100);
+        } else if (lvl == 1) {
+            actled_write(1); usleep(PKD_ACTLED_PWM_US * PKD_ACTLED_DIM_PCT / 100);
+            actled_write(0); usleep(PKD_ACTLED_PWM_US - PKD_ACTLED_PWM_US * PKD_ACTLED_DIM_PCT / 100);
+        } else {
+            actled_write(0); usleep(PKD_ACTLED_PWM_US);
+        }
+    }
+    return NULL;
+}
+
+/* sectors read+written from /sys/block/mmcblk0/stat (fields 2 and 6) —
+ * a change means sd activity happened since the last poll */
+static uint64_t mmcstat_ios(void) {
+    char buf[256];
+    int fd = open(PKD_MMCSTAT, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    unsigned long long f[8] = {0}, v;
+    char *p = buf;
+    int cnt = 0;
+    while (cnt < 8 && sscanf(p, "%llu", &v) == 1) {
+        f[cnt++] = v;
+        while (*p && *p != ' ') p++;
+        while (*p == ' ') p++;
+    }
+    return cnt > 6 ? f[2] + f[6] : 0;
+}
+
+static void actled_pulse(void) {
+    if (actled_fd < 0) return;
+    actled_flash_us = now_us() + PKD_ACTLED_FLASH_US;
+    actled_level = 3;                       /* instant, pump maintains it */
+}
+
+static void actled_pump(void) {
+    if (actled_fd < 0) return;
+    uint64_t now = now_us();
+    static uint64_t last_poll_us;
+    if (now - last_poll_us > 100000) {      /* diskstat poll ~100ms */
+        last_poll_us = now;
+        uint64_t ios = mmcstat_ios();
+        if (actled_ios != UINT64_MAX && ios != actled_ios)
+            actled_mmc_us = now + PKD_ACTLED_MMC_US;
+        actled_ios = ios;
+    }
+    if (now < actled_flash_us) actled_level = 3;       /* input flash wins */
+    else if (now < actled_mmc_us) actled_level = 2;    /* mmc mid flicker */
+    else actled_level = 1;                             /* dim idle */
+}
+
+static void actled_restore(void) {
+    if (actled_trigger[0]) {
+        int fd = open(PKD_ACTLED_SYSFS "/trigger", O_WRONLY);
+        if (fd >= 0) {
+            write(fd, actled_trigger, strlen(actled_trigger));
+            close(fd);
+        }
+        actled_trigger[0] = 0;
+    }
+}
+
+static void actled_init(void) {
+    char trig[256] = "";
+    int fd = open(PKD_ACTLED_SYSFS "/trigger", O_RDWR);
+    if (fd < 0) return;
+    ssize_t rn = read(fd, trig, sizeof(trig) - 1);
+    if (rn > 0) {
+        trig[rn] = 0;
+        char *lb = strchr(trig, '['), *rb = strchr(trig, ']');
+        if (lb && rb && rb > lb + 1 && (size_t)(rb - lb - 1) < sizeof(actled_trigger)) {
+            memcpy(actled_trigger, lb + 1, (size_t)(rb - lb - 1));
+            actled_trigger[rb - lb - 1] = 0;
+        }
+    }
+    if (write(fd, "none", 4) != 4) { close(fd); actled_trigger[0] = 0; return; }
+    close(fd);
+    actled_fd = open(PKD_ACTLED_SYSFS "/brightness", O_WRONLY);
+    if (actled_fd < 0) { actled_restore(); return; }
+    actled_level = 1;
+    actled_run = 1;
+    if (pthread_create(&actled_tid, NULL, actled_pwm, NULL) != 0) {
+        actled_run = 0;
+        close(actled_fd); actled_fd = -1;
+        actled_restore();
+    }
+}
+
+static void actled_close(void) {
+    if (actled_run) {
+        actled_run = 0;
+        pthread_join(actled_tid, NULL);
+    }
+    if (actled_fd >= 0) { close(actled_fd); actled_fd = -1; }
+    actled_restore();
+}
+
 /* ---------- main ---------- */
 
 static void on_signal(int sig) {
@@ -5609,6 +5744,7 @@ int main(int argc, char **argv) {
     }
 
     pk_rx_parser_init(&parser, on_frame, on_error, NULL);
+    actled_init();
     fprintf(stderr, "pkdaemon running mode=graph baud=%u inputs=%d udp_targets=%d\n",
             baud_cfg, input_count, udp_target_count);
 
@@ -5666,6 +5802,7 @@ int main(int argc, char **argv) {
                 }
                 if (rn < (ssize_t)sizeof(struct input_event)) break;
                 int count = (int)(rn / (ssize_t)sizeof(struct input_event));
+                actled_pulse();
                 bool is_mouse = inputs[idx].is_mouse;
                 bool is_gamepad = (inputs[idx].fns_primary & (1u << PKFN_GAMEPAD)) != 0;
                 uint64_t read_now = now_us();
@@ -5703,6 +5840,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "pkdaemon: stall input:%s %lluus\n",
                         inputs[idx].name, (unsigned long long)ind_);
         }
+        TIMED("actled", actled_pump());
         /* pico telemetry (web "usb bridge" card): light status every
          * 5 s — the uart is shared with the hid path, low cadence */
         TIMED("telemetry", {
@@ -5791,5 +5929,6 @@ int main(int argc, char **argv) {
     }
     if (control_fd >= 0) close(control_fd);
     close(uart_fd);
+    actled_close();
     return 0;
 }
