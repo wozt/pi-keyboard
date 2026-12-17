@@ -123,7 +123,8 @@ static void boot_stage(uint32_t stage);
 #define PK_STAGE_CORE1_UP    0x14u
 #define PK_STAGE_MAIN_LOOP   0x15u
 
-#define LED_INPUT_OFF_MS 40u   /* off-pulse per input report */
+#define LED_INPUT_OFF_MS 50u   /* input activity window (retriggered) */
+#define LED_BLINK_PERIOD_MS 50u /* while active: 25ms off / 25ms on */
 
 /* led cadence sleep that still services the bt radio promptly: when the
  * stack is up we wait on the cyw43 async context (returns early on bt
@@ -168,12 +169,14 @@ static void led_core1_main(void) {
             sleep_ms(50);
             continue;
         }
-        /* solid green, punched off while an input pulse is live —
+        /* solid green, blinking off/on (~20hz) while input flows —
          * no pwm cadence: led transitions only, ~2 spi transactions
-         * per pulse, so btstack keeps the bus */
+         * per blink, so btstack keeps the bus */
+        uint32_t lnow = to_ms_since_boot(get_absolute_time());
+        bool in_window = (int32_t)(lnow - led_input_until_ms) < 0;
         bool on = led_mode_shared != 0u &&
-                  (int32_t)(to_ms_since_boot(get_absolute_time()) -
-                            led_input_until_ms) >= 0;
+                  (!in_window ||
+                   lnow % LED_BLINK_PERIOD_MS >= LED_BLINK_PERIOD_MS / 2);
         if (on != value) {
             cyw43_arch_lwip_begin();
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
