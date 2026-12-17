@@ -42,6 +42,20 @@ Raspberry Pi OS Lite 64-bit / Debian aarch64 for the Zero:
 ./tools/build/install-deps-zero.sh
 ```
 
+System latency tuning on the Zero (run once, idempotent):
+
+```sh
+ZERO_HOST=user@zero-host ./tools/deploy/install-tuning-zero.sh
+```
+
+This sets `dwc_otg.nak_holdoff=1` on the kernel cmdline (applied live when
+possible — without it the controller waits ~8 ms before re-polling a
+NAK'd interrupt endpoint, which halves the effective report rate of
+FS receivers behind the hub) and `arm_freq=1300` + `over_voltage=4` in
+`/boot/firmware/config.txt`. A reboot is needed for the persisted
+cmdline/config.txt changes; the script prints `REBOOT-NEEDED` when it
+changed something.
+
 ## Build and software verification
 
 ```sh
