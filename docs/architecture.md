@@ -52,6 +52,11 @@ and hardened:
   loop section >2 ms to the journal (`pkdaemon: stall …`).
 - **Zero SoC** — `arm_freq=1300` + `over_voltage=4` in
   `/boot/firmware/config.txt` (Zero 2 W, quad A53).
+- **Zero USB host (dwc_otg)** — `dwc_otg.nak_holdoff=1` on the kernel
+  cmdline. The default holdoff of 8 frames made the controller wait ~8 ms
+  before re-polling a NAK'd interrupt endpoint, halving the effective
+  rate of FS receivers behind the HS hub (measured: receiver motion
+  reports 32 Hz → 59 Hz, doubled intervals eliminated).
 - **UART link** — 2 Mbaud; pico RX is IRQ-driven into a 2 KiB ring
   (`pk_uart.c`) so the 32-byte hardware FIFO can never overflow during
   loop stalls (was the source of `rx_errors`/lost deltas).
