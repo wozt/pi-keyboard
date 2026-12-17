@@ -21,6 +21,9 @@
 /* usb_descriptors.c — the daemon drives the gadget identity */
 void pk_usb_set_id(const char *prod);
 void pk_usb_set_gpcount(uint8_t n);
+uint8_t pk_usb_gpcount_get(void);
+void pk_usb_cable(int up);
+void pk_usb_task(int vbus_up);
 #include "pk_status_led.h"
 #include "pk_bt.h"
 
@@ -323,7 +326,7 @@ static void send_capabilities(uint16_t sequence) {
 }
 
 static void send_status(uint16_t sequence) {
-    uint8_t payload[54];
+    uint8_t payload[56];
     memset(payload, 0, sizeof(payload));
     /* effective link state, not the tinyusb flag: forced vbus detect
      * keeps mounted() true after a physical unplug */
@@ -352,6 +355,8 @@ static void send_status(uint16_t sequence) {
     pk_bt_tlv_diag(payload + 47);
     payload[51] = pk_bt_tlv_applied_diag();
     pk_bt_hid_diag(payload + 52);
+    payload[54] = pk_usb_gpcount_get();
+    payload[55] = (uint8_t)(usb_vbus < 0 ? 0xff : usb_vbus);
     pk_uart_send(PK_MSG_GET_STATUS, sequence, payload, sizeof(payload));
     tx_frames++;
 }
@@ -795,8 +800,9 @@ int main(void) {
         /* real cable presence — self-powered device semantics: the
          * pullup follows host vbus. falling edge = physical unplug:
          * detach + report (tinyusb's forced detect can't see it);
-         * rising edge = plug: reattach unconditionally, enumeration
-         * remounts and mount_cb pushes the link-up edge */
+         * rising edge = plug: pk_usb_cable re-attaches if the path is
+         * solicited, enumeration remounts and mount_cb pushes the
+         * link-up edge */
         {
             static int vbus_seen = -1;
             int vb = usb_vbus;
@@ -804,13 +810,12 @@ int main(void) {
                 vbus_seen = vb;
                 if (!vb) {
                     release_all_controls();
-                    tud_disconnect();
                     uint8_t m = 0u;
                     pk_uart_send(PK_MSG_USB_LINK, 0, &m, 1);
-                } else {
-                    tud_connect();
                 }
+                pk_usb_cable(vb);
             }
+            pk_usb_task(vb != 0);
         }
         uint32_t usb_cost = t1 - t0;
         if (usb_cost > loop_usb_max_us) loop_usb_max_us = usb_cost;

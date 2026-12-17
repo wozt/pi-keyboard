@@ -1,4 +1,5 @@
 #include "tusb.h"
+#include "pico/time.h"
 
 #define USB_VID 0x1209u
 #define USB_PID 0x0001u
@@ -145,6 +146,38 @@ static uint16_t desc_config_len;
 static bool usb_want = true;   /* pk_usb_set_id gates enumeration on
                                 * solicitation — set_gpcount must not
                                 * re-attach a deliberately detached gadget */
+/* a reshape (gpcount, product string, solicit change) re-enumerates by
+ * cycling the pullup — but a same-cycle disconnect+connect is a
+ * microsecond blip the host hub never registers, so it keeps stale
+ * descriptors. keep the pullup down ~120ms so the host really drops
+ * the device, then re-attach. */
+static uint32_t replug_at_ms;
+
+static void usb_reattach(void) {
+    tud_disconnect();
+    replug_at_ms = to_ms_since_boot(get_absolute_time()) + 120;
+}
+
+/* host vbus edge from the sense in main.c — self-powered semantics:
+ * pullup follows the cable, and only re-asserts when the daemon has
+ * solicited the path */
+void pk_usb_cable(int up) {
+    if (!up) {
+        replug_at_ms = 0;
+        tud_disconnect();
+    } else if (usb_want && !replug_at_ms) {
+        tud_connect();
+    }
+}
+
+/* core0: fire the deferred re-attach — only while solicited + vbus up */
+void pk_usb_task(int vbus_up) {
+    if (replug_at_ms &&
+        (int32_t)(to_ms_since_boot(get_absolute_time()) - replug_at_ms) >= 0) {
+        replug_at_ms = 0;
+        if (usb_want && vbus_up) tud_connect();
+    }
+}
 
 static const uint8_t blk_kbd[] = {
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_KEYBOARD, 0, HID_ITF_PROTOCOL_KEYBOARD,
@@ -186,15 +219,16 @@ static void build_config_desc(void) {
     desc_config_dyn[4] = (uint8_t)(3 + gp_count);        /* bNumInterfaces */
 }
 
+uint8_t pk_usb_gpcount_get(void) {
+    return gp_count;
+}
+
 void pk_usb_set_gpcount(uint8_t n) {
     if (n > GP_MAX) n = GP_MAX;
     if (n == gp_count) return;
     gp_count = n;
     build_config_desc();
-    if (tud_mounted()) {          /* re-enumerate under the new shape */
-        tud_disconnect();
-        if (usb_want) tud_connect();
-    }
+    usb_reattach();               /* re-enumerate under the new shape */
 }
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
@@ -224,8 +258,8 @@ void pk_usb_set_id(const char *prod) {
     if (chg) snprintf(usb_product, sizeof(usb_product), "%s", prod);
     if (!chg && want == usb_want) return;
     usb_want = want;
-    if (tud_mounted()) tud_disconnect();
-    if (want) tud_connect();
+    if (want) usb_reattach();
+    else { replug_at_ms = 0; tud_disconnect(); }
 }
 
 uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {

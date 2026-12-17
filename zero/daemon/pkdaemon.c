@@ -2591,6 +2591,7 @@ static char pico_fw_version[48];
 static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
+static uint8_t pico_gp_count = 0xff, pico_vbus_seen = 0xff;
 
 /* usb cable presence (pico → host), fed by GET_STATUS polls and
  * PK_MSG_USB_LINK pushes. edges drive the link lifecycle: unplug makes
@@ -2644,6 +2645,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         pico_baud_seen = pk_get_u32le(frame->payload + 8);
     } else if (frame->type == PK_MSG_GET_STATUS && frame->payload_len >= 12) {
         pico_usb_mounted_set(frame->payload[0]);
+        if (frame->payload_len >= 55) pico_gp_count = frame->payload[54];
+        if (frame->payload_len >= 56) pico_vbus_seen = frame->payload[55];
         pico_hid_ready = frame->payload[1];
         uint32_t up = pk_get_u32le(frame->payload + 4);
         if (up < pico_uptime_ms) {
@@ -3398,6 +3401,10 @@ static size_t build_status(char *out, size_t cap) {
     n += snprintf(out + n, cap - n, "pico_uptime_ms=%u\n", pico_uptime_ms);
     n += snprintf(out + n, cap - n, "pico_baud=%u\n", pico_baud_seen);
     n += snprintf(out + n, cap - n, "pico_usb=%d\n", pico_usb_mounted);
+    n += snprintf(out + n, cap - n, "pico_vbus=%d pico_gpcount=%d gp_sent=%d\n",
+                  pico_vbus_seen == 0xff ? -1 : pico_vbus_seen,
+                  pico_gp_count == 0xff ? -1 : pico_gp_count,
+                  gp_count_sent);
     n += snprintf(out + n, cap - n, "pico_hid_ready=%d\n", pico_hid_ready);
     n += snprintf(out + n, cap - n, "pico_led=%d\n", pico_led_ok);
     n += snprintf(out + n, cap - n, "pico_boot_validated=%d\n", pico_boot_validated);
