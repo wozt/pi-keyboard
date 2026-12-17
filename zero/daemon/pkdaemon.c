@@ -15,8 +15,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <linux/input.h>
 #include <linux/usbdevice_fs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
@@ -5429,12 +5432,10 @@ static int control_open(void) {
 #define PKD_ACTLED_MMC_US   60000ull
 #define PKD_ACTLED_WIFI_US  60000ull
 #define PKD_MMCSTAT "/sys/block/mmcblk0/stat"
-#define PKD_WLAN_RX "/sys/class/net/wlan0/statistics/rx_packets"
-#define PKD_WLAN_TX "/sys/class/net/wlan0/statistics/tx_packets"
 static int actled_fd = -1;
 static volatile uint8_t actled_level;    /* pwm thread reads: 0 off, 1 low, 2 mid, 3 high */
 static uint64_t actled_flash_us, actled_mmc_us, actled_wifi_us;
-static uint64_t actled_ios = UINT64_MAX, actled_pkts = UINT64_MAX;
+static uint64_t actled_ios = UINT64_MAX;
 static char actled_trigger[64];
 static pthread_t actled_tid;
 static volatile int actled_run;
@@ -5486,21 +5487,6 @@ static uint64_t mmcstat_ios(void) {
     return cnt > 6 ? f[2] + f[6] : 0;
 }
 
-static uint64_t read_sysfs_u64(const char *path) {
-    char buf[32];
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strtoull(buf, NULL, 10);
-}
-
-static uint64_t wlanstat_pkts(void) {
-    return read_sysfs_u64(PKD_WLAN_RX) + read_sysfs_u64(PKD_WLAN_TX);
-}
-
 static void actled_pulse(void) {
     if (actled_fd < 0) return;
     actled_flash_us = now_us() + PKD_ACTLED_FLASH_US;
@@ -5517,10 +5503,6 @@ static void actled_pump(void) {
         if (actled_ios != UINT64_MAX && ios != actled_ios)
             actled_mmc_us = now + PKD_ACTLED_MMC_US;
         actled_ios = ios;
-        uint64_t pkts = wlanstat_pkts();
-        if (actled_pkts != UINT64_MAX && pkts != actled_pkts)
-            actled_wifi_us = now + PKD_ACTLED_WIFI_US;
-        actled_pkts = pkts;
     }
     if (now < actled_flash_us) actled_level = 3;       /* input flash wins */
     else if (now < actled_mmc_us) actled_level = 0;    /* mmc off blink */
@@ -5572,6 +5554,80 @@ static void actled_close(void) {
     }
     if (actled_fd >= 0) { close(actled_fd); actled_fd = -1; }
     actled_restore();
+}
+
+/* ---------- wifi activity: af_packet filter ----------
+ * a raw socket on wlan0 feeds the mid flicker — real ip traffic only:
+ * lan noise (broadcast/multicast mac, arp, mdns, dhcp, netbios...) and
+ * our own keyboard path (wireguard pk0 outer udp:51820, pk udp
+ * 7210/7213/7214, usbip 3240) are dropped; ssh, http and the rest blink */
+static int wifi_fd = -1;
+static const uint16_t wifi_drop_udp[] = {
+    51820,            /* wireguard pk0 — tunneled hid udp + keepalives */
+    7210, 7213, 7214, /* our udp keyboard protocol */
+    3240,             /* usbip */
+    5353, 5355,       /* mdns / llmnr */
+    67, 68, 546, 547, /* dhcp v4/v6 */
+    137, 138, 139,    /* netbios */
+    1900,             /* ssdp */
+};
+
+static bool wifi_pkt_interesting(const uint8_t *p, ssize_t n) {
+    if (n < 14 || (p[0] & 1)) return false;          /* bcast/mcast dst */
+    uint16_t et = ((uint16_t)p[12] << 8) | p[13];
+    size_t off;
+    uint8_t proto;
+    if (et == ETH_P_IP) {                            /* ipv4 */
+        if (n < 34 || (p[14] & 0x0f) < 5) return false;
+        proto = p[23];
+        off = 14 + (size_t)(p[14] & 0x0f) * 4;
+    } else if (et == ETH_P_IPV6) {                   /* ipv6, no ext hdrs */
+        if (n < 54) return false;
+        proto = p[20];
+        off = 54;
+    } else {
+        return false;                                /* arp, lldp, ... */
+    }
+    if (proto != 6 && proto != 17) return true;      /* icmp & co: keep */
+    if ((size_t)n < off + 4) return false;
+    uint16_t sp = ((uint16_t)p[off] << 8) | p[off + 1];
+    uint16_t dp = ((uint16_t)p[off + 2] << 8) | p[off + 3];
+    if (proto == 17) {
+        for (size_t i = 0; i < sizeof(wifi_drop_udp) / sizeof(wifi_drop_udp[0]); i++)
+            if (sp == wifi_drop_udp[i] || dp == wifi_drop_udp[i]) return false;
+    } else if (sp == 3240 || dp == 3240) {
+        return false;                                /* usbip tcp */
+    }
+    return true;
+}
+
+static void wifi_led_io(void) {
+    uint8_t buf[2048];
+    bool found = false;
+    for (;;) {
+        ssize_t n = recv(wifi_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n <= 0) break;
+        if (wifi_pkt_interesting(buf, n)) found = true;
+    }
+    if (found) actled_wifi_us = now_us() + PKD_ACTLED_WIFI_US;
+}
+
+static void wifi_led_init(int epfd) {
+    wifi_fd = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, htons(ETH_P_ALL));
+    if (wifi_fd < 0) return;
+    struct sockaddr_ll sll = {0};
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(ETH_P_ALL);
+    sll.sll_ifindex = if_nametoindex("wlan0");
+    if (!sll.sll_ifindex || bind(wifi_fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+        close(wifi_fd);
+        wifi_fd = -1;
+        return;
+    }
+    struct epoll_event wev;
+    wev.events = EPOLLIN;
+    wev.data.u32 = 0xA00;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, wifi_fd, &wev);
 }
 
 /* ---------- main ---------- */
@@ -5755,6 +5811,8 @@ int main(int argc, char **argv) {
         epoll_ctl(epoll_fd, EPOLL_CTL_ADD, discovery_fd, &ev);
     }
 
+    wifi_led_init(epoll_fd);
+
     /* capability reports from companions (PKCAP1, udp/7214) */
     caps_fd = caps_open();
     if (caps_fd >= 0) {
@@ -5816,6 +5874,10 @@ int main(int argc, char **argv) {
             }
             if (tag == 0x900) {
                 TIMED("caps", caps_pump());
+                continue;
+            }
+            if (tag == 0xA00) {
+                TIMED("wifi", wifi_led_io());
                 continue;
             }
             int idx = (int)(tag & 0xff);
@@ -5959,5 +6021,6 @@ int main(int argc, char **argv) {
     if (control_fd >= 0) close(control_fd);
     close(uart_fd);
     actled_close();
+    if (wifi_fd >= 0) close(wifi_fd);
     return 0;
 }
