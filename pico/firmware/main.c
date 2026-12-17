@@ -106,6 +106,7 @@ static __attribute__((aligned(4))) uint8_t rom_workarea[4096];
  * flash_safe_execute_core_init() lets core0 pause core1 around flash writes.
  */
 static volatile uint32_t led_mode_shared;
+static volatile uint32_t led_input_until_ms; /* core0 sets — off pulse on input */
 static bool led_core1_available;
 /* vbus sense — read on core1 via the cyw43 gpio (the tinyusb port
  * force-detects vbus, so a physical unplug is otherwise invisible:
@@ -122,7 +123,7 @@ static void boot_stage(uint32_t stage);
 #define PK_STAGE_CORE1_UP    0x14u
 #define PK_STAGE_MAIN_LOOP   0x15u
 
-#define LED_PWM_PERIOD_MS 10u
+#define LED_INPUT_OFF_MS 40u   /* off-pulse per input report */
 
 /* led cadence sleep that still services the bt radio promptly: when the
  * stack is up we wait on the cyw43 async context (returns early on bt
@@ -163,43 +164,23 @@ static void led_core1_main(void) {
                 else usb_vbus_pending = v;
             }
         }
-        uint32_t mode = led_mode_shared;
-        uint32_t on_ms = 0;
-        if (mode == 1u) on_ms = LED_PWM_PERIOD_MS; /* solid: immune to poll blocking */
-        else if (mode == 2u) on_ms = 5u;    /* fast blink: 50% */
-        else if (mode == 3u) on_ms = LED_PWM_PERIOD_MS; /* full */
         if (!led_core1_available) {
             sleep_ms(50);
             continue;
         }
-        if (on_ms == 0) {
-            if (value) {
-                cyw43_arch_lwip_begin();
-                cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
-                cyw43_arch_lwip_end();
-                value = false;
-            }
-            led_sleep_ms(LED_PWM_PERIOD_MS);
-            continue;
-        }
-        if (!value) {
+        /* solid green, punched off while an input pulse is live —
+         * no pwm cadence: led transitions only, ~2 spi transactions
+         * per pulse, so btstack keeps the bus */
+        bool on = led_mode_shared != 0u &&
+                  (int32_t)(to_ms_since_boot(get_absolute_time()) -
+                            led_input_until_ms) >= 0;
+        if (on != value) {
             cyw43_arch_lwip_begin();
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
+            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
             cyw43_arch_lwip_end();
-            value = true;
+            value = on;
         }
-        /* solid led mode: no pwm cadence needed — the cyw43
-         * has nothing left to poll, we sleep the bare minimum */
-        led_sleep_ms(mode == 1u ? LED_PWM_PERIOD_MS : on_ms);
-        if (on_ms < LED_PWM_PERIOD_MS) {
-            if (value) {
-                cyw43_arch_lwip_begin();
-                cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
-                cyw43_arch_lwip_end();
-                value = false;
-            }
-            led_sleep_ms(LED_PWM_PERIOD_MS - on_ms);
-        }
+        led_sleep_ms(10);
     }
 }
 
@@ -559,15 +540,19 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             }
             break;
         case PK_MSG_HID_REPORT:
+            led_input_until_ms = to_ms_since_boot(get_absolute_time()) + LED_INPUT_OFF_MS;
             handle_keyboard_report(frame);
             break;
         case PK_MSG_HID_CONSUMER:
+            led_input_until_ms = to_ms_since_boot(get_absolute_time()) + LED_INPUT_OFF_MS;
             handle_consumer_report(frame);
             break;
         case PK_MSG_HID_MOUSE:
+            led_input_until_ms = to_ms_since_boot(get_absolute_time()) + LED_INPUT_OFF_MS;
             handle_mouse_report(frame);
             break;
         case PK_MSG_HID_GAMEPAD:
+            led_input_until_ms = to_ms_since_boot(get_absolute_time()) + LED_INPUT_OFF_MS;
             handle_gamepad_report(frame);
             break;
         case PK_MSG_BT_UP: {
@@ -588,6 +573,7 @@ static void handle_frame(void *context, const pk_frame_t *frame) {
             pk_bt_down();
             break;
         case PK_MSG_BT_HID:
+            led_input_until_ms = to_ms_since_boot(get_absolute_time()) + LED_INPUT_OFF_MS;
             if (frame->payload_len >= 2)
                 pk_bt_hid(frame->payload[0], frame->payload + 1,
                           frame->payload_len - 1);
