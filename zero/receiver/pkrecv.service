@@ -1,6 +1,11 @@
 [Unit]
 Description=pi-keyboard wireless receiver (uinput)
-After=local-fs.target
+# PKRECV_BIND may pin the WireGuard address: bind fails until the
+# overlay exists — wait for network-online AND never hit the burst
+# limit so the retries always converge.
+Wants=network-online.target
+After=local-fs.target network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -9,7 +14,7 @@ Type=simple
 EnvironmentFile=-/etc/pi-keyboard/receiver.env
 ExecStart=/usr/local/bin/pkrecv --port 7210 $PKRECV_BIND
 Restart=always
-RestartSec=1
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
