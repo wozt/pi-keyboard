@@ -5411,24 +5411,30 @@ static int control_open(void) {
     return fd;
 }
 
-/* ---------- board act led: input activity (software pwm) ----------
- * the act led is a binary gpio — to get real luminosity we own it
- * (trigger parked to 'none', restored on exit) and a ~250hz pwm
- * thread fakes brightness. levels:
- *   idle      = dim solid (1%)
- *   mmc       = mid flicker (25%) whenever diskstat sectors move
- *   input     = full-bright flash (~120ms, retriggerable) */
+/* ---------- board act led: activity (software pwm) ----------
+ * the act led is a binary gpio — we own it (trigger parked to 'none',
+ * restored on exit) and a ~250hz pwm thread fakes brightness.
+ * user-validated levels (duty/255 over the 4ms period):
+ *   0=off  1=low  75=mid  255=high
+ * states, strongest first:
+ *   input  = high flash (~120ms, retriggerable)
+ *   mmc    = off blink whenever diskstat sectors move
+ *   wifi   = mid flicker whenever wlan0 packet counters move
+ *   idle   = low solid */
 #define PKD_ACTLED_SYSFS "/sys/class/leds/ACT"
-#define PKD_ACTLED_PWM_US   4000          /* 250hz, like the manual test */
-#define PKD_ACTLED_DIM_PCT  1
-#define PKD_ACTLED_MID_PCT  25            /* mmc activity flicker */
+#define PKD_ACTLED_PWM_US   4000
+#define PKD_ACTLED_LOW_US   150           /* ~ the python-calibrated "1" */
+#define PKD_ACTLED_MID_US   1176          /* duty 75/255 */
 #define PKD_ACTLED_FLASH_US 120000ull
 #define PKD_ACTLED_MMC_US   60000ull
+#define PKD_ACTLED_WIFI_US  60000ull
 #define PKD_MMCSTAT "/sys/block/mmcblk0/stat"
+#define PKD_WLAN_RX "/sys/class/net/wlan0/statistics/rx_packets"
+#define PKD_WLAN_TX "/sys/class/net/wlan0/statistics/tx_packets"
 static int actled_fd = -1;
-static volatile uint8_t actled_level;    /* pwm thread reads: 0 off, 1 dim, 2 mid, 3 bright */
-static uint64_t actled_flash_us, actled_mmc_us;
-static uint64_t actled_ios = UINT64_MAX;
+static volatile uint8_t actled_level;    /* pwm thread reads: 0 off, 1 low, 2 mid, 3 high */
+static uint64_t actled_flash_us, actled_mmc_us, actled_wifi_us;
+static uint64_t actled_ios = UINT64_MAX, actled_pkts = UINT64_MAX;
 static char actled_trigger[64];
 static pthread_t actled_tid;
 static volatile int actled_run;
@@ -5440,17 +5446,20 @@ static void actled_write(int on) {
 static void *actled_pwm(void *arg) {
     (void)arg;
     while (actled_run) {
-        uint8_t lvl = actled_level;
-        if (lvl >= 3) {
+        unsigned on_us;
+        switch (actled_level) {
+        case 3:  on_us = PKD_ACTLED_PWM_US; break;   /* high: solid */
+        case 2:  on_us = PKD_ACTLED_MID_US; break;   /* wifi flicker */
+        case 1:  on_us = PKD_ACTLED_LOW_US; break;   /* idle low */
+        default: on_us = 0; break;                    /* mmc off blink */
+        }
+        if (on_us >= PKD_ACTLED_PWM_US) {
             actled_write(1); usleep(PKD_ACTLED_PWM_US);
-        } else if (lvl == 2) {
-            actled_write(1); usleep(PKD_ACTLED_PWM_US * PKD_ACTLED_MID_PCT / 100);
-            actled_write(0); usleep(PKD_ACTLED_PWM_US - PKD_ACTLED_PWM_US * PKD_ACTLED_MID_PCT / 100);
-        } else if (lvl == 1) {
-            actled_write(1); usleep(PKD_ACTLED_PWM_US * PKD_ACTLED_DIM_PCT / 100);
-            actled_write(0); usleep(PKD_ACTLED_PWM_US - PKD_ACTLED_PWM_US * PKD_ACTLED_DIM_PCT / 100);
-        } else {
+        } else if (on_us == 0) {
             actled_write(0); usleep(PKD_ACTLED_PWM_US);
+        } else {
+            actled_write(1); usleep(on_us);
+            actled_write(0); usleep(PKD_ACTLED_PWM_US - on_us);
         }
     }
     return NULL;
@@ -5477,6 +5486,21 @@ static uint64_t mmcstat_ios(void) {
     return cnt > 6 ? f[2] + f[6] : 0;
 }
 
+static uint64_t read_sysfs_u64(const char *path) {
+    char buf[32];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return strtoull(buf, NULL, 10);
+}
+
+static uint64_t wlanstat_pkts(void) {
+    return read_sysfs_u64(PKD_WLAN_RX) + read_sysfs_u64(PKD_WLAN_TX);
+}
+
 static void actled_pulse(void) {
     if (actled_fd < 0) return;
     actled_flash_us = now_us() + PKD_ACTLED_FLASH_US;
@@ -5487,16 +5511,21 @@ static void actled_pump(void) {
     if (actled_fd < 0) return;
     uint64_t now = now_us();
     static uint64_t last_poll_us;
-    if (now - last_poll_us > 100000) {      /* diskstat poll ~100ms */
+    if (now - last_poll_us > 100000) {      /* stat polls ~100ms */
         last_poll_us = now;
         uint64_t ios = mmcstat_ios();
         if (actled_ios != UINT64_MAX && ios != actled_ios)
             actled_mmc_us = now + PKD_ACTLED_MMC_US;
         actled_ios = ios;
+        uint64_t pkts = wlanstat_pkts();
+        if (actled_pkts != UINT64_MAX && pkts != actled_pkts)
+            actled_wifi_us = now + PKD_ACTLED_WIFI_US;
+        actled_pkts = pkts;
     }
     if (now < actled_flash_us) actled_level = 3;       /* input flash wins */
-    else if (now < actled_mmc_us) actled_level = 2;    /* mmc mid flicker */
-    else actled_level = 1;                             /* dim idle */
+    else if (now < actled_mmc_us) actled_level = 0;    /* mmc off blink */
+    else if (now < actled_wifi_us) actled_level = 2;   /* wifi mid flicker */
+    else actled_level = 1;                             /* idle low */
 }
 
 static void actled_restore(void) {
