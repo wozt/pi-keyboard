@@ -159,13 +159,17 @@ static void usb_reattach(void) {
 }
 
 /* host vbus edge from the sense in main.c — self-powered semantics:
- * pullup follows the cable, and only re-asserts when the daemon has
- * solicited the path */
+ * pullup follows the cable. the re-attach is UNCONDITIONAL: the
+ * enumeration itself is the plug detection (mount_cb pushes USB_LINK
+ * so the daemon can switch to usb) — gating it on usb_want would make
+ * the cable invisible after a daemon-initiated detach. if the path
+ * isn't solicited the daemon answers USB_ID "" and we detach again */
 void pk_usb_cable(int up) {
     if (!up) {
         replug_at_ms = 0;
         tud_disconnect();
-    } else if (usb_want && !replug_at_ms) {
+    } else {
+        replug_at_ms = 0;   /* real plug — any pending reshape window is moot */
         tud_connect();
     }
 }
