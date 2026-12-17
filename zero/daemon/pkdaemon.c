@@ -5429,6 +5429,7 @@ static int control_open(void) {
 #define PKD_ACTLED_LOW_US   150           /* ~ the python-calibrated "1" */
 #define PKD_ACTLED_MID_US   1569          /* duty 100/255 */
 #define PKD_ACTLED_FLASH_US 120000ull
+#define PKD_ACTLED_FLASH_PERIOD_US 50000ull /* input active blinks high/low ~20hz */
 #define PKD_ACTLED_MMC_US   60000ull
 #define PKD_ACTLED_WIFI_US  450000ull
 #define PKD_ACTLED_WIFI_PERIOD_US 50000ull /* ~20hz, mid 1/3 + low 2/3 */
@@ -5505,7 +5506,8 @@ static void actled_pump(void) {
             actled_mmc_us = now + PKD_ACTLED_MMC_US;
         actled_ios = ios;
     }
-    if (now < actled_flash_us) actled_level = 3;       /* input flash wins */
+    if (now < actled_flash_us)                         /* input high/low blink */
+        actled_level = now % PKD_ACTLED_FLASH_PERIOD_US < PKD_ACTLED_FLASH_PERIOD_US / 2 ? 3 : 1;
     else if (now < actled_mmc_us) actled_level = 0;    /* mmc off blink */
     else if (now < actled_wifi_us)                     /* wifi mid/low blink */
         actled_level = now % PKD_ACTLED_WIFI_PERIOD_US < PKD_ACTLED_WIFI_PERIOD_US / 3 ? 2 : 1;
