@@ -104,6 +104,13 @@ static __attribute__((aligned(4))) uint8_t rom_workarea[4096];
  */
 static volatile uint32_t led_mode_shared;
 static bool led_core1_available;
+/* vbus sense — read on core1 via the cyw43 gpio (the tinyusb port
+ * force-detects vbus, so a physical unplug is otherwise invisible:
+ * suspend ≠ disconnect and tud_umount_cb never fires). core1 owns all
+ * cyw43 traffic; core0 consumes edges as the real plug/unplug events.
+ * -1 = never read (cyw43 down → old force-detect semantics kept) */
+static volatile int usb_vbus = -1;
+static volatile int usb_vbus_pending = -1;
 static volatile int cyw_init_rc = -1;   /* cyw43_arch_init rc — exposed in GET_STATUS */
 static void boot_stage(uint32_t stage);
 #define PK_STAGE_VALIDATED   0x10u
@@ -139,6 +146,20 @@ static void led_core1_main(void) {
         /* bt-pico: btstack work + uart commands — polled on this core
          * (cyw43 spi ~1ms blocks stay off core0's usb path) */
         pk_bt_core1_step();
+        /* vbus poll: 2-sample debounce at 50 ms. the read lives on
+         * core1 where cyw43 spi ~1ms blocks are already tolerated */
+        if (led_core1_available) {
+            static uint32_t vbus_next_ms;
+            uint32_t vnow = to_ms_since_boot(get_absolute_time());
+            if ((int32_t)(vnow - vbus_next_ms) >= 0) {
+                vbus_next_ms = vnow + 50u;
+                cyw43_arch_lwip_begin();
+                int v = cyw43_arch_gpio_get(CYW43_WL_GPIO_VBUS_PIN) ? 1 : 0;
+                cyw43_arch_lwip_end();
+                if (v == usb_vbus_pending) usb_vbus = v;
+                else usb_vbus_pending = v;
+            }
+        }
         uint32_t mode = led_mode_shared;
         uint32_t on_ms = 0;
         if (mode == 1u) on_ms = LED_PWM_PERIOD_MS; /* solid: immune to poll blocking */
@@ -304,7 +325,9 @@ static void send_capabilities(uint16_t sequence) {
 static void send_status(uint16_t sequence) {
     uint8_t payload[54];
     memset(payload, 0, sizeof(payload));
-    payload[0] = tud_mounted() ? 1u : 0u;
+    /* effective link state, not the tinyusb flag: forced vbus detect
+     * keeps mounted() true after a physical unplug */
+    payload[0] = (tud_mounted() && usb_vbus != 0) ? 1u : 0u;
     payload[1] = tud_hid_n_ready(HID_INSTANCE_KEYBOARD) ? 1u : 0u;
     payload[2] = (uint8_t)active_partition;
     payload[3] = explicit_buy_done ? 1u : 0u;
@@ -769,6 +792,26 @@ int main(void) {
         pk_uart_pump(&parser);
         hid_pump();
         pk_bt_poll();
+        /* real cable presence — self-powered device semantics: the
+         * pullup follows host vbus. falling edge = physical unplug:
+         * detach + report (tinyusb's forced detect can't see it);
+         * rising edge = plug: reattach unconditionally, enumeration
+         * remounts and mount_cb pushes the link-up edge */
+        {
+            static int vbus_seen = -1;
+            int vb = usb_vbus;
+            if (vb >= 0 && vb != vbus_seen) {
+                vbus_seen = vb;
+                if (!vb) {
+                    release_all_controls();
+                    tud_disconnect();
+                    uint8_t m = 0u;
+                    pk_uart_send(PK_MSG_USB_LINK, 0, &m, 1);
+                } else {
+                    tud_connect();
+                }
+            }
+        }
         uint32_t usb_cost = t1 - t0;
         if (usb_cost > loop_usb_max_us) loop_usb_max_us = usb_cost;
         uint32_t iter_cost = time_us_32() - t0;
