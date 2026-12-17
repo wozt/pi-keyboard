@@ -643,9 +643,15 @@ void tud_mount_cb(void) {
     /* the host restarts on a clean state: ask the zero for the current
      * physical state again (a still-held key re-presses cleanly) */
     sync_request_due = true;
+    /* tell the zero immediately: the usb link is usable again — it
+     * switches to it on this edge instead of waiting the status poll */
+    uint8_t m = 1u;
+    pk_uart_send(PK_MSG_USB_LINK, 0, &m, 1);
 }
 
 void tud_umount_cb(void) {
+    uint8_t m = 0u;
+    pk_uart_send(PK_MSG_USB_LINK, 0, &m, 1);
 }
 
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {

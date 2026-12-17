@@ -882,30 +882,21 @@ static void bt_pairing_start(void) {
 
 /* ---------- bluetooth solicitation ----------
  * the adapter is powered only while the bt path is solicited: a bt
- * link wired on the selected pc AND the protocol choice allows it
- * (auto, or a manual bt pick). drawing the cable initiates the
- * connection; Pause+1..9 on another transport powers it off.
+ * link wired on the selected pc AND an explicit bt protocol pick
+ * (auto never arms the radio — a standby bt link is never promoted
+ * automatically). drawing the cable initiates the connection;
+ * Pause+1..9 on another transport powers it off.
  * UP carries "seed|name|target": the advertised device takes the
  * feeding aggregator's name and a per-source derived bdaddr. */
 /* the two bluetooth transports are mutually exclusive — the user
- * selects ONE ble path, never both at once.  a manual override picks
- * it directly; in auto the best configured bt endpoint wins with the
- * router's own ordering (category then sub_prio), so the armed radio
- * is exactly the one the engine would route over */
+ * selects ONE ble path, never both at once.  only a manual override
+ * arms a radio: in auto a standby bt link can never be promoted
+ * (pkt_auto_eligible excludes bt), so soliciting it would connect the
+ * host for nothing — the radio powers up on an explicit pick only */
 static int bt_pick_tr(int pi) {
     if (eng_manual_tr[pi] == PKT_BT_ZERO) return PKT_BT_ZERO;
     if (eng_manual_tr[pi] == PKT_BT_PICO) return PKT_BT_PICO;
-    if (eng_manual_tr[pi] >= 0) return -1;
-    int best = -1, bp = INT_MAX;
-    for (int e = 0; e < router.pc[pi].ep_count; e++) {
-        const struct pkrt_endpoint *ep = &router.pc[pi].ep[e];
-        int t = ep->type == PKRT_BT_ZERO ? PKT_BT_ZERO :
-                ep->type == PKRT_BT_PICO ? PKT_BT_PICO : -1;
-        if (t < 0 || !ep->enabled) continue;
-        int p = pkrt_ep_category(ep->type) * 64 + ep->sub_prio;
-        if (p < bp) { bp = p; best = t; }
-    }
-    return best;
+    return -1;
 }
 
 /* highest gamepad aggregator index +1 feeding outputs on the given
@@ -1795,6 +1786,10 @@ static void claim_usb_owner(int pc_index, const char *reason) {
     if (!dirty) return;
     fprintf(stderr, "pkdaemon: usb pico -> %s (%s)\n",
             router.pc[pc_index].id, reason);
+    /* the cable landing here is a connection event: return this pc to
+     * auto priority so usb takes over — one-shot, like the mount edge
+     * in pico_usb_mounted_set (covers claim arriving after the edge) */
+    eng_manual_tr[pc_index] = -1;
     engine_recompile();
     config_save();
 }
@@ -2596,6 +2591,26 @@ static char pico_fw_version[48];
 static uint32_t pico_uptime_ms;
 static uint32_t pico_baud_seen;
 static uint8_t pico_usb_mounted, pico_hid_ready, pico_led_ok, pico_bt_diag;
+
+/* usb cable presence (pico → host), fed by GET_STATUS polls and
+ * PK_MSG_USB_LINK pushes. edges drive the link lifecycle: unplug makes
+ * the usb link unusable (projected unavailable → dashed, the failover
+ * group falls back to udp); plug is a ONE-SHOT trigger that returns the
+ * owning pc to auto priority so usb — the preferred transport — takes
+ * over immediately. While the cable stays connected a user-chosen
+ * transport is never re-forced. */
+static void pico_usb_mounted_set(uint8_t mounted) {
+    mounted = mounted ? 1 : 0;
+    if (pico_usb_mounted == mounted) return;
+    pico_usb_mounted = mounted;
+    fprintf(stderr, "pkdaemon: usb cable %s\n",
+            mounted ? "connected" : "disconnected");
+    if (mounted)
+        for (int i = 0; i < router.pc_count; i++)
+            if (router.pc[i].usb_owner) eng_manual_tr[i] = -1;
+    engine_recompile();
+    engine_sync();
+}
 static uint8_t pico_bt_ring;
 static uint8_t pico_bt_conn[21];
 static int16_t pico_cyw_rc = -1;
@@ -2628,7 +2643,7 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         pico_uptime_ms = pk_get_u32le(frame->payload + 4);
         pico_baud_seen = pk_get_u32le(frame->payload + 8);
     } else if (frame->type == PK_MSG_GET_STATUS && frame->payload_len >= 12) {
-        pico_usb_mounted = frame->payload[0];
+        pico_usb_mounted_set(frame->payload[0]);
         pico_hid_ready = frame->payload[1];
         uint32_t up = pk_get_u32le(frame->payload + 4);
         if (up < pico_uptime_ms) {
@@ -2727,6 +2742,8 @@ static void on_frame(void *context, const pk_frame_t *frame) {
         host_led_state = leds;
         host_led_known = true;
         apply_leds_to_keyboards(leds);
+    } else if (frame->type == PK_MSG_USB_LINK && frame->payload_len >= 1) {
+        pico_usb_mounted_set(frame->payload[0]);
     } else if (frame->type == PK_MSG_BT_STATE && frame->payload_len >= 1) {
         /* v1: [connected]; v9: [connected][encrypted][addr_type][peer 6] */
         btp_host_connected = frame->payload[0] != 0;
@@ -3522,6 +3539,9 @@ static void caps_update(void) {
         if (pc->usb_owner) {
             if (!wired_healthy)
                 caps_set(c, PKT_USB_PICO, PKCS_DISCONNECTED, "uart link down");
+            else if (!pico_usb_mounted)
+                caps_set(c, PKT_USB_PICO, PKCS_DISCONNECTED,
+                         "usb cable unplugged");
             else if (emitting_ep == -2)
                 caps_set(c, PKT_USB_PICO, PKCS_ACTIVE,
                          c->rep_pico ? "verified by companion" : "usb bridge in use");
@@ -3807,6 +3827,7 @@ static void graph_build_current(struct pkmodel *m, struct pkg_state *st) {
     }
     memset(st, 0, sizeof(*st));
     st->uart_ok = uart_fd >= 0 && wired_healthy;
+    st->usb_mounted = pico_usb_mounted;
     st->bt_ok = bt_fd >= 0;
     st->bt_solicit = bt_solicited ? 1 : 0;
     st->bt_host = bt_host_connected ? 1 : 0;
@@ -3994,6 +4015,7 @@ static void engine_recompile(void) {
     struct pkm_env env = {
         .usb_owner_pc = -1,
         .usb_healthy = wired_healthy ? 1 : 0,
+        .usb_mounted = pico_usb_mounted,
         .udp_enabled = udp_enabled ? 1 : 0,
         .bt_connected = bt_host_connected ? 1 : 0,
         .btp_connected = (wired_healthy && btp_host_connected) ? 1 : 0,

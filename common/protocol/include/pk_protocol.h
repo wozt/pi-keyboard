@@ -64,6 +64,7 @@ extern "C" {
 #define PK_MSG_BT_TLV_RPT 0x25u    /* pico -> zero: same layout; tag-only = record deleted */
 #define PK_MSG_GP_COUNT 0x27u      /* zero -> pico: [u8] gamepad slots to expose
                                     * (usb interfaces + ble report-map collections) */
+#define PK_MSG_USB_LINK 0x28u      /* pico -> zero: [u8 mounted] — usb cable mount/umount event (push) */
 #define PK_MSG_USB_ID 0x26u        /* zero -> pico: usb gadget identity — "<name>" product string,
                                     * empty = stay detached (path not solicited) */
 #define PK_MSG_ACK 0x7eu

@@ -303,13 +303,15 @@ static void attach_pc_caps(struct pkmodel *m, const struct pkg_state *st)
          * lands (usb_owner); a companion reporting the pico on a
          * non-owner pc = conflicting identities, flagged */
         if (c->usb_owner) {
-            p->cap[PKT_USB_PICO].state = c->uart_ok
+            int cable = c->uart_ok && st->usb_mounted;
+            p->cap[PKT_USB_PICO].state = cable
                 ? (p->cap[PKT_USB_PICO].state == PKCS_ACTIVE
                    ? PKCS_ACTIVE : PKCS_AVAILABLE)
                 : PKCS_DISCONNECTED;
             snprintf(p->cap[PKT_USB_PICO].reason,
                      sizeof(p->cap[PKT_USB_PICO].reason), "%s",
-                     c->uart_ok ? "" : "uart link down");
+                     !c->uart_ok ? "uart link down"
+                     : !st->usb_mounted ? "usb cable unplugged" : "");
             p->transports_mask |= (1u << PKT_USB_PICO);
         } else if (c->pico_local) {
             p->cap[PKT_USB_PICO].state = PKCS_ERROR;
@@ -472,6 +474,7 @@ void pkg_build(struct pkmodel *m,
     struct pkm_env env = {
         .usb_owner_pc = -1,
         .usb_healthy = (uint8_t)st->uart_ok,
+        .usb_mounted = (uint8_t)st->usb_mounted,
         .udp_enabled = (uint8_t)st->udp_enabled,
         .bt_connected = (uint8_t)st->bt_ok,
         .btp_connected = (uint8_t)st->btp_host,

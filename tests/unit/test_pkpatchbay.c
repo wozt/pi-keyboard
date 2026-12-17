@@ -224,6 +224,7 @@ int main(void)
     CK(rc >= 0, "agg2→udp→pc2 accepted");
 
     struct pkm_env env = { .usb_owner_pc = p2a, .usb_healthy = 1,
+                           .usb_mounted = 1,
                            .udp_enabled = 1, .bt_connected = 0,
                            .usbip_virt_ready = 0, .usbip_real_ready = 0,
                            .selected_pc = p2a };
@@ -255,6 +256,15 @@ int main(void)
     CK(m2.link[0].pstatus == PKLS_UNAVAILABLE, "pico→pc1 impossible (usb elsewhere)");
     CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp→pc1 takes over");
     env.usb_owner_pc = p2a;
+
+    /* usb cable unplugged (uart still fine): pico link drops, udp replaces */
+    env.usb_mounted = 0;
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_UNAVAILABLE, "usb unplugged = unavailable");
+    CK(m2.link[1].pstatus == PKLS_ACTIVE, "udp takes over on unplug");
+    env.usb_mounted = 1;
+    pkm_project(&m2, &env);
+    CK(m2.link[0].pstatus == PKLS_ACTIVE, "usb replugged = active again");
 
     /* manual protocol selection: force bt — unusable → auto wins */
     env.agg_manual_tr[agi] = PKT_BT_ZERO;

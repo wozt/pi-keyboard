@@ -575,7 +575,8 @@ static int link_transport_usable(const struct pklink *l, int pc_idx,
 {
     switch (l->transport) {
     case PKT_USB_PICO:
-        return env->usb_healthy && pc_idx == env->usb_owner_pc;
+        return env->usb_healthy && env->usb_mounted &&
+               pc_idx == env->usb_owner_pc;
     case PKT_UDP_ZERO:
         return env->udp_enabled && l->target[0];
     case PKT_BT_ZERO:

@@ -255,6 +255,7 @@ uint32_t pkm_agg_kinds(const struct pkmodel *m, int agg_idx);
 struct pkm_env {
     int  usb_owner_pc;       /* index of the pc owning the usb link, -1 none */
     uint8_t usb_healthy;     /* the pico answers / uart healthy */
+    uint8_t usb_mounted;     /* the pico's usb cable is enumerated on a host */
     uint8_t udp_enabled;     /* udp output administratively enabled */
     uint8_t bt_connected;    /* bluetooth host actually connected */
     uint8_t btp_connected;   /* bt-pico host attached to the pico's radio */

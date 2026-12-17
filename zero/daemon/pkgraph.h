@@ -45,6 +45,7 @@ struct pkg_caps {
 /* backend state observed by the daemon (uart, bt, usbip) */
 struct pkg_state {
     int uart_ok;              /* pico reachable and healthy */
+    int usb_mounted;          /* pico's usb cable enumerated on a host */
     int bt_ok;                /* pkbt connected */
     int bt_solicit;           /* daemon soliciting the bt adapter */
     int bt_host;              /* bt host fully connected (2 channels) */
