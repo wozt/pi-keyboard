@@ -5427,10 +5427,11 @@ static int control_open(void) {
 #define PKD_ACTLED_SYSFS "/sys/class/leds/ACT"
 #define PKD_ACTLED_PWM_US   4000
 #define PKD_ACTLED_LOW_US   150           /* ~ the python-calibrated "1" */
-#define PKD_ACTLED_MID_US   1176          /* duty 75/255 */
+#define PKD_ACTLED_MID_US   1569          /* duty 100/255 */
 #define PKD_ACTLED_FLASH_US 120000ull
 #define PKD_ACTLED_MMC_US   60000ull
-#define PKD_ACTLED_WIFI_US  60000ull
+#define PKD_ACTLED_WIFI_US  450000ull
+#define PKD_ACTLED_WIFI_PERIOD_US 50000ull /* ~20hz, mid 1/3 + low 2/3 */
 #define PKD_MMCSTAT "/sys/block/mmcblk0/stat"
 static int actled_fd = -1;
 static volatile uint8_t actled_level;    /* pwm thread reads: 0 off, 1 low, 2 mid, 3 high */
@@ -5506,7 +5507,8 @@ static void actled_pump(void) {
     }
     if (now < actled_flash_us) actled_level = 3;       /* input flash wins */
     else if (now < actled_mmc_us) actled_level = 0;    /* mmc off blink */
-    else if (now < actled_wifi_us) actled_level = 2;   /* wifi mid flicker */
+    else if (now < actled_wifi_us)                     /* wifi mid/low blink */
+        actled_level = now % PKD_ACTLED_WIFI_PERIOD_US < PKD_ACTLED_WIFI_PERIOD_US / 3 ? 2 : 1;
     else actled_level = 1;                             /* idle low */
 }
 
